@@ -1234,6 +1234,7 @@ async fn a5_hub_rotate_and_profile_upgrade_marks_pending_push_without_outbound_a
                 change_note: "bump to v2".into(),
                 auto_sync: false,
                 auto_attach_rules: None,
+                clear_auto_attach_rules: false,
             },
         )
         .await

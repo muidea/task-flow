@@ -6417,6 +6417,7 @@ mod tests {
                 spec: taskflow_proto::GovernanceProfileSpec::default(),
                 auto_sync: true,
                 auto_attach_rules: None,
+                clear_auto_attach_rules: false,
             },
         )
         .await

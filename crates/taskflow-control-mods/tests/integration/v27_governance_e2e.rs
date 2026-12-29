@@ -642,6 +642,7 @@ async fn v27_governance_profiles_crud_preview_modes_promote_and_409_protection()
             change_note: "add rev 2 rule".into(),
             auto_sync: true,
             auto_attach_rules: None,
+            clear_auto_attach_rules: false,
         })
         .send()
         .await
@@ -890,6 +891,7 @@ async fn v27_governance_profiles_crud_preview_modes_promote_and_409_protection()
             change_note: "edit disabled profile".into(),
             auto_sync: true,
             auto_attach_rules: None,
+            clear_auto_attach_rules: false,
         })
         .send()
         .await

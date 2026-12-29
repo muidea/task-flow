@@ -45811,6 +45811,7 @@ document.getElementById('gov-profile-form')?.addEventListener('submit', async e 
         change_note: document.getElementById('gp-change-note')?.value.trim() || '',
         auto_sync: Boolean(document.getElementById('gp-auto-sync')?.checked),
         auto_attach_rules: gpAutoAttachRules,
+        clear_auto_attach_rules: gpAutoAttachRules === null,
       });
       const msg = formatGovHotSyncToast(`已保存修订 rev.${res?.profile?.revision ?? '--'}`, res);
       toast(msg.text, msg.isError);
@@ -47607,6 +47608,7 @@ async function openSharedKnowledgePackModal(packId = null, prefill = null) {
     loading: isEdit,
     loadError: null,
     submitting: false,
+    originSyncModeUserTouched: false,
     reqSeq,
   };
   showSkpError('');
@@ -47654,7 +47656,35 @@ async function openSharedKnowledgePackModal(packId = null, prefill = null) {
   openModal('skp-editor-modal');
   if (bodyEl) bodyEl.scrollTop = 0;
 
-  if (!isEdit) return;
+  if (!isEdit) {
+    if (
+      prefill?.origin_metadata &&
+      !prefill.origin_metadata.sync_mode &&
+      !state.gkAutomationSettings &&
+      typeof api?.getAutomationPolicySettings === 'function'
+    ) {
+      try {
+        const settings = await api.getAutomationPolicySettings();
+        if (settings) {
+          state.gkAutomationSettings = settings;
+          if (
+            state.skpEditorState.reqSeq === reqSeq &&
+            state.skpEditorState.mode === 'create' &&
+            !state.skpEditorState.originSyncModeUserTouched &&
+            state.skpEditorState.originMetadata
+          ) {
+            const nextMode = settings.origin_default_sync_mode || 'MANUAL';
+            state.skpEditorState.originMetadata.sync_mode = nextMode;
+            const modeEl = document.getElementById('skp-origin-sync-mode');
+            if (modeEl) modeEl.value = nextMode;
+          }
+        }
+      } catch (_) {
+        // Keep fallback MANUAL if settings endpoint is unreachable.
+      }
+    }
+    return;
+  }
   try {
     const [detail, refs, revs] = await Promise.all([
       callSharedContextApi('getSharedKnowledgePack', packId),
@@ -47882,6 +47912,7 @@ async function submitSharedKnowledgePackForm(e) {
         allowed_workspace_ids: visibility === 'EXPLICIT_WORKSPACES' ? allowedWs : [],
         entries,
         auto_attach_rules: skpAutoAttachRules,
+        clear_auto_attach_rules: skpAutoAttachRules === null,
         ...(nextOriginMeta ? { origin_metadata: nextOriginMeta } : {}),
       });
       const disp = Number(resp?.dispatched_count || 0);
@@ -48720,6 +48751,11 @@ document.getElementById('skp-entries-list')?.addEventListener('click', e => {
   }
 });
 document.getElementById('skp-editor-form')?.addEventListener('submit', submitSharedKnowledgePackForm);
+document.getElementById('skp-origin-sync-mode')?.addEventListener('change', () => {
+  if (state.skpEditorState) {
+    state.skpEditorState.originSyncModeUserTouched = true;
+  }
+});
 document.getElementById('skp-delete-btn')?.addEventListener('click', () => {
   if (
     !state.skpEditorState.packId ||

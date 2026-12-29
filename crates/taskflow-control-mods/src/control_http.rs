@@ -18444,9 +18444,19 @@ async fn update_governance_profile(
     State(s): State<HttpState>,
     headers: HeaderMap,
     Path(profile_id): Path<String>,
-    Json(req): Json<UpdateGovernanceProfileRequest>,
+    Json(raw_body): Json<serde_json::Value>,
 ) -> Result<Json<GovernanceProfileMutationResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    let explicit_null_auto_attach = raw_body
+        .get("auto_attach_rules")
+        .is_some_and(serde_json::Value::is_null);
+    let mut req: UpdateGovernanceProfileRequest =
+        serde_json::from_value(raw_body).map_err(|e| {
+            TaskFlowError::InvalidRequest(format!("invalid governance profile update: {e}"))
+        })?;
+    if explicit_null_auto_attach && req.auto_attach_rules.is_none() {
+        req.clear_auto_attach_rules = true;
+    }
     let auto_sync = req.auto_sync;
     let lease = s
         .repo_handle

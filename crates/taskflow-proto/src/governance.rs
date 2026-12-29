@@ -1254,6 +1254,8 @@ pub struct UpdateGovernanceProfileRequest {
     pub auto_sync: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_attach_rules: Option<AutoAttachRules>,
+    #[serde(default)]
+    pub clear_auto_attach_rules: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

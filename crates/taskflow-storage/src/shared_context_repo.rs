@@ -909,7 +909,13 @@ impl TaskFlowRepo {
             taskflow_proto::validate_auto_attach_rules(aa)
                 .map_err(TaskFlowError::InvalidRequest)?;
         }
-        let auto_attach_rules = req.auto_attach_rules.or(existing.auto_attach_rules);
+        let auto_attach_rules = if req.auto_attach_rules.is_some() {
+            req.auto_attach_rules
+        } else if req.clear_auto_attach_rules {
+            None
+        } else {
+            existing.auto_attach_rules
+        };
         let auto_attach_rules_json = auto_attach_rules
             .as_ref()
             .map(serde_json::to_string)

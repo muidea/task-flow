@@ -1898,3 +1898,92 @@ test('v2.21 gap closure: auto_attach_rules forms, AUTO_SYNC badge, section_hints
   assert.ok(!/<(?:button|input|select|textarea|form)\b/i.test(shDrawerHtml));
   assert.ok(!/\son[a-z]+\s*=/i.test(shDrawerHtml));
 });
+
+test('rcy_90bb_f03_clear_auto_attach_and_lazy_origin_sync_mode', async () => {
+  const capturedUpdates = [];
+  let settingsCalls = 0;
+  let deferredSettings = null;
+  const { hooks, domById } = createSharingHarness({
+    getSharedKnowledgePack: async () => ({
+      pack_id: 'skp-aa',
+      slug: 'skp-aa',
+      name: 'SKP AA',
+      owner_group: 'core',
+      visibility: 'ALL_WORKSPACES',
+      allowed_workspace_ids: [],
+      tags: [],
+      description: '',
+      revision: 1,
+      entries: [{ path: 'README.md', title: 'Overview', content_markdown: '# hi' }],
+      auto_attach_rules: {
+        enabled: true,
+        owner_groups: ['core'],
+        stack_markers: ['Cargo.toml'],
+        repo_url_globs: [],
+      },
+    }),
+    updateSharedKnowledgePack: async (packId, payload) => {
+      capturedUpdates.push({ packId, payload: plain(payload) });
+      return { pack: { pack_id: packId, revision: 2 }, dispatched_count: 0, pending_sync_count: 0 };
+    },
+    listSharedKnowledgePacks: async () => [],
+    listSharedKnowledgePackReferences: async () => [],
+    listSharedKnowledgePackRevisions: async () => [],
+    getAutomationPolicySettings: async () => {
+      settingsCalls += 1;
+      if (deferredSettings) return deferredSettings.promise;
+      return { origin_default_sync_mode: 'AUTO_ON_COMMIT' };
+    },
+  });
+
+  // 1) Edit save with cleared auto-attach form sends auto_attach_rules: null + clear_auto_attach_rules: true
+  await hooks.openSharedKnowledgePackModal('skp-aa');
+  assert.equal(domById.get('skp-aa-enabled').checked, true);
+  hooks.hydrateAutoAttachForm('skp', null, false);
+  await hooks.submitSharedKnowledgePackForm();
+  assert.equal(capturedUpdates.length, 1);
+  assert.equal(capturedUpdates[0].payload.auto_attach_rules, null);
+  assert.equal(capturedUpdates[0].payload.clear_auto_attach_rules, true);
+
+  // Also ensure governance profile edit form source sends clear_auto_attach_rules: gpAutoAttachRules === null
+  assert.ok(
+    appCodeRaw.includes(
+      'auto_attach_rules: gpAutoAttachRules,\n        clear_auto_attach_rules: gpAutoAttachRules === null,'
+    ),
+    'expected governance profile edit submit to send clear_auto_attach_rules'
+  );
+
+  // 2) Creating origin pack without cached gkAutomationSettings fetches settings and applies origin_default_sync_mode
+  hooks.state.gkAutomationSettings = null;
+  await hooks.openSharedKnowledgePackModal(null, {
+    slug: 'from-ws',
+    name: 'From WS',
+    origin_metadata: {
+      origin_workspace_id: 'WS-ORIG',
+      origin_rel_paths: ['docs/a.md'],
+    },
+  });
+  assert.equal(settingsCalls, 1);
+  assert.equal(hooks.state.gkAutomationSettings.origin_default_sync_mode, 'AUTO_ON_COMMIT');
+  assert.equal(hooks.state.skpEditorState.originMetadata.sync_mode, 'AUTO_ON_COMMIT');
+  assert.equal(domById.get('skp-origin-sync-mode').value, 'AUTO_ON_COMMIT');
+
+  // 3) If user changes #skp-origin-sync-mode while settings fetch is in flight, late response does NOT overwrite user choice
+  hooks.state.gkAutomationSettings = null;
+  deferredSettings = createDeferred();
+  const openDeferred = hooks.openSharedKnowledgePackModal(null, {
+    slug: 'from-ws-2',
+    name: 'From WS 2',
+    origin_metadata: {
+      origin_workspace_id: 'WS-ORIG',
+      origin_rel_paths: ['docs/b.md'],
+    },
+  });
+  const modeEl = domById.get('skp-origin-sync-mode');
+  modeEl.value = 'AUTO_ON_IDLE';
+  modeEl.dispatchEvent({ type: 'change', target: modeEl });
+  deferredSettings.resolve({ origin_default_sync_mode: 'AUTO_ON_COMMIT' });
+  await openDeferred;
+  assert.equal(hooks.state.skpEditorState.originSyncModeUserTouched, true);
+  assert.equal(modeEl.value, 'AUTO_ON_IDLE');
+});

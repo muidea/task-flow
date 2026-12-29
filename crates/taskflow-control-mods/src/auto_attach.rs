@@ -325,20 +325,27 @@ pub async fn apply_workspace_auto_attach_l1(
             let mut guard_overrides = Vec::new();
             // L1 auto-attach strictly clamps enforcement to ADVISORY; REQUIRED guards require L2 approval.
             let enf = GuardEnforcementMode::Advisory;
-            if let Ok(Some(detail)) = repo.get_governance_profile_detail(&rec.target_id).await {
-                for gr in &detail.profile.spec.guard_rules {
-                    let repo_selector = if gr.cwd_scope == taskflow_proto::GuardCwdScope::DataRepo {
-                        rec.repo_selector.clone()
-                    } else {
-                        None
-                    };
-                    guard_overrides.push(taskflow_proto::WorkspaceGuardRuleOverride {
-                        rule_id: gr.rule_id.clone(),
-                        repo_selector,
-                        enforcement: Some(enf),
-                        ..Default::default()
-                    });
-                }
+            let detail = repo
+                .get_governance_profile_detail(&rec.target_id)
+                .await?
+                .ok_or_else(|| {
+                    TaskFlowError::NotFound(format!(
+                        "governance profile '{}' not found",
+                        rec.target_id
+                    ))
+                })?;
+            for gr in &detail.profile.spec.guard_rules {
+                let repo_selector = if gr.cwd_scope == taskflow_proto::GuardCwdScope::DataRepo {
+                    rec.repo_selector.clone()
+                } else {
+                    None
+                };
+                guard_overrides.push(taskflow_proto::WorkspaceGuardRuleOverride {
+                    rule_id: gr.rule_id.clone(),
+                    repo_selector,
+                    enforcement: Some(enf),
+                    ..Default::default()
+                });
             }
             inputs.push(WorkspaceGovernanceBindingInput {
                 profile_id: rec.target_id.clone(),

@@ -755,22 +755,27 @@ impl StateLedgerHandler {
                 )
                 .await;
                 if let Some(ref blocked) = freshness.blocked_reason {
+                    let err_msg = format!("pre-turn freshness barrier blocked: {blocked}");
                     tracing::warn!(
                         workspace_id = %ws_id,
                         action = ?action,
                         blocked_reason = %blocked,
-                        "manual start/resume dispatch deferred by pre-turn freshness barrier"
+                        "manual start/resume blocked by pre-turn freshness barrier; rolling back"
                     );
                     let _ = lease
-                        .reconcile_idle_if_no_active_items(
+                        .rollback_workspace_start_action(
                             &ws_id,
-                            node_id,
-                            updated.current_epoch,
+                            ws_before_status,
+                            Some(node_id),
+                            Some(updated.current_epoch),
                             updated.instance_token.as_deref(),
+                            &err_msg,
+                            start_rollback_items,
                         )
                         .await;
-                    let final_ws = lease.get_workspace(&ws_id).await;
-                    return reply_result(final_ws);
+                    return reply_result::<taskflow_proto::Workspace>(Err(
+                        TaskFlowError::Conflict(err_msg),
+                    ));
                 }
                 if !freshness.warnings.is_empty() {
                     tracing::warn!(
@@ -780,7 +785,7 @@ impl StateLedgerHandler {
                         "manual start/resume pre-turn freshness barrier completed with warnings"
                     );
                 }
-                match Box::pin(dispatch_next_runnable_item_unlocked(
+                match Box::pin(dispatch_next_runnable_item_unlocked_with_freshness(
                     &self.repo_handle,
                     self.git_handle.as_ref(),
                     &self.transport,
@@ -788,6 +793,7 @@ impl StateLedgerHandler {
                     &ws_id,
                     preferred_item_id,
                     false,
+                    Some(freshness),
                 ))
                 .await
                 {
@@ -3650,6 +3656,30 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
     preferred_item_id: Option<&str>,
     only_preferred: bool,
 ) -> Result<DispatchAttempt, TaskFlowError> {
+    dispatch_next_runnable_item_unlocked_with_freshness(
+        repo_handle,
+        git_handle,
+        transport,
+        control_advertise_url,
+        workspace_id,
+        preferred_item_id,
+        only_preferred,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_next_runnable_item_unlocked_with_freshness(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+    preferred_item_id: Option<&str>,
+    only_preferred: bool,
+    precomputed_freshness: Option<crate::shared_context_sync::PreTurnFreshnessOutcome>,
+) -> Result<DispatchAttempt, TaskFlowError> {
     let Ok(lease) = repo_handle.acquire() else {
         return Ok(DispatchAttempt::IdleOrSkipped);
     };
@@ -3854,7 +3884,7 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
             .ok()
             .flatten()
     };
-    let Some((task, item)) = next_candidate else {
+    let Some((task, mut item)) = next_candidate else {
         if !only_preferred
             && matches!(
                 fresh_ws.status,
@@ -3887,6 +3917,49 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
         && !item.is_auto_dispatch_enabled()
     {
         return Ok(DispatchAttempt::IdleOrSkipped);
+    }
+    if !is_dispatching_review_item {
+        let freshness = match precomputed_freshness {
+            Some(f) => f,
+            None => {
+                crate::shared_context_sync::ensure_workspace_freshness_before_turn(
+                    &lease,
+                    git_handle,
+                    transport,
+                    workspace_id,
+                )
+                .await
+            }
+        };
+        if let Some(ref blocked) = freshness.blocked_reason {
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                item_id = %item.item_id,
+                blocked_reason = %blocked,
+                "runnable item dispatch deferred by pre-turn freshness barrier"
+            );
+            return Ok(DispatchAttempt::IdleOrSkipped);
+        }
+        if !freshness.warnings.is_empty() && item.driver_mode == ExecutionDriverMode::AcpAgent {
+            let mut cfg = item
+                .acp_driver_config()
+                .unwrap_or_else(taskflow_proto::AcpDriverConfig::default);
+            if !cfg
+                .system_context
+                .as_deref()
+                .unwrap_or("")
+                .contains("[Shared Sync Warning]")
+            {
+                cfg.system_context =
+                    crate::shared_context_sync::append_freshness_warnings_to_system_context(
+                        cfg.system_context,
+                        &freshness.warnings,
+                    );
+                if let Ok(val) = serde_json::to_value(&cfg) {
+                    item.driver_config = Some(val);
+                }
+            }
+        }
     }
     sync_item_data_heads_before_execute(&lease, &fresh_ws, &item.item_id).await;
     let req = ExecuteWorkspaceItemRequest {

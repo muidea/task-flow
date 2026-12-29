@@ -224,9 +224,19 @@ pub(crate) async fn update_shared_knowledge_pack(
     State(s): State<HttpState>,
     headers: HeaderMap,
     Path(pack_id): Path<String>,
-    Json(mut req): Json<UpdateSharedKnowledgePackRequest>,
+    Json(raw_body): Json<serde_json::Value>,
 ) -> Result<Json<SharedKnowledgePackMutationResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    let explicit_null_auto_attach = raw_body
+        .get("auto_attach_rules")
+        .is_some_and(serde_json::Value::is_null);
+    let mut req: UpdateSharedKnowledgePackRequest =
+        serde_json::from_value(raw_body).map_err(|e| {
+            TaskFlowError::InvalidRequest(format!("invalid shared knowledge pack update: {e}"))
+        })?;
+    if explicit_null_auto_attach && req.auto_attach_rules.is_none() {
+        req.clear_auto_attach_rules = true;
+    }
     let lease = s
         .repo_handle
         .acquire()

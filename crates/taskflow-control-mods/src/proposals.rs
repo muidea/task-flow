@@ -581,6 +581,7 @@ async fn apply_profile_proposal_db(
                 change_note: format!("applied proposal {}", proposal.proposal_id),
                 auto_sync: true,
                 auto_attach_rules: p.auto_attach_rules,
+                clear_auto_attach_rules: false,
             },
         )
         .await?;
@@ -609,8 +610,34 @@ async fn apply_pack_proposal_db(
                     "SHARED_PACK_PROMOTE_FROM_EXPORT missing diff_json.create_request".into(),
                 )
             })?;
-        let req: CreateSharedKnowledgePackRequest = serde_json::from_value(req_val)
+        let mut req: CreateSharedKnowledgePackRequest = serde_json::from_value(req_val)
             .map_err(|e| TaskFlowError::InvalidRequest(format!("invalid create_request: {e}")))?;
+        if let Some(ref mut meta) = req.origin_metadata
+            && meta.origin_content_digest.trim().is_empty()
+            && !meta.origin_rel_paths.is_empty()
+            && let Some(gh) = git_handle
+        {
+            let git_svc = gh
+                .acquire()
+                .map_err(|e| TaskFlowError::Internal(format!("builtin-git acquire: {e}")))?;
+            let ws = repo.get_workspace(&meta.origin_workspace_id).await?;
+            if let Some(ref head_sha) = ws.head_commit_sha
+                && let Some(digest) =
+                    crate::self_inspection::compute_origin_paths_digest_from_builtin_git(
+                        &git_svc,
+                        &meta.origin_workspace_id,
+                        head_sha,
+                        &meta.origin_rel_paths,
+                    )
+                    .await?
+            {
+                meta.origin_content_digest = digest;
+            }
+            if meta.synced_at.trim().is_empty() {
+                meta.synced_at =
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            }
+        }
         let pack = repo.create_shared_knowledge_pack(req).await?;
         let snapshot = serde_json::json!({
             "kind": "CREATED_KNOWLEDGE_PACK",
@@ -702,6 +729,7 @@ async fn apply_pack_proposal_db(
 async fn apply_workspace_binding_proposal_db(
     repo: &TaskFlowRepo,
     proposal: &GovernanceKnowledgeProposal,
+    is_auto_applied: bool,
 ) -> TaskFlowResult<(Option<i64>, serde_json::Value, PendingProposalFanout)> {
     let ws_id = proposal.target_id.trim();
     match proposal.kind {
@@ -723,11 +751,12 @@ async fn apply_workspace_binding_proposal_db(
                 && !inputs.iter().any(|b| b.profile_id == pid)
             {
                 let next_order = inputs.iter().map(|b| b.sort_order).max().unwrap_or(-1) + 1;
-                let force_advisory = proposal
+                let diff_enforcement_is_advisory = proposal
                     .diff_json
                     .get("enforcement")
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(|e| e.trim().eq_ignore_ascii_case("ADVISORY"));
+                let force_advisory = is_auto_applied || diff_enforcement_is_advisory;
                 let repo_sel = proposal
                     .diff_json
                     .get("repo_selector")
@@ -735,10 +764,14 @@ async fn apply_workspace_binding_proposal_db(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
+                let detail = repo
+                    .get_governance_profile_detail(pid)
+                    .await?
+                    .ok_or_else(|| {
+                        TaskFlowError::NotFound(format!("governance profile '{pid}' not found"))
+                    })?;
                 let mut guard_overrides = Vec::new();
-                if (force_advisory || repo_sel.is_some())
-                    && let Ok(Some(detail)) = repo.get_governance_profile_detail(pid).await
-                {
+                if force_advisory || repo_sel.is_some() {
                     for gr in &detail.profile.spec.guard_rules {
                         let rs = if gr.cwd_scope == taskflow_proto::GuardCwdScope::DataRepo {
                             repo_sel.clone()
@@ -978,6 +1011,7 @@ async fn restore_proposal_snapshot_db(
                         spec,
                         change_note: format!("rollback proposal {}", proposal.proposal_id),
                         auto_sync: true,
+                        clear_auto_attach_rules: auto_attach_rules.is_none(),
                         auto_attach_rules,
                     },
                 )
@@ -1029,7 +1063,8 @@ async fn restore_proposal_snapshot_db(
                     UpdateSharedKnowledgePackRequest {
                         entries,
                         origin_metadata,
-                        auto_attach_rules,
+                        auto_attach_rules: auto_attach_rules.clone(),
+                        clear_auto_attach_rules: auto_attach_rules.is_none(),
                         ..Default::default()
                     },
                 )
@@ -1254,7 +1289,12 @@ pub async fn apply_proposal_with_status(
             apply_pack_proposal_db(repo, git_handle, &proposal).await?
         }
         ProposalTargetKind::WorkspaceBinding => {
-            apply_workspace_binding_proposal_db(repo, &proposal).await?
+            apply_workspace_binding_proposal_db(
+                repo,
+                &proposal,
+                target_status == ProposalStatus::AutoApplied,
+            )
+            .await?
         }
     };
     let updated = match repo
@@ -1455,6 +1495,20 @@ fn rule_contains_tag(rule_text: &str, tag_low: &str) -> bool {
     low.contains(&needle)
 }
 
+async fn refresh_cached_profile(
+    repo: &TaskFlowRepo,
+    enabled_profiles: &mut [GovernanceProfile],
+    profile_id: &str,
+) {
+    if let Ok(Some(detail)) = repo.get_governance_profile_detail(profile_id).await
+        && let Some(slot) = enabled_profiles
+            .iter_mut()
+            .find(|p| p.profile_id == profile_id)
+    {
+        *slot = detail.profile;
+    }
+}
+
 /// Best-effort conversion of Stage 1 self-inspection findings and governance/knowledge drift scans
 /// into deduped proposals across all 9 `GovernanceKnowledgeProposalKind` variants.
 pub async fn emit_proposals_from_self_inspection_findings(
@@ -1468,7 +1522,7 @@ pub async fn emit_proposals_from_self_inspection_findings(
         .get_automation_policy_settings()
         .await
         .unwrap_or_default();
-    let enabled_profiles = repo
+    let mut enabled_profiles = repo
         .list_governance_profiles(None, Some(true), None)
         .await
         .unwrap_or_default();
@@ -1714,6 +1768,7 @@ pub async fn emit_proposals_from_self_inspection_findings(
                     .await;
                     let mut entries = Vec::new();
                     let mut origin_rel_paths = Vec::new();
+                    let mut origin_content_digest = String::new();
                     if let Some(gh) = git_handle
                         && let Some(ref head_sha) = ws.head_commit_sha
                         && let Ok(git_svc) = gh.acquire()
@@ -1768,6 +1823,26 @@ pub async fn emit_proposals_from_self_inspection_findings(
                                 content_markdown: scrubbed,
                             });
                         }
+                        if !origin_rel_paths.is_empty() {
+                            match crate::self_inspection::compute_origin_paths_digest_from_builtin_git(
+                                &git_svc,
+                                upstream_ws_id,
+                                head_sha,
+                                &origin_rel_paths,
+                            )
+                            .await
+                            {
+                                Ok(Some(d)) => origin_content_digest = d,
+                                Ok(None) => {}
+                                Err(err) => {
+                                    tracing::warn!(
+                                        workspace_id = %upstream_ws_id,
+                                        error = %err,
+                                        "failed computing origin_content_digest for promoted export pack candidate"
+                                    );
+                                }
+                            }
+                        }
                     }
                     if entries.is_empty() {
                         entries.push(SharedKnowledgeEntryInput {
@@ -1783,7 +1858,7 @@ pub async fn emit_proposals_from_self_inspection_findings(
                         taskflow_proto::SharedPackOriginMetadata {
                             origin_workspace_id: upstream_ws_id.to_string(),
                             origin_rel_paths,
-                            origin_content_digest: String::new(),
+                            origin_content_digest,
                             synced_at: chrono::Utc::now()
                                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                             sync_mode: settings.origin_default_sync_mode,
@@ -1828,20 +1903,32 @@ pub async fn emit_proposals_from_self_inspection_findings(
             }
             _ => None,
         };
-        if let Some(inp) = inp_opt
-            && let Err(err) =
-                upsert_and_maybe_auto_apply_proposal(repo, git_handle, transport, inp).await
-        {
-            tracing::warn!(
-                finding_code = %f.code,
-                error = %err,
-                "failed emitting proposal from self-inspection finding"
-            );
+        if let Some(inp) = inp_opt {
+            match upsert_and_maybe_auto_apply_proposal(repo, git_handle, transport, inp).await {
+                Ok(Some(applied))
+                    if applied.status == ProposalStatus::AutoApplied
+                        && applied.target_kind == ProposalTargetKind::GovernanceProfile =>
+                {
+                    refresh_cached_profile(repo, &mut enabled_profiles, &applied.target_id).await;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        finding_code = %f.code,
+                        error = %err,
+                        "failed emitting proposal from self-inspection finding"
+                    );
+                }
+            }
         }
     }
 
     // Subsumed rule retirement scan (GovRuleRetireSubsumed).
-    for prof in &enabled_profiles {
+    for idx in 0..enabled_profiles.len() {
+        let pid = enabled_profiles[idx].profile_id.clone();
+        refresh_cached_profile(repo, &mut enabled_profiles, &pid).await;
+        let prof = enabled_profiles[idx].clone();
+        let mut current_rev = prof.revision;
         let mut covered_tags: Vec<(String, String)> = Vec::new();
         for gr in &prof.spec.guard_rules {
             if gr.enforcement == GuardEnforcementMode::Required {
@@ -1893,16 +1980,21 @@ pub async fn emit_proposals_from_self_inspection_findings(
                         "source": "SELF_INSPECTION_SUBSUMED_SCAN",
                         "subsumed_by_rule_id": by_rule,
                     }),
-                    base_revision: prof.revision,
+                    base_revision: current_rev,
                 };
-                if let Err(err) =
-                    upsert_and_maybe_auto_apply_proposal(repo, git_handle, transport, inp).await
-                {
-                    tracing::warn!(
-                        profile_id = %prof.profile_id,
-                        error = %err,
-                        "failed emitting GovRuleRetireSubsumed proposal"
-                    );
+                match upsert_and_maybe_auto_apply_proposal(repo, git_handle, transport, inp).await {
+                    Ok(Some(applied)) if applied.status == ProposalStatus::AutoApplied => {
+                        refresh_cached_profile(repo, &mut enabled_profiles, &pid).await;
+                        current_rev = enabled_profiles[idx].revision;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            profile_id = %prof.profile_id,
+                            error = %err,
+                            "failed emitting GovRuleRetireSubsumed proposal"
+                        );
+                    }
                 }
             }
         }
@@ -2306,8 +2398,9 @@ mod tests {
     async fn v221_all_nine_proposal_producers_and_l1_auto_apply_work() {
         use taskflow_proto::{
             AutonomyLevel, CreateGovernanceProfileRequest, GovernanceGuardRule,
-            GovernanceProfileCategory, GuardCwdScope, SelfInspectionDimension,
-            SelfInspectionSeverity, UpdateWorkspaceContextExportRequest, WorkspaceExportVisibility,
+            GovernanceProfileCategory, GovernanceVersionMode, GuardCwdScope,
+            SelfInspectionDimension, SelfInspectionSeverity, UpdateWorkspaceContextExportRequest,
+            WorkspaceExportVisibility, WorkspaceGovernanceBindingInput,
         };
         let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
         let transport = AgentTransport::disconnected(String::new());
@@ -2443,6 +2536,22 @@ mod tests {
             .await
             .unwrap();
         }
+        repo.put_workspace_governance_bindings(
+            "WS-PROD-DN",
+            &[WorkspaceGovernanceBindingInput {
+                profile_id: prof.profile_id.clone(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
+                sort_order: 0,
+            }],
+        )
+        .await
+        .unwrap();
         repo.replace_workspace_shared_context_bindings(
             "WS-PROD-DN",
             &[WorkspaceSharedContextBindingInput {
@@ -2548,14 +2657,24 @@ mod tests {
                 .any(|m| m == "Cargo.toml")
         );
 
-        // Remaining kinds stay PENDING (L2).
-        assert_eq!(
-            find_kind(GovernanceKnowledgeProposalKind::GovRuleMergeOrAdd).status,
-            ProposalStatus::Pending
+        // Remaining kinds stay PENDING (L2) and carry fresh base_revision matching post-L1 profile rev.
+        let merge_p = find_kind(GovernanceKnowledgeProposalKind::GovRuleMergeOrAdd);
+        assert_eq!(merge_p.status, ProposalStatus::Pending);
+        assert_eq!(merge_p.target_id, prof.profile_id);
+        assert_eq!(merge_p.base_revision, updated_prof.revision);
+        let merge_dry = dry_run_proposal(&repo, None, merge_p, None).await.unwrap();
+        assert!(
+            merge_dry.ok && !merge_dry.conflict,
+            "expected same-round GovRuleMergeOrAdd dry-run clean, got {merge_dry:?}"
         );
-        assert_eq!(
-            find_kind(GovernanceKnowledgeProposalKind::GovRuleRetireSubsumed).status,
-            ProposalStatus::Pending
+        let retire_p = find_kind(GovernanceKnowledgeProposalKind::GovRuleRetireSubsumed);
+        assert_eq!(retire_p.status, ProposalStatus::Pending);
+        assert_eq!(retire_p.target_id, prof.profile_id);
+        assert_eq!(retire_p.base_revision, updated_prof.revision);
+        let retire_dry = dry_run_proposal(&repo, None, retire_p, None).await.unwrap();
+        assert!(
+            retire_dry.ok && !retire_dry.conflict,
+            "expected same-round GovRuleRetireSubsumed dry-run clean, got {retire_dry:?}"
         );
         assert_eq!(
             find_kind(GovernanceKnowledgeProposalKind::SharedPackPromoteFromExport).status,
@@ -2590,5 +2709,148 @@ mod tests {
             resolve_effective_proposal_autonomy(&settings, &p0_inp),
             AutonomyLevel::L2HumanApprovalRequired
         );
+    }
+
+    #[tokio::test]
+    async fn rcy_90bb_f05_fail_closed_and_auto_apply_forces_advisory() {
+        use taskflow_proto::{CreateGovernanceProfileRequest, GovernanceProfileCategory};
+        let tmp = tempfile::tempdir().unwrap();
+        let db_url = format!("sqlite://{}", tmp.path().join("f05.db").display());
+        let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+        let transport = AgentTransport::disconnected(String::new());
+        let ws = taskflow_proto::CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: Some("WS-F05-UNIT".into()),
+            name: "F05 Unit".into(),
+            work_dir: None,
+            owner_group: "core".into(),
+            common_goal: "f05".into(),
+            retention_policy: Default::default(),
+            git_source: taskflow_proto::GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: Default::default(),
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            process_data_store: None,
+            seed_files: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            auto_review_override: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            resource_bindings: vec![],
+        };
+        repo.create_workspace(ws, None).await.unwrap();
+        let prof = repo
+            .create_governance_profile(CreateGovernanceProfileRequest {
+                slug: "f05-req-clamp".into(),
+                name: "F05 Req Clamp".into(),
+                category: GovernanceProfileCategory::Stack,
+                owner_group: "core".into(),
+                tags: vec![],
+                description: String::new(),
+                enabled: true,
+                spec: GovernanceProfileSpec {
+                    guard_rules: vec![taskflow_proto::GovernanceGuardRule {
+                        rule_id: "g-req".into(),
+                        name: "Required Guard".into(),
+                        file_globs: vec!["**/*.rs".into()],
+                        cwd_scope: taskflow_proto::GuardCwdScope::Workspace,
+                        repo_selector: None,
+                        repo_marker_files: vec![],
+                        command: "cargo check".into(),
+                        enforcement: GuardEnforcementMode::Required,
+                        auto_run: true,
+                        timeout_secs: 60,
+                        platforms: vec![],
+                        required_tools: vec![],
+                        covers_rule_tags: vec![],
+                    }],
+                    ..Default::default()
+                },
+                auto_attach_rules: None,
+            })
+            .await
+            .unwrap();
+
+        // 1) AutoApplied ALWAYS clamps REQUIRED guard to ADVISORY even if diff_json sets REQUIRED.
+        let (prop_clamp, _) = repo
+            .upsert_pending_governance_knowledge_proposal(&UpsertPendingProposalInput {
+                fingerprint: "f05-auto-clamp".into(),
+                kind: GovernanceKnowledgeProposalKind::GovAutoBindWorkspace,
+                autonomy_level: taskflow_proto::AutonomyLevel::L1AutoVerifiedRollbackable,
+                target_kind: ProposalTargetKind::WorkspaceBinding,
+                target_id: "WS-F05-UNIT".into(),
+                title: "Auto bind clamp".into(),
+                summary: "must force ADVISORY".into(),
+                diff_json: serde_json::json!({
+                    "profile_id": prof.profile_id,
+                    "enforcement": "REQUIRED"
+                }),
+                affected_workspace_ids: vec!["WS-F05-UNIT".into()],
+                budget_impact_json: serde_json::json!({}),
+                reason_evidence_json: serde_json::json!({}),
+                base_revision: 0,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let applied = apply_proposal_with_status(
+            &repo,
+            None,
+            &transport,
+            &prop_clamp.proposal_id,
+            None,
+            ProposalStatus::AutoApplied,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.status, ProposalStatus::AutoApplied);
+        let gov = repo.get_workspace_governance("WS-F05-UNIT").await.unwrap();
+        assert_eq!(gov.bindings.len(), 1);
+        assert_eq!(
+            gov.bindings[0].guard_overrides[0].enforcement,
+            Some(GuardEnforcementMode::Advisory)
+        );
+
+        // 2) Missing governance profile fails closed (NotFound) and writes zero bindings.
+        let (prop_missing, _) = repo
+            .upsert_pending_governance_knowledge_proposal(&UpsertPendingProposalInput {
+                fingerprint: "f05-missing-prof".into(),
+                kind: GovernanceKnowledgeProposalKind::GovAutoBindWorkspace,
+                autonomy_level: taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
+                target_kind: ProposalTargetKind::WorkspaceBinding,
+                target_id: "WS-F05-UNIT".into(),
+                title: "Missing profile".into(),
+                summary: "must fail closed".into(),
+                diff_json: serde_json::json!({
+                    "profile_id": "gp-does-not-exist",
+                    "enforcement": "ADVISORY"
+                }),
+                affected_workspace_ids: vec!["WS-F05-UNIT".into()],
+                budget_impact_json: serde_json::json!({}),
+                reason_evidence_json: serde_json::json!({}),
+                base_revision: 0,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let err = apply_workspace_binding_proposal_db(&repo, &prop_missing, true)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TaskFlowError::NotFound(_)),
+            "expected NotFound for missing profile, got {err:?}"
+        );
+        let gov_after = repo.get_workspace_governance("WS-F05-UNIT").await.unwrap();
+        assert_eq!(gov_after.bindings.len(), 1);
     }
 }

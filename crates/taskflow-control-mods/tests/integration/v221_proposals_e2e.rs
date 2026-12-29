@@ -1645,3 +1645,791 @@ async fn v221_auto_attach_create_patch_origin_default_and_freshness_warning_e2e(
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn rcy_90bb_f01_f02_f03_regressions() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::{Arc, Mutex};
+    use taskflow_proto::{
+        AutoAttachRules, CreateNodeRequest, CreateWorkspaceRequest, GitRepoSource,
+        GovernanceGuardRule, GovernanceProfileMutationResponse, GovernanceVersionMode,
+        GuardCwdScope, GuardEnforcementMode, HostInfo, MigrateWorkspaceRequest, MigrationMode,
+        OriginSyncMode, SharedKnowledgePack, SharedKnowledgePackMutationResponse,
+        SharedPackOriginMetadata, SubmitWorkspaceTurnRequest, TUNNEL_INITIAL_STREAM_WINDOW,
+        TUNNEL_PROTOCOL_VERSION, TunnelFrame, WorkspaceGovernanceBindingInput, WorkspaceSeedFile,
+        WorkspaceStatus, decode_tunnel_frame, encode_tunnel_frame,
+    };
+    use tokio_tungstenite::{connect_async, tungstenite::Message as WsMsg};
+
+    let tmp = TempDir::new().unwrap();
+    let admin = "v221-rcy90bb-admin";
+    let (handle, base_url) = start_control(tmp.path(), admin).await;
+    let client = no_proxy_client();
+    let auth = format!("Bearer {admin}");
+    let db_url = format!("sqlite://{}", toml_path(&tmp.path().join("control.db")));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    // --- F-01: Paused workspace + BlockOnRequiredGov -> 409 + rollback to Paused + 0 orphan READY items; WarnAndProceed forwards [Shared Sync Warning] ---
+    let prof_req = repo
+        .create_governance_profile(CreateGovernanceProfileRequest {
+            slug: "rcy90bb-f01-req".into(),
+            name: "RCY90BB F01 Req".into(),
+            category: GovernanceProfileCategory::Core,
+            owner_group: "core".into(),
+            tags: vec![],
+            description: String::new(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "g-req".into(),
+                    name: "Req".into(),
+                    file_globs: vec!["**/*.rs".into()],
+                    cwd_scope: GuardCwdScope::Workspace,
+                    repo_selector: None,
+                    repo_marker_files: vec![],
+                    command: "cargo check".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 60,
+                    platforms: vec![],
+                    required_tools: vec![],
+                    covers_rule_tags: vec![],
+                }],
+                ..Default::default()
+            },
+            auto_attach_rules: Some(AutoAttachRules {
+                enabled: true,
+                owner_groups: vec!["core".into()],
+                stack_markers: vec!["Cargo.toml".into()],
+                repo_url_globs: vec![],
+                default_enforcement: Some(GuardEnforcementMode::Required),
+            }),
+        })
+        .await
+        .unwrap();
+
+    repo.update_automation_policy_settings(&UpdateAutomationPolicySettingsRequest {
+        freshness_barrier_failure_policy: Some(FreshnessBarrierFailurePolicy::BlockOnRequiredGov),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-90bb".into()),
+        name: "90BB Node".into(),
+        endpoint: "tunnel://node-90bb".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50_000,
+        disk_used_mb: 1_000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+
+    let captured_exec_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_for_task = captured_exec_bodies.clone();
+    let mock_tunnel_task = {
+        let ws_url = format!(
+            "{}/internal/v1/nodes/node-90bb/tunnel",
+            base_url.replacen("http://", "ws://", 1)
+        );
+        let mut ws_req =
+            tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                ws_url.as_str(),
+            )
+            .unwrap();
+        ws_req.headers_mut().insert(
+            "X-TaskFlow-Cluster-Token",
+            axum::http::HeaderValue::from_static("v221-cluster-token"),
+        );
+        let (mut mock_ws, _) = connect_async(ws_req).await.unwrap();
+        let hello = encode_tunnel_frame(&TunnelFrame::Hello {
+            node_id: "node-90bb".into(),
+            protocol_version: TUNNEL_PROTOCOL_VERSION,
+            agent_version: "0.2.0-test".into(),
+            control_base_url: None,
+            max_concurrent_streams: 16,
+            initial_window_bytes: TUNNEL_INITIAL_STREAM_WINDOW,
+        })
+        .unwrap();
+        mock_ws.send(WsMsg::Binary(hello.into())).await.unwrap();
+        let _ack = mock_ws.next().await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::spawn(async move {
+            let mut stream_paths = std::collections::HashMap::<u32, String>::new();
+            let mut stream_bodies = std::collections::HashMap::<u32, Vec<u8>>::new();
+            while let Some(Ok(WsMsg::Binary(bytes))) = mock_ws.next().await {
+                let Ok(frame) = decode_tunnel_frame(&bytes) else {
+                    continue;
+                };
+                match frame {
+                    TunnelFrame::OpenStream {
+                        stream_id,
+                        path_and_query: path,
+                        end_stream,
+                        ..
+                    } => {
+                        stream_paths.insert(stream_id, path.clone());
+                        stream_bodies.insert(stream_id, Vec::new());
+                        if end_stream {
+                            let status =
+                                if path.ends_with("/action") || path.ends_with("/items/execute") {
+                                    200
+                                } else {
+                                    503
+                                };
+                            let body = if status == 200 {
+                                b"{\"ok\":true}".to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            let head = encode_tunnel_frame(&TunnelFrame::RespHead {
+                                stream_id,
+                                status,
+                                headers: vec![("content-type".into(), "application/json".into())],
+                                end_stream: body.is_empty(),
+                            })
+                            .unwrap();
+                            let _ = mock_ws.send(WsMsg::Binary(head.into())).await;
+                            if !body.is_empty() {
+                                let d = encode_tunnel_frame(&TunnelFrame::Data {
+                                    stream_id,
+                                    payload: body,
+                                    end_stream: true,
+                                })
+                                .unwrap();
+                                let _ = mock_ws.send(WsMsg::Binary(d.into())).await;
+                            }
+                        }
+                    }
+                    TunnelFrame::Data {
+                        stream_id,
+                        payload: chunk,
+                        end_stream,
+                    } => {
+                        if let Some(buf) = stream_bodies.get_mut(&stream_id) {
+                            buf.extend_from_slice(&chunk);
+                        }
+                        if end_stream {
+                            let path = stream_paths.remove(&stream_id).unwrap_or_default();
+                            let req_body = stream_bodies.remove(&stream_id).unwrap_or_default();
+                            let is_exec = path.ends_with("/items/execute");
+                            if is_exec {
+                                captured_for_task
+                                    .lock()
+                                    .unwrap()
+                                    .push(String::from_utf8_lossy(&req_body).into_owned());
+                            }
+                            let is_ok = path.ends_with("/action") || is_exec;
+                            let status = if is_ok { 200 } else { 503 };
+                            let resp_body = if is_ok {
+                                b"{\"ok\":true}".to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            let head = encode_tunnel_frame(&TunnelFrame::RespHead {
+                                stream_id,
+                                status,
+                                headers: vec![("content-type".into(), "application/json".into())],
+                                end_stream: resp_body.is_empty(),
+                            })
+                            .unwrap();
+                            let _ = mock_ws.send(WsMsg::Binary(head.into())).await;
+                            if !resp_body.is_empty() {
+                                let d = encode_tunnel_frame(&TunnelFrame::Data {
+                                    stream_id,
+                                    payload: resp_body,
+                                    end_stream: true,
+                                })
+                                .unwrap();
+                                let _ = mock_ws.send(WsMsg::Binary(d.into())).await;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+    };
+
+    let (ws_f01, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                workspace_id: Some("WS-90BB-F01".into()),
+                name: "90BB F01".into(),
+                work_dir: None,
+                owner_group: "core".into(),
+                common_goal: "f01".into(),
+                retention_policy: Default::default(),
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: Default::default(),
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                process_data_store: None,
+                seed_files: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                auto_review_override: None,
+                context_manifest: None,
+                governance_bindings: vec![WorkspaceGovernanceBindingInput {
+                    profile_id: prof_req.profile_id.clone(),
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    pinned_revision: None,
+                    enabled: true,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    guard_overrides: vec![],
+                    extra_guard_rules: vec![],
+                    sort_order: 0,
+                }],
+                resource_bindings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws_f01.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-90bb".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "test".into(),
+                reason: "assign".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    repo.atomic_handover_epoch(
+        &ws_f01.workspace_id,
+        &ord.order_id,
+        Some("node-90bb"),
+        WorkspaceStatus::Paused,
+    )
+    .await
+    .unwrap();
+    let (gov_rev, _) = repo
+        .get_workspace_governance_sync_revisions(&ws_f01.workspace_id)
+        .await
+        .unwrap();
+    repo.mark_workspace_governance_synced(&ws_f01.workspace_id, gov_rev + 1)
+        .await
+        .unwrap();
+
+    let blocked_resp = client
+        .post(format!("{base_url}/api/v1/workspaces/WS-90BB-F01/turns"))
+        .header("Authorization", &auth)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "should block on paused".into(),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    let blocked_status = blocked_resp.status();
+    let blocked_body = blocked_resp.text().await.unwrap_or_default();
+    assert_eq!(
+        blocked_status,
+        reqwest::StatusCode::CONFLICT,
+        "expected 409 from Paused Start/Resume freshness barrier, got {blocked_status}: {blocked_body}"
+    );
+    assert!(
+        blocked_body.contains("pre-turn freshness barrier blocked"),
+        "unexpected conflict body: {blocked_body}"
+    );
+    let ws_after_block = repo.get_workspace("WS-90BB-F01").await.unwrap();
+    assert_eq!(ws_after_block.status, WorkspaceStatus::Paused);
+    let items_after_block = repo.list_workspace_items("WS-90BB-F01").await.unwrap();
+    assert!(
+        items_after_block.is_empty(),
+        "expected zero orphan TaskItems after Paused freshness block, got {items_after_block:?}"
+    );
+    assert!(captured_exec_bodies.lock().unwrap().is_empty());
+
+    // Verify dispatch_next_runnable_item_unlocked (AutoScheduler / CONTROL_WORKSPACES_DISPATCH_NEXT)
+    // cannot bypass BlockOnRequiredGov on an IDLE workspace with a READY ACP item.
+    let (ws_f01_idle, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                workspace_id: Some("WS-90BB-F01-IDLE".into()),
+                name: "90BB F01 Idle".into(),
+                work_dir: None,
+                owner_group: "core".into(),
+                common_goal: "f01-idle".into(),
+                retention_policy: Default::default(),
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: Default::default(),
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                process_data_store: None,
+                seed_files: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                auto_review_override: None,
+                context_manifest: None,
+                governance_bindings: vec![WorkspaceGovernanceBindingInput {
+                    profile_id: prof_req.profile_id.clone(),
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    pinned_revision: None,
+                    enabled: true,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    guard_overrides: vec![],
+                    extra_guard_rules: vec![],
+                    sort_order: 0,
+                }],
+                resource_bindings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord_idle = repo
+        .create_migration_order(
+            &ws_f01_idle.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-90bb".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "test".into(),
+                reason: "assign".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    repo.atomic_handover_epoch(
+        &ws_f01_idle.workspace_id,
+        &ord_idle.order_id,
+        Some("node-90bb"),
+        WorkspaceStatus::Idle,
+    )
+    .await
+    .unwrap();
+    let (idle_gov_rev, _) = repo
+        .get_workspace_governance_sync_revisions(&ws_f01_idle.workspace_id)
+        .await
+        .unwrap();
+    repo.mark_workspace_governance_synced(&ws_f01_idle.workspace_id, idle_gov_rev + 1)
+        .await
+        .unwrap();
+    let idle_task: taskflow_proto::WorkTask = client
+        .post(format!(
+            "{base_url}/api/v1/workspaces/WS-90BB-F01-IDLE/tasks"
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({ "name": "blocked task" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let idle_item_resp = client
+        .post(format!(
+            "{base_url}/api/v1/workspaces/WS-90BB-F01-IDLE/tasks/{}/items",
+            idle_task.task_id
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "name": "blocked ready acp item",
+            "driver_mode": "ACP_AGENT",
+            "exec_command": "should stay READY",
+            "driver_config": {
+                "agent_profile": "codex",
+                "prompt": "should stay READY"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(idle_item_resp.status(), reqwest::StatusCode::CREATED);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        captured_exec_bodies.lock().unwrap().is_empty(),
+        "expected dispatch_next_runnable_item_unlocked to block execute RPC under BlockOnRequiredGov"
+    );
+    let idle_items_after = repo.list_workspace_items("WS-90BB-F01-IDLE").await.unwrap();
+    assert_eq!(idle_items_after.len(), 1);
+    assert_eq!(
+        idle_items_after[0].status,
+        taskflow_proto::TaskItemStatus::Ready
+    );
+
+    // Switch to WarnAndProceed -> Paused Start/Resume dispatches and injects [Shared Sync Warning]
+    repo.update_automation_policy_settings(&UpdateAutomationPolicySettingsRequest {
+        freshness_barrier_failure_policy: Some(FreshnessBarrierFailurePolicy::WarnAndProceed),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let warn_resp = client
+        .post(format!("{base_url}/api/v1/workspaces/WS-90BB-F01/turns"))
+        .header("Authorization", &auth)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "should warn and proceed".into(),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    let warn_status = warn_resp.status();
+    let warn_body = warn_resp.text().await.unwrap_or_default();
+    assert_eq!(
+        warn_status,
+        reqwest::StatusCode::OK,
+        "expected 200 under WarnAndProceed, got {warn_status}: {warn_body}"
+    );
+    let execs = captured_exec_bodies.lock().unwrap().clone();
+    assert_eq!(execs.len(), 1, "expected 1 execute RPC call");
+    assert!(
+        execs[0].contains("[Shared Sync Warning]"),
+        "expected [Shared Sync Warning] in execute payload, got {}",
+        execs[0]
+    );
+    mock_tunnel_task.abort();
+
+    // --- F-02: SharedPackPromoteFromExport with empty origin_content_digest backfills real 16-hex digest from BuiltinGit ---
+    let ws_orig_resp = client
+        .post(format!("{base_url}/api/v1/workspaces"))
+        .header("Authorization", &auth)
+        .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: Some("WS-90BB-ORIG".into()),
+            name: "90BB Origin".into(),
+            work_dir: None,
+            owner_group: "core".into(),
+            common_goal: "origin".into(),
+            retention_policy: Default::default(),
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: Default::default(),
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            process_data_store: None,
+            seed_files: vec![WorkspaceSeedFile {
+                path: "docs/spec.md".into(),
+                content: "# Spec v1\nhello".into(),
+            }],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            auto_review_override: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            resource_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_orig_resp.status(), reqwest::StatusCode::CREATED);
+
+    let promote_req = CreateSharedKnowledgePackRequest {
+        slug: "rcy90bb-promoted".into(),
+        name: "RCY90BB Promoted".into(),
+        owner_group: Some("core".into()),
+        tags: vec![],
+        description: String::new(),
+        visibility: KnowledgeVisibility::AllWorkspaces,
+        allowed_workspace_ids: vec![],
+        entries: vec![SharedKnowledgeEntryInput {
+            path: "docs/spec.md".into(),
+            title: "Spec".into(),
+            content_markdown: "# Spec v1\nhello".into(),
+        }],
+        origin_metadata: Some(SharedPackOriginMetadata {
+            origin_workspace_id: "WS-90BB-ORIG".into(),
+            origin_rel_paths: vec!["docs/spec.md".into()],
+            origin_content_digest: String::new(),
+            synced_at: String::new(),
+            sync_mode: OriginSyncMode::Manual,
+            last_auto_sync_error: None,
+            auto_sync_paused: false,
+        }),
+        auto_attach_rules: None,
+    };
+    let (promo_prop, _) = repo
+        .upsert_pending_governance_knowledge_proposal(&UpsertPendingProposalInput {
+            fingerprint: "rcy90bb-promote-digest".into(),
+            kind: GovernanceKnowledgeProposalKind::SharedPackPromoteFromExport,
+            autonomy_level: AutonomyLevel::L2HumanApprovalRequired,
+            target_kind: ProposalTargetKind::KnowledgePack,
+            target_id: "WS-90BB-ORIG".into(),
+            title: "Promote with digest".into(),
+            summary: "backfill digest".into(),
+            diff_json: json!({ "create_request": promote_req }),
+            affected_workspace_ids: vec![],
+            budget_impact_json: json!({}),
+            reason_evidence_json: json!({}),
+            base_revision: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let app_promo = client
+        .post(format!(
+            "{base_url}/api/v1/governance-knowledge/proposals/{}/apply",
+            promo_prop.proposal_id
+        ))
+        .header("Authorization", &auth)
+        .json(&ApplyProposalRequest {
+            replace_target_index: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(app_promo.status(), reqwest::StatusCode::OK);
+    let promoted_pack = repo
+        .list_shared_knowledge_packs(None, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.slug == "rcy90bb-promoted")
+        .unwrap();
+    let promo_meta = promoted_pack.origin_metadata.unwrap();
+    assert_eq!(
+        promo_meta.origin_content_digest.len(),
+        16,
+        "expected 16-hex origin_content_digest, got {:?}",
+        promo_meta.origin_content_digest
+    );
+    assert!(!promo_meta.synced_at.trim().is_empty());
+
+    // --- F-03: Governance profile & knowledge pack preserve omitted auto_attach_rules, clear on explicit null OR clear_auto_attach_rules: true ---
+    let gp_omit: GovernanceProfileMutationResponse = client
+        .put(format!(
+            "{base_url}/api/v1/governance/profiles/{}",
+            prof_req.profile_id
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "name": prof_req.name,
+            "category": prof_req.category,
+            "owner_group": prof_req.owner_group,
+            "tags": [],
+            "description": "omit preserves",
+            "enabled": true,
+            "spec": prof_req.spec,
+            "change_note": "omit",
+            "auto_sync": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(gp_omit.profile.auto_attach_rules.is_some());
+
+    let gp_null: GovernanceProfileMutationResponse = client
+        .put(format!(
+            "{base_url}/api/v1/governance/profiles/{}",
+            prof_req.profile_id
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "name": prof_req.name,
+            "category": prof_req.category,
+            "owner_group": prof_req.owner_group,
+            "tags": [],
+            "description": "explicit null clears",
+            "enabled": true,
+            "spec": prof_req.spec,
+            "change_note": "null",
+            "auto_sync": false,
+            "auto_attach_rules": null
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(gp_null.profile.auto_attach_rules.is_none());
+
+    let gp_re_set: GovernanceProfileMutationResponse = client
+        .put(format!(
+            "{base_url}/api/v1/governance/profiles/{}",
+            prof_req.profile_id
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "name": prof_req.name,
+            "category": prof_req.category,
+            "owner_group": prof_req.owner_group,
+            "tags": [],
+            "description": "re-set",
+            "enabled": true,
+            "spec": prof_req.spec,
+            "change_note": "re-set",
+            "auto_sync": false,
+            "auto_attach_rules": {
+                "enabled": true,
+                "owner_groups": ["core"],
+                "stack_markers": ["Cargo.toml"],
+                "repo_url_globs": []
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(gp_re_set.profile.auto_attach_rules.is_some());
+
+    let gp_flag_clear: GovernanceProfileMutationResponse = client
+        .put(format!(
+            "{base_url}/api/v1/governance/profiles/{}",
+            prof_req.profile_id
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "name": prof_req.name,
+            "category": prof_req.category,
+            "owner_group": prof_req.owner_group,
+            "tags": [],
+            "description": "flag clears",
+            "enabled": true,
+            "spec": prof_req.spec,
+            "change_note": "flag clear",
+            "auto_sync": false,
+            "clear_auto_attach_rules": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(gp_flag_clear.profile.auto_attach_rules.is_none());
+
+    let skp_with_aa: SharedKnowledgePack = client
+        .post(format!("{base_url}/api/v1/shared-knowledge/packs"))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "slug": "rcy90bb-skp-aa",
+            "name": "RCY90BB SKP AA",
+            "owner_group": "core",
+            "tags": [],
+            "description": "",
+            "visibility": "ALL_WORKSPACES",
+            "allowed_workspace_ids": [],
+            "entries": [{ "path": "a.md", "title": "A", "content_markdown": "# A" }],
+            "auto_attach_rules": {
+                "enabled": true,
+                "owner_groups": ["core"],
+                "stack_markers": ["package.json"],
+                "repo_url_globs": []
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(skp_with_aa.auto_attach_rules.is_some());
+
+    let skp_omit: SharedKnowledgePackMutationResponse = client
+        .put(format!(
+            "{base_url}/api/v1/shared-knowledge/packs/{}",
+            skp_with_aa.pack_id
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({ "description": "omit preserves" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(skp_omit.pack.auto_attach_rules.is_some());
+
+    let skp_null: SharedKnowledgePackMutationResponse = client
+        .put(format!(
+            "{base_url}/api/v1/shared-knowledge/packs/{}",
+            skp_with_aa.pack_id
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({ "auto_attach_rules": null }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(skp_null.pack.auto_attach_rules.is_none());
+
+    let skp_re_set: SharedKnowledgePackMutationResponse = client
+        .put(format!(
+            "{base_url}/api/v1/shared-knowledge/packs/{}",
+            skp_with_aa.pack_id
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "auto_attach_rules": {
+                "enabled": true,
+                "owner_groups": ["core"],
+                "stack_markers": ["package.json"],
+                "repo_url_globs": []
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(skp_re_set.pack.auto_attach_rules.is_some());
+
+    let skp_flag_clear: SharedKnowledgePackMutationResponse = client
+        .put(format!(
+            "{base_url}/api/v1/shared-knowledge/packs/{}",
+            skp_with_aa.pack_id
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({ "clear_auto_attach_rules": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(skp_flag_clear.pack.auto_attach_rules.is_none());
+
+    drop(repo);
+    handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await
+        .unwrap();
+}

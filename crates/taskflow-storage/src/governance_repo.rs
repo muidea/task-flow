@@ -1178,6 +1178,7 @@ impl TaskFlowRepo {
             Some(aa) => Some(serde_json::to_string(aa).map_err(|e| {
                 TaskFlowError::Internal(format!("serialize auto_attach_rules: {e}"))
             })?),
+            None if req.clear_auto_attach_rules => None,
             None => current
                 .auto_attach_rules
                 .as_ref()
@@ -4184,6 +4185,7 @@ mod tests {
                     change_note: "bump to rev 2".to_string(),
                     auto_sync: true,
                     auto_attach_rules: None,
+                    clear_auto_attach_rules: false,
                 },
             )
             .await
@@ -4530,6 +4532,7 @@ mod tests {
                     change_note: "replace guard-a with guard-b".to_string(),
                     auto_sync: false,
                     auto_attach_rules: None,
+                    clear_auto_attach_rules: false,
                 },
             )
             .await
@@ -4675,6 +4678,7 @@ mod tests {
                     change_note: "disable profile".to_string(),
                     auto_sync: true,
                     auto_attach_rules: None,
+                    clear_auto_attach_rules: false,
                 },
             )
             .await
@@ -4887,6 +4891,7 @@ mod tests {
                     change_note: "rev 2".to_string(),
                     auto_sync: false,
                     auto_attach_rules: None,
+                    clear_auto_attach_rules: false,
                 },
             )
             .await
@@ -4916,6 +4921,7 @@ mod tests {
                     change_note: "rev 3 custom globs".to_string(),
                     auto_sync: false,
                     auto_attach_rules: None,
+                    clear_auto_attach_rules: false,
                 },
             )
             .await

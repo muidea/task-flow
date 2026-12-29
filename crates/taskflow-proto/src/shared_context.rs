@@ -602,6 +602,8 @@ pub fn extract_openapi_headings(content: &str) -> Vec<SharedDocHeading> {
     }
     let mut sec = YamlSection::None;
     let mut sec_child_indent: Option<usize> = None;
+    let mut components_child_indent: Option<usize> = None;
+    let mut schemas_indent: Option<usize> = None;
     let mut cur_entry: Option<(String, usize, usize)> = None;
 
     for (idx, line) in lines.iter().enumerate() {
@@ -619,24 +621,37 @@ pub fn extract_openapi_headings(content: &str) -> Vec<SharedDocHeading> {
             cur_entry = None;
         }
 
-        let Some(key) = strip_yaml_key(trimmed_start) else {
-            continue;
-        };
-
         if indent == 0 {
             sec_child_indent = None;
-            sec = match key {
-                "paths" => YamlSection::Paths,
-                "components" => YamlSection::Components,
+            components_child_indent = None;
+            schemas_indent = None;
+            sec = match strip_yaml_key(trimmed_start) {
+                Some("paths") => YamlSection::Paths,
+                Some("components") => YamlSection::Components,
                 _ => YamlSection::None,
             };
             continue;
         }
 
+        if sec == YamlSection::Schemas
+            && let Some(s_indent) = schemas_indent
+            && indent <= s_indent
+        {
+            sec = YamlSection::Components;
+            sec_child_indent = None;
+            schemas_indent = None;
+        }
+
+        let Some(key) = strip_yaml_key(trimmed_start) else {
+            continue;
+        };
+
         match sec {
             YamlSection::Components => {
-                if key == "schemas" {
+                let target_indent = *components_child_indent.get_or_insert(indent);
+                if indent == target_indent && key == "schemas" {
                     sec = YamlSection::Schemas;
+                    schemas_indent = Some(indent);
                     sec_child_indent = None;
                 }
             }
@@ -669,8 +684,32 @@ pub fn extract_openapi_headings(content: &str) -> Vec<SharedDocHeading> {
     out
 }
 
+fn try_parse_proto_decl(buf: &str, line_idx: usize) -> Option<(u8, String, usize)> {
+    let mut parts = buf.split_whitespace();
+    let kw = parts.next()?;
+    let raw_name = parts.next()?;
+    let level = match kw {
+        "service" => 1u8,
+        "message" | "enum" => 2u8,
+        _ => return None,
+    };
+    let name: String = raw_name
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    Some((
+        level,
+        clip_heading_title(&format!("{kw} {name}"), 80),
+        line_idx,
+    ))
+}
+
 /// Extracts top-level Protocol Buffers `service`, `message`, and `enum` declarations with
-/// 1-based line ranges and 12-hex SHA-256 content hashes (ignoring `//` and `/* ... */` comments).
+/// 1-based line ranges and 12-hex SHA-256 content hashes (single-pass char-level lexer that
+/// ignores `//` and `/* ... */` comments outside quoted strings and preserves UTF-8).
 pub fn extract_proto_headings(content: &str) -> Vec<SharedDocHeading> {
     let lines: Vec<&str> = content.lines().collect();
     if lines.is_empty() {
@@ -683,90 +722,82 @@ pub fn extract_proto_headings(content: &str) -> Vec<SharedDocHeading> {
     let mut active: Option<(u8, String, usize, i32)> = None;
 
     for (idx, line) in lines.iter().enumerate() {
-        let mut cleaned = String::with_capacity(line.len());
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
+        let mut in_str: Option<char> = None;
+        let mut escape = false;
+        let mut token_buf = String::new();
+        let mut chars = line.chars().peekable();
+
+        while let Some(ch) = chars.next() {
             if in_block_comment {
-                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                if ch == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
                     in_block_comment = false;
-                    i += 2;
-                } else {
-                    i += 1;
+                    if depth == 0 && active.is_none() && pending.is_none() {
+                        token_buf.push(' ');
+                    }
                 }
                 continue;
             }
-            if bytes[i] == b'/' && i + 1 < bytes.len() {
-                if bytes[i + 1] == b'/' {
-                    break;
-                }
-                if bytes[i + 1] == b'*' {
-                    in_block_comment = true;
-                    i += 2;
-                    continue;
-                }
-            }
-            cleaned.push(bytes[i] as char);
-            i += 1;
-        }
-
-        let trimmed = cleaned.trim();
-        if depth == 0 && active.is_none() && pending.is_none() {
-            let mut parts = trimmed.split_whitespace();
-            if let (Some(kw), Some(raw_name)) = (parts.next(), parts.next()) {
-                let lvl = match kw {
-                    "service" => Some(1u8),
-                    "message" | "enum" => Some(2u8),
-                    _ => None,
-                };
-                if let Some(level) = lvl {
-                    let name: String = raw_name
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .collect();
-                    if !name.is_empty() {
-                        pending =
-                            Some((level, clip_heading_title(&format!("{kw} {name}"), 80), idx));
-                    }
-                }
-            }
-        }
-
-        let mut in_str = false;
-        let mut escape = false;
-        for ch in trimmed.chars() {
-            if in_str {
+            if let Some(q) = in_str {
                 if escape {
                     escape = false;
                 } else if ch == '\\' {
                     escape = true;
-                } else if ch == '"' {
-                    in_str = false;
+                } else if ch == q {
+                    in_str = None;
                 }
                 continue;
             }
             match ch {
-                '"' => in_str = true,
+                '/' if chars.peek() == Some(&'/') => break,
+                '/' if chars.peek() == Some(&'*') => {
+                    chars.next();
+                    in_block_comment = true;
+                    if depth == 0 && active.is_none() && pending.is_none() {
+                        token_buf.push(' ');
+                    }
+                }
+                '"' | '\'' => {
+                    in_str = Some(ch);
+                }
                 '{' => {
+                    if depth == 0 && active.is_none() && pending.is_none() {
+                        pending = try_parse_proto_decl(&token_buf, idx);
+                    }
+                    token_buf.clear();
                     depth += 1;
                     if let Some((lvl, title, start_idx)) = pending.take() {
                         active = Some((lvl, title, start_idx, depth));
                     }
                 }
                 '}' => {
+                    token_buf.clear();
                     if let Some((lvl, ref title, start_idx, active_depth)) = active
                         && depth == active_depth
                     {
                         push_bounded_heading(&mut out, &lines, lvl, title.clone(), start_idx, idx);
                         active = None;
+                        if out.len() >= 64 {
+                            return out;
+                        }
                     }
                     depth = (depth - 1).max(0);
                 }
-                _ => {}
+                ';' => {
+                    if depth == 0 {
+                        token_buf.clear();
+                        pending = None;
+                    }
+                }
+                _ => {
+                    if depth == 0 && active.is_none() && pending.is_none() {
+                        token_buf.push(ch);
+                    }
+                }
             }
         }
-        if out.len() >= 64 {
-            break;
+        if depth == 0 && active.is_none() && pending.is_none() && !token_buf.trim().is_empty() {
+            pending = try_parse_proto_decl(&token_buf, idx);
         }
     }
     out
@@ -1001,6 +1032,8 @@ pub struct UpdateSharedKnowledgePackRequest {
     pub origin_metadata: Option<crate::SharedPackOriginMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_attach_rules: Option<crate::governance::AutoAttachRules>,
+    #[serde(default)]
+    pub clear_auto_attach_rules: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2459,5 +2492,68 @@ enum OrderState {
         );
         let p_chg = compute_changed_heading_sections(&h_p1, &h_p2);
         assert!(p_chg.iter().any(|s| s.starts_with("message OrderReq (")));
+    }
+
+    #[test]
+    fn rcy_90bb_f04_proto_strings_utf8_and_openapi_yaml_sibling_sections() {
+        let proto = r#"syntax = "proto3";
+// 中文行注释：service NotAService {
+/* 多行
+   中文块注释 message NotAMessage { } */
+service OrderGateway {
+  rpc ListOrders(ListReq) returns (ListResp) {
+    option (google.api.http) = { get: "https://api.example.com/v1/orders" };
+  }
+  rpc Note(ListReq) returns (ListResp) {
+    option (custom.doc) = "/* not a block comment */ 中文";
+    option (custom.alt) = 'https://single.example.com/{}';
+  }
+}
+message ListReq {
+  string query = 1;
+}
+enum ListState {
+  LIST_STATE_UNSPECIFIED = 0;
+}
+"#;
+        let hp = extract_structured_doc_headings("proto/gateway.proto", proto);
+        assert_eq!(hp.len(), 3, "expected 3 headings, got {hp:?}");
+        assert_eq!(hp[0].title, "service OrderGateway");
+        assert_eq!(hp[0].start_line, 5);
+        assert_eq!(hp[0].end_line, 13);
+        assert_eq!(hp[1].title, "message ListReq");
+        assert_eq!(hp[1].start_line, 14);
+        assert_eq!(hp[1].end_line, 16);
+        assert_eq!(hp[2].title, "enum ListState");
+        assert_eq!(hp[2].start_line, 17);
+        assert_eq!(hp[2].end_line, 19);
+
+        let yaml = r#"openapi: 3.1.0
+paths:
+  /v1/orders:
+    get:
+      summary: list
+components:
+  schemas:
+    Order:
+      type: object
+    Item:
+      type: object
+  securitySchemes:
+    BearerAuth:
+      type: http
+  parameters:
+    Filter:
+      schemas:
+        NestedIgnored:
+          type: string
+"#;
+        let hy = extract_structured_doc_headings("api/openapi.yaml", yaml);
+        let titles: Vec<&str> = hy.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["path /v1/orders", "schema Order", "schema Item"],
+            "unexpected OpenAPI YAML headings: {hy:?}"
+        );
     }
 }
