@@ -367,7 +367,7 @@ function createDiffHarness(apiOverrides = {}) {
     .replace(/bootstrap\(\);/, '');
   vm.runInContext(
     stripped +
-      '\n;globalThis.__gd = { state, gitDiffState, parseDirtySampleEntryPath, splitDiffFilePath, parseUnifiedDiffPatch, computeIntralineDiffSegments, buildSplitDiffRows, renderUnifiedDiffHtml, renderSplitDiffHtml, findDirtyFileMetaInGitStatus, resolveMultiRepoPathForDiff, renderGitDirtySamplePanel, renderWorkspaceConsoleGitPopover, openWorkspaceGitDiffModal, closeWorkspaceGitDiffModal, loadWorkspaceGitDiffFiles, loadWorkspaceGitDiffFile, renderWorkspaceGitDiffModal, openModal, closeModal };',
+      '\n;globalThis.__gd = { state, gitDiffState, parseDirtySampleEntryPath, splitDiffFilePath, parseUnifiedDiffPatch, computeIntralineDiffSegments, buildSplitDiffRows, renderUnifiedDiffHtml, renderSplitDiffHtml, findDirtyFileMetaInGitStatus, resolveMultiRepoPathForDiff, getGitDiffRepoSelectorInfo, renderGitDirtySamplePanel, renderWorkspaceConsoleGitPopover, openWorkspaceGitDiffModal, closeWorkspaceGitDiffModal, loadWorkspaceGitDiffFiles, loadWorkspaceGitDiffFile, renderWorkspaceGitDiffModal, openModal, closeModal };',
     sandbox
   );
 
@@ -1227,4 +1227,191 @@ test('git diff summary shows ahead/diverged commit hint only when unpushed live 
   };
   hooks.renderWorkspaceGitDiffModal();
   assert.ok(!summaryEl.innerHTML.includes('待推送提交'));
+});
+
+test('multi-repo diff modal filters project dropdown to changed repos, auto-redirects on mode/refresh, handles all-clean, and falls back to wsGitStatusById', async () => {
+  let apiHandler = null;
+  let pendingSwitchResolve = null;
+  const h = createDiffHarness({
+    getWorkspaceGitDiffFiles: (wsId, opts) => apiHandler(wsId, opts),
+    getWorkspaceGitDiffFile: async (_wsId, opts) => ({
+      workspace_id: 'WS-FILTER',
+      scope: 'DATA',
+      repo_id: opts.repoId || 'dirty-b',
+      mode: opts.mode,
+      path: opts.path,
+      status: 'MODIFIED',
+      additions: 1,
+      deletions: 0,
+      patch: '@@ -1,1 +1,1 @@\n-old\n+new\n',
+    }),
+  });
+  const { hooks, domById, calls } = h;
+  const wsId = 'WS-FILTER';
+  const repoSel = domById.get('gd-repo-select');
+  const summaryEl = domById.get('gd-summary-bar');
+  const listEl = domById.get('gd-file-list');
+  const bodyEl = domById.get('gd-diff-body');
+  const subEl = domById.get('gd-sub');
+
+  hooks.state.workspaces = [
+    {
+      workspace_id: wsId,
+      name: 'Filter WS',
+      process_data_store: {
+        enabled: true,
+        layout_mode: 'MULTI_SUBDIR',
+        repos: [
+          { repo_id: 'clean-a', mount_path: 'clean-a', sync_policy: 'AUTO_COMMIT_PUSH' },
+          { repo_id: 'dirty-b', mount_path: 'dirty-b', sync_policy: 'AUTO_COMMIT_PUSH' },
+          { repo_id: 'ro-dirty', mount_path: 'ro-dirty', sync_policy: 'READ_ONLY_PULL' },
+        ],
+      },
+    },
+  ];
+
+  // 1. Open scope=data without repoId -> sends repoId:'' and renders only changed repos with counts
+  apiHandler = async (_w, opts) => ({
+    workspace_id: wsId,
+    scope: 'DATA',
+    repo_id: opts.repoId || 'dirty-b',
+    mode: opts.mode,
+    branch: 'master',
+    head_sha: 'aaaa1111',
+    base_ref: 'HEAD',
+    base_sha: 'aaaa1111',
+    target_label: '工作树 (含未提交)',
+    total_files: opts.repoId === 'ro-dirty' ? 1 : 3,
+    total_additions: 4,
+    total_deletions: 1,
+    files: [{ path: 'src/app.rs', status: 'MODIFIED', additions: 4, deletions: 1 }],
+    repo_summaries: [
+      { repo_id: 'clean-a', mount_path: 'clean-a', sync_policy: 'AUTO_COMMIT_PUSH', has_changes: false, changed_files: 0 },
+      { repo_id: 'dirty-b', mount_path: 'dirty-b', sync_policy: 'AUTO_COMMIT_PUSH', has_changes: true, changed_files: 3 },
+      { repo_id: 'ro-dirty', mount_path: 'ro-dirty', sync_policy: 'READ_ONLY_PULL', has_changes: true, changed_files: 1 },
+    ],
+  });
+  await hooks.openWorkspaceGitDiffModal(wsId, { scope: 'data' });
+  assert.equal(calls.getWorkspaceGitDiffFiles[0].opts.repoId, '');
+  assert.equal(hooks.gitDiffState.repoId, 'dirty-b');
+  assert.equal(repoSel.disabled, false);
+  assert.ok(!repoSel.innerHTML.includes('clean-a'));
+  assert.ok(repoSel.innerHTML.includes('dirty-b (3)'));
+  assert.ok(repoSel.innerHTML.includes('ro-dirty (1 · 只读)'));
+  assert.ok(summaryEl.innerHTML.includes('变更项目 2/3'));
+
+  // 2. Switching between changed repos keeps filtered dropdown intact (no clean-a flicker) during in-flight fetch
+  apiHandler = () =>
+    new Promise(resolve => {
+      pendingSwitchResolve = resolve;
+    });
+  repoSel.value = 'ro-dirty';
+  repoSel.dispatch('change');
+  assert.ok(!repoSel.innerHTML.includes('clean-a'));
+  assert.ok(repoSel.innerHTML.includes('dirty-b (3)'));
+  assert.ok(repoSel.innerHTML.includes('ro-dirty (1 · 只读)'));
+  pendingSwitchResolve({
+    workspace_id: wsId,
+    scope: 'DATA',
+    repo_id: 'ro-dirty',
+    mode: 'working_tree',
+    total_files: 1,
+    files: [{ path: 'README.md', status: 'MODIFIED', additions: 1, deletions: 0 }],
+    repo_summaries: [
+      { repo_id: 'clean-a', mount_path: 'clean-a', sync_policy: 'AUTO_COMMIT_PUSH', has_changes: false, changed_files: 0 },
+      { repo_id: 'dirty-b', mount_path: 'dirty-b', sync_policy: 'AUTO_COMMIT_PUSH', has_changes: true, changed_files: 3 },
+      { repo_id: 'ro-dirty', mount_path: 'ro-dirty', sync_policy: 'READ_ONLY_PULL', has_changes: true, changed_files: 1 },
+    ],
+  });
+  await new Promise(r => setTimeout(r, 0));
+
+  // 3. Refresh after current repo becomes clean auto-redirects to remaining changed repo in 1 hop
+  const prevLen = calls.getWorkspaceGitDiffFiles.length;
+  apiHandler = async (_w, opts) => ({
+    workspace_id: wsId,
+    scope: 'DATA',
+    repo_id: opts.repoId || 'dirty-b',
+    mode: opts.mode,
+    total_files: opts.repoId === 'dirty-b' ? 2 : 0,
+    files:
+      opts.repoId === 'dirty-b'
+        ? [{ path: 'src/b.rs', status: 'MODIFIED', additions: 2, deletions: 0 }]
+        : [],
+    repo_summaries: [
+      { repo_id: 'clean-a', mount_path: 'clean-a', sync_policy: 'AUTO_COMMIT_PUSH', has_changes: false, changed_files: 0 },
+      { repo_id: 'dirty-b', mount_path: 'dirty-b', sync_policy: 'AUTO_COMMIT_PUSH', has_changes: true, changed_files: 2 },
+      { repo_id: 'ro-dirty', mount_path: 'ro-dirty', sync_policy: 'READ_ONLY_PULL', has_changes: false, changed_files: 0 },
+    ],
+  });
+  await hooks.loadWorkspaceGitDiffFiles({ preferredPath: 'README.md', fromRefresh: true });
+  assert.equal(calls.getWorkspaceGitDiffFiles.length - prevLen, 2);
+  assert.equal(hooks.gitDiffState.repoId, 'dirty-b');
+  assert.ok(!repoSel.innerHTML.includes('ro-dirty'));
+  assert.ok(repoSel.innerHTML.includes('dirty-b (2)'));
+  assert.ok(summaryEl.innerHTML.includes('变更项目 1/3'));
+
+  // 4. All-clean state disables #gd-repo-select with 0/3 copy and empty notice
+  apiHandler = async () => ({
+    workspace_id: wsId,
+    scope: 'DATA',
+    repo_id: 'clean-a',
+    mode: 'working_tree',
+    total_files: 0,
+    files: [],
+    repo_summaries: [
+      { repo_id: 'clean-a', mount_path: 'clean-a', sync_policy: 'AUTO_COMMIT_PUSH', has_changes: false, changed_files: 0 },
+      { repo_id: 'dirty-b', mount_path: 'dirty-b', sync_policy: 'AUTO_COMMIT_PUSH', has_changes: false, changed_files: 0 },
+      { repo_id: 'ro-dirty', mount_path: 'ro-dirty', sync_policy: 'READ_ONLY_PULL', has_changes: false, changed_files: 0 },
+    ],
+  });
+  await hooks.loadWorkspaceGitDiffFiles({ fromRefresh: true });
+  assert.equal(hooks.gitDiffState.repoId, '');
+  assert.equal(repoSel.disabled, true);
+  assert.ok(repoSel.innerHTML.includes('无变更项目 (0/3)'));
+  assert.ok(summaryEl.innerHTML.includes('变更项目 0/3'));
+  assert.ok(subEl.textContent.includes('全部 3 个项目均无文件变化'));
+  assert.ok(listEl.innerHTML.includes('全部 3 个项目均无变更文件'));
+  assert.ok(bodyEl.innerHTML.includes('全部 3 个项目均无变更文件'));
+
+  // 5. Mode switch auto-redirect single-hop guard (no infinite loop even if backend summaries disagree)
+  const loopStart = calls.getWorkspaceGitDiffFiles.length;
+  hooks.gitDiffState.repoId = 'clean-a';
+  apiHandler = async (_w, opts) => ({
+    workspace_id: wsId,
+    scope: 'DATA',
+    repo_id: opts.repoId === 'dirty-b' ? 'clean-a' : 'clean-a',
+    mode: opts.mode,
+    total_files: 0,
+    files: [],
+    repo_summaries: [
+      { repo_id: 'clean-a', mount_path: 'clean-a', sync_policy: 'AUTO_COMMIT_PUSH', has_changes: false, changed_files: 0 },
+      { repo_id: 'dirty-b', mount_path: 'dirty-b', sync_policy: 'AUTO_COMMIT_PUSH', has_changes: true, changed_files: 1 },
+    ],
+  });
+  await hooks.loadWorkspaceGitDiffFiles();
+  assert.equal(calls.getWorkspaceGitDiffFiles.length - loopStart, 2);
+
+  // 6. Legacy Agent fallback (no repo_summaries) filters via wsGitStatusById
+  hooks.closeModal('ws-git-diff-modal');
+  assert.equal(hooks.gitDiffState.repoSummaries.length, 0);
+  assert.equal(hooks.gitDiffState.repoSummariesWsId, null);
+  hooks.state.wsGitStatusById[wsId] = {
+    layout_mode: 'MULTI_SUBDIR',
+    data_repos: [
+      { repo_id: 'clean-a', mount_path: 'clean-a', enabled: true, status: { source: 'AGENT_LIVE', dirty_count: 0, sync_state: 'IN_SYNC' } },
+      { repo_id: 'dirty-b', mount_path: 'dirty-b', enabled: true, status: { source: 'AGENT_LIVE', dirty_count: 4, sync_state: 'IN_SYNC' } },
+      { repo_id: 'ro-dirty', mount_path: 'ro-dirty', enabled: true, status: { source: 'AGENT_LIVE', dirty_count: 0, sync_state: 'AHEAD', ahead_count: 1 } },
+    ],
+  };
+  const wtInfo = hooks.getGitDiffRepoSelectorInfo(wsId, 'working_tree');
+  assert.equal(wtInfo.hasAuthoritative, false);
+  assert.equal(wtInfo.hasStatusFallback, true);
+  assert.equal(wtInfo.changedRepos.length, 1);
+  assert.equal(wtInfo.changedRepos[0].repo_id, 'dirty-b');
+  assert.equal(wtInfo.changedRepos[0].changed_files, 4);
+
+  const unpInfo = hooks.getGitDiffRepoSelectorInfo(wsId, 'unpushed');
+  assert.equal(unpInfo.changedRepos.length, 2);
+  assert.equal(unpInfo.changedRepos[1].repo_id, 'ro-dirty');
+  assert.equal(unpInfo.changedRepos[1].countUnknown, true);
 });

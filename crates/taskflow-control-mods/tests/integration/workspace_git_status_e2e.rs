@@ -4275,3 +4275,212 @@ async fn paused_fenced_workspace_refresh_patch_and_acp_option_probe_e2e_inner() 
         .shutdown_checked(ShutdownOptions::default())
         .await;
 }
+
+#[tokio::test]
+async fn e2e_v26_multi_repo_git_diff_repo_summaries_and_changed_filtering() {
+    let tmp = TempDir::new().unwrap();
+    let ctrl_dir = tmp.path().join("control");
+    let agent_ws_root = tmp.path().join("agent-a/ws-root");
+    let agent_scratch = tmp.path().join("agent-a/scratch");
+    std::fs::create_dir_all(&ctrl_dir).unwrap();
+    std::fs::create_dir_all(&agent_ws_root).unwrap();
+    std::fs::create_dir_all(&agent_scratch).unwrap();
+
+    let init_bare = |name: &str, fname: &str, body: &str| -> String {
+        let bare = tmp.path().join(format!("{name}.git"));
+        let seed = tmp.path().join(format!("seed-{name}"));
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+        run_git_sync(&bare, &["init", "--bare", "-b", "main"]);
+        run_git_sync(&seed, &["init", "-b", "main"]);
+        run_git_sync(&seed, &["config", "core.autocrlf", "false"]);
+        run_git_sync(&seed, &["config", "user.name", "Seed Bot"]);
+        run_git_sync(&seed, &["config", "user.email", "seed@localhost"]);
+        let url = format!("file://{}", bare.to_string_lossy());
+        run_git_sync(&seed, &["remote", "add", "origin", &url]);
+        std::fs::write(seed.join(fname), body).unwrap();
+        run_git_sync(&seed, &["add", "-A"]);
+        run_git_sync(&seed, &["commit", "-m", &format!("init {name}")]);
+        run_git_sync(&seed, &["push", "-u", "origin", "main"]);
+        url
+    };
+
+    let url_clean = init_bare("svc-clean", "clean.rs", "pub fn c() {}\n");
+    let url_dirty = init_bare("svc-dirty", "dirty.rs", "pub fn d1() {}\n");
+
+    let (ctrl_handle, control_url) = start_control(&ctrl_dir, None, Some("cls-v26-diff-sum")).await;
+    let (agent_handle, _agent_ep) = start_agent(
+        "node-diff-sum",
+        &agent_ws_root,
+        &agent_scratch,
+        &control_url,
+        Some("cls-v26-diff-sum"),
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_node_healthy(&client, &control_url, "node-diff-sum").await;
+
+    let ws: Workspace = client
+        .post(format!("{control_url}/api/v1/workspaces"))
+        .json(&json!({
+            "name": "Multi Repo Diff Summary E2E",
+            "owner_group": "default",
+            "work_dir": "multi-diff-sum",
+            "common_goal": "Verify repo_summaries filtering in git-diff/files",
+            "git_source": { "source": "BUILTIN_MANAGED", "base_ref": "main" },
+            "retention_policy": { "mode": "CONTEXT_ONLY" },
+            "process_data_store": {
+                "enabled": true,
+                "layout_mode": "MULTI_SUBDIR",
+                "repos": [
+                    {
+                        "repo_id": "svc-clean",
+                        "mount_path": "services/svc-clean",
+                        "git_repo_url": url_clean,
+                        "base_ref": "main",
+                        "sync_policy": "AUTO_COMMIT_PUSH"
+                    },
+                    {
+                        "repo_id": "svc-dirty",
+                        "mount_path": "services/svc-dirty",
+                        "git_repo_url": url_dirty,
+                        "base_ref": "main",
+                        "sync_policy": "AUTO_COMMIT_PUSH"
+                    }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mig_order: MigrationOrder = client
+        .post(format!(
+            "{control_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-diff-sum".into()),
+            mode: MigrationMode::ColdTakeover,
+            operator: "e2e".into(),
+            reason: "bind for multi-repo diff summary e2e".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let done = wait_migration_done(&client, &control_url, &mig_order.order_id).await;
+    assert_eq!(done.phase, MigrationPhase::Succeeded);
+
+    let gs: WorkspaceGitStatusResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/git-status",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dirty_local = Path::new(
+        gs.data_repos
+            .iter()
+            .find(|r| r.repo_id == "svc-dirty")
+            .unwrap()
+            .status
+            .local_path
+            .as_deref()
+            .unwrap(),
+    );
+    std::fs::write(dirty_local.join("dirty.rs"), "pub fn d2() {}\n").unwrap();
+    std::fs::write(dirty_local.join("extra.rs"), "pub fn ext() {}\n").unwrap();
+
+    // 1. working_tree without repo_id auto-selects svc-dirty and reports accurate repo_summaries
+    let wt: taskflow_proto::WorkspaceGitDiffFilesResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/git-diff/files",
+            ws.workspace_id
+        ))
+        .query(&[("scope", "data"), ("mode", "working_tree")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wt.repo_id.as_deref(), Some("svc-dirty"));
+    assert_eq!(wt.total_files, 2);
+    assert_eq!(wt.repo_summaries.len(), 2);
+    assert!(!wt.repo_summaries[0].has_changes);
+    assert_eq!(wt.repo_summaries[0].repo_id, "svc-clean");
+    assert!(wt.repo_summaries[1].has_changes);
+    assert_eq!(wt.repo_summaries[1].repo_id, "svc-dirty");
+    assert_eq!(wt.repo_summaries[1].changed_files, 2);
+
+    // 2. Commit locally -> working_tree all clean, unpushed auto-selects svc-dirty
+    run_git_sync(dirty_local, &["config", "user.name", "Worker"]);
+    run_git_sync(dirty_local, &["config", "user.email", "worker@localhost"]);
+    run_git_sync(dirty_local, &["add", "-A"]);
+    run_git_sync(dirty_local, &["commit", "-m", "commit dirty"]);
+
+    let unp: taskflow_proto::WorkspaceGitDiffFilesResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/git-diff/files",
+            ws.workspace_id
+        ))
+        .query(&[("scope", "data"), ("mode", "unpushed")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unp.repo_id.as_deref(), Some("svc-dirty"));
+    assert_eq!(unp.total_files, 2);
+    assert!(!unp.repo_summaries[0].has_changes);
+    assert!(unp.repo_summaries[1].has_changes);
+    assert_eq!(unp.repo_summaries[1].changed_files, 2);
+
+    // 3. last_commit returns changed counts for both repos
+    let lc: taskflow_proto::WorkspaceGitDiffFilesResponse = client
+        .get(format!(
+            "{control_url}/api/v1/workspaces/{}/git-diff/files",
+            ws.workspace_id
+        ))
+        .query(&[("scope", "data"), ("mode", "last_commit")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lc.repo_summaries.len(), 2);
+    assert_eq!(lc.repo_summaries[0].changed_files, 1);
+    assert_eq!(lc.repo_summaries[1].changed_files, 2);
+
+    let _ = agent_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}

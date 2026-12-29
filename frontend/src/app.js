@@ -46384,6 +46384,9 @@ const gitDiffState = {
   fileLoading: false,
   fileError: null,
   fileResp: null,
+  repoSummaries: [],
+  repoSummariesWsId: null,
+  repoSummariesMode: '',
 };
 
 const GD_MODE_LABELS = {
@@ -46463,6 +46466,111 @@ function getEnabledMultiDataReposForDiff(wsId) {
       }));
   }
   return [];
+}
+
+function getGitDiffRepoSelectorInfo(wsId, mode) {
+  const allRepos = getEnabledMultiDataReposForDiff(wsId);
+  if (!allRepos.length) {
+    return {
+      isMulti: false,
+      totalCount: 0,
+      changedRepos: [],
+      hasAuthoritative: false,
+      hasStatusFallback: false,
+    };
+  }
+  if (
+    gitDiffState.repoSummariesWsId === wsId &&
+    gitDiffState.repoSummariesMode === mode &&
+    Array.isArray(gitDiffState.repoSummaries) &&
+    gitDiffState.repoSummaries.length > 0
+  ) {
+    const changedRepos = gitDiffState.repoSummaries.filter(
+      r => r && r.has_changes && Number(r.changed_files || 0) > 0
+    );
+    return {
+      isMulti: true,
+      totalCount: gitDiffState.repoSummaries.length,
+      changedRepos,
+      hasAuthoritative: true,
+      hasStatusFallback: false,
+    };
+  }
+  const gs = state.wsGitStatusById?.[wsId];
+  if (
+    (mode === 'working_tree' || mode === 'unpushed') &&
+    gs?.layout_mode === 'MULTI_SUBDIR' &&
+    Array.isArray(gs?.data_repos) &&
+    gs.data_repos.length > 0
+  ) {
+    const byId = new Map();
+    for (const nr of gs.data_repos) {
+      const k = String(nr?.repo_id || '').trim().toLowerCase();
+      if (k) byId.set(k, nr);
+    }
+    let anyStatusInfo = false;
+    const changedRepos = [];
+    for (const r of allRepos) {
+      const nr = byId.get(String(r.repo_id || '').trim().toLowerCase());
+      const st = nr?.status;
+      if (
+        st &&
+        (st.source === 'AGENT_LIVE' ||
+          typeof st.dirty_count === 'number' ||
+          typeof st.has_uncommitted_changes === 'boolean' ||
+          Boolean(st.sync_state) ||
+          Array.isArray(st.dirty_sample))
+      ) {
+        anyStatusInfo = true;
+        const dirtyCnt = Number(
+          st.dirty_count ?? (Array.isArray(st.dirty_sample) ? st.dirty_sample.length : 0)
+        );
+        const hasDirty = dirtyCnt > 0 || Boolean(st.has_uncommitted_changes);
+        const hasChanges =
+          mode === 'working_tree'
+            ? hasDirty
+            : hasDirty || st.sync_state === 'AHEAD' || st.sync_state === 'DIVERGED';
+        if (hasChanges) {
+          changedRepos.push({
+            repo_id: r.repo_id,
+            mount_path: r.mount_path,
+            sync_policy: r.sync_policy,
+            has_changes: true,
+            changed_files: hasDirty ? dirtyCnt : 0,
+            countUnknown: !hasDirty,
+          });
+        }
+      }
+    }
+    if (anyStatusInfo) {
+      return {
+        isMulti: true,
+        totalCount: allRepos.length,
+        changedRepos,
+        hasAuthoritative: false,
+        hasStatusFallback: true,
+      };
+    }
+  }
+  return {
+    isMulti: true,
+    totalCount: allRepos.length,
+    changedRepos: allRepos.map(r => ({
+      ...r,
+      has_changes: true,
+      changed_files: 0,
+      countUnknown: true,
+    })),
+    hasAuthoritative: false,
+    hasStatusFallback: false,
+  };
+}
+
+function pickPreferredChangedRepoId(changedRepos) {
+  if (!Array.isArray(changedRepos) || !changedRepos.length) return '';
+  return (
+    changedRepos.find(r => r && r.sync_policy !== 'READ_ONLY_PULL') || changedRepos[0]
+  )?.repo_id || '';
 }
 
 function resolveMultiRepoPathForDiff(
@@ -46828,6 +46936,18 @@ function renderWorkspaceGitDiffModal() {
   syncFullscreenBodyLock();
 
   const w = getWorkspaceObjForDiff(gitDiffState.wsId);
+  const repoInfo =
+    gitDiffState.scope === 'data'
+      ? getGitDiffRepoSelectorInfo(gitDiffState.wsId, gitDiffState.mode)
+      : {
+          isMulti: false,
+          totalCount: 0,
+          changedRepos: [],
+          hasAuthoritative: false,
+          hasStatusFallback: false,
+        };
+  const hasKnownMultiCounts =
+    repoInfo.isMulti && (repoInfo.hasAuthoritative || repoInfo.hasStatusFallback);
   const titleEl = document.getElementById('gd-title');
   if (titleEl) {
     const scopeTxt = gitDiffState.scope === 'data' ? '数据目录' : '工作目录';
@@ -46836,7 +46956,15 @@ function renderWorkspaceGitDiffModal() {
   const subEl = document.getElementById('gd-sub');
   const fr = gitDiffState.filesResp;
   if (subEl) {
-    if (fr) {
+    if (
+      hasKnownMultiCounts &&
+      repoInfo.changedRepos.length === 0 &&
+      fr &&
+      !fr.unavailable_reason &&
+      Number(fr.total_files || 0) === 0
+    ) {
+      subEl.textContent = `${gitDiffState.wsId || '--'} · ${GD_MODE_LABELS[gitDiffState.mode] || gitDiffState.mode} · 全部 ${repoInfo.totalCount} 个项目均无文件变化`;
+    } else if (fr) {
       const br = fr.branch || '游离 HEAD';
       const headShort = fr.head_sha ? String(fr.head_sha).slice(0, 8) : '--';
       const baseTxt = fr.base_ref ? `${fr.base_ref}${fr.base_sha ? ` (${String(fr.base_sha).slice(0, 8)})` : ''}` : '--';
@@ -46869,15 +46997,51 @@ function renderWorkspaceGitDiffModal() {
 
   const repoSel = document.getElementById('gd-repo-select');
   if (repoSel) {
-    const multiRepos = gitDiffState.scope === 'data' ? getEnabledMultiDataReposForDiff(gitDiffState.wsId) : [];
-    repoSel.classList.toggle('hidden', multiRepos.length === 0);
-    if (multiRepos.length) {
-      const desired = gitDiffState.repoId || multiRepos[0].repo_id;
-      const optHtml = multiRepos
-        .map(r => `<option value="${esc(r.repo_id)}">${esc(r.repo_id)}${r.sync_policy === 'READ_ONLY_PULL' ? ' (只读)' : ''}</option>`)
-        .join('');
+    repoSel.classList.toggle('hidden', !repoInfo.isMulti);
+    if (!repoInfo.isMulti) {
+      repoSel.disabled = false;
+    } else if (repoInfo.changedRepos.length === 0) {
+      repoSel.disabled = true;
+      repoSel.title = `当前基准下全部 ${repoInfo.totalCount} 个数据子仓均无文件变化`;
+      const optHtml = `<option value="" selected disabled>无变更项目 (0/${repoInfo.totalCount})</option>`;
       if (repoSel.innerHTML !== optHtml) repoSel.innerHTML = optHtml;
-      repoSel.value = multiRepos.some(r => r.repo_id === desired) ? desired : multiRepos[0].repo_id;
+      repoSel.value = '';
+    } else {
+      repoSel.disabled = false;
+      repoSel.title = hasKnownMultiCounts
+        ? `仅显示当前基准下存在文件变化的项目（${repoInfo.changedRepos.length}/${repoInfo.totalCount} 仓）`
+        : '选择数据子仓';
+      const desiredLower = String(gitDiffState.repoId || '').toLowerCase();
+      const matchedRepo = desiredLower
+        ? repoInfo.changedRepos.find(
+            r => String(r.repo_id || '').toLowerCase() === desiredLower
+          ) || null
+        : null;
+      const optionItems = repoInfo.changedRepos
+        .map(r => {
+          const isRo = r.sync_policy === 'READ_ONLY_PULL';
+          const countNum = Number(r.changed_files || 0);
+          const label =
+            !r.countUnknown && countNum > 0
+              ? `${r.repo_id} (${countNum}${isRo ? ' · 只读' : ''})`
+              : `${r.repo_id}${isRo ? ' (只读)' : ''}`;
+          return `<option value="${esc(r.repo_id)}">${esc(label)}</option>`;
+        });
+      const showCleanSelectedPlaceholder =
+        !matchedRepo &&
+        Boolean(gitDiffState.repoId) &&
+        !gitDiffState.filesLoading &&
+        hasKnownMultiCounts;
+      const optHtml = showCleanSelectedPlaceholder
+        ? `<option value="" selected disabled>当前无变更 · 切换变更项目 (${repoInfo.changedRepos.length}/${repoInfo.totalCount})</option>` +
+          optionItems.join('')
+        : optionItems.join('');
+      if (repoSel.innerHTML !== optHtml) repoSel.innerHTML = optHtml;
+      repoSel.value = showCleanSelectedPlaceholder
+        ? ''
+        : matchedRepo
+          ? matchedRepo.repo_id
+          : repoInfo.changedRepos[0].repo_id;
     }
   }
 
@@ -46927,9 +47091,20 @@ function renderWorkspaceGitDiffModal() {
           }
         }
       }
+      let repoCountPillHtml = '';
+      if (hasKnownMultiCounts) {
+        const changedCount = repoInfo.changedRepos.length;
+        const totalCount = repoInfo.totalCount;
+        if (changedCount > 0) {
+          repoCountPillHtml = `<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[10px] font-medium" title="${esc(`当前基准下仅展示存在文件变化的项目（共 ${changedCount}/${totalCount} 仓）`)}">变更项目 ${changedCount}/${totalCount}</span>`;
+        } else {
+          repoCountPillHtml = `<span class="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-medium" title="${esc(`当前基准下全部 ${totalCount} 个数据子仓均无文件变化`)}">变更项目 0/${totalCount}</span>`;
+        }
+      }
       summaryEl.innerHTML =
         `<div class="flex flex-wrap items-center gap-2">` +
         `<span>共 <b class="badge-mono text-slate-900">${fr.total_files}</b> 个变更文件</span>` +
+        repoCountPillHtml +
         commitHintHtml +
         `<span class="badge-mono text-emerald-700 font-semibold">+${fr.total_additions}</span>` +
         `<span class="badge-mono text-rose-700 font-semibold">-${fr.total_deletions}</span>` +
@@ -46950,7 +47125,18 @@ function renderWorkspaceGitDiffModal() {
     } else {
       const visible = getFilteredGitDiffFiles();
       if (!visible.length) {
-        listEl.innerHTML = `<div class="py-8 px-3 text-center text-slate-400">${gitDiffState.filter ? '无匹配过滤条件的文件' : '当前基准下无变更文件'}</div>`;
+        const allCleanMulti =
+          hasKnownMultiCounts &&
+          repoInfo.changedRepos.length === 0 &&
+          !gitDiffState.filter &&
+          !fr?.unavailable_reason;
+        listEl.innerHTML = `<div class="py-8 px-3 text-center text-slate-400">${
+          gitDiffState.filter
+            ? '无匹配过滤条件的文件'
+            : allCleanMulti
+              ? `当前基准下全部 ${repoInfo.totalCount} 个项目均无变更文件`
+              : '当前基准下无变更文件'
+        }</div>`;
       } else {
         listEl.innerHTML = visible
           .map(f => {
@@ -47021,7 +47207,17 @@ function renderWorkspaceGitDiffModal() {
     } else if (gitDiffState.fileError) {
       bodyEl.innerHTML = `<div class="p-6 m-4 rounded-xl border border-rose-200 bg-rose-50 text-rose-800">${esc(gitDiffState.fileError)}</div>`;
     } else if (!gitDiffState.selectedPath) {
-      bodyEl.innerHTML = `<div class="h-full flex items-center justify-center text-slate-400 p-6 text-center">${fr?.unavailable_reason ? esc(fr.unavailable_reason) : '当前基准下无变更文件，可切换顶部「本地未提交 / 待推送 vs 远端 / 最近一次提交」查看其他差异'}</div>`;
+      const allCleanMulti =
+        hasKnownMultiCounts &&
+        repoInfo.changedRepos.length === 0 &&
+        !fr?.unavailable_reason;
+      bodyEl.innerHTML = `<div class="h-full flex items-center justify-center text-slate-400 p-6 text-center">${
+        fr?.unavailable_reason
+          ? esc(fr.unavailable_reason)
+          : allCleanMulti
+            ? `当前基准下全部 ${repoInfo.totalCount} 个项目均无变更文件，可切换顶部「本地未提交 / 待推送 vs 远端 / 最近一次提交」查看其他差异`
+            : '当前基准下无变更文件，可切换顶部「本地未提交 / 待推送 vs 远端 / 最近一次提交」查看其他差异'
+      }</div>`;
     } else if (fResp?.is_binary) {
       bodyEl.innerHTML = `<div class="p-8 m-6 rounded-2xl border border-slate-200 bg-slate-50 text-center text-slate-600">${esc(fResp.notice || '二进制文件不支持文本逐行差异比对')}</div>`;
     } else if (fResp && !fResp.patch) {
@@ -47096,7 +47292,12 @@ async function loadWorkspaceGitDiffFile(path, oldPath = '') {
   }
 }
 
-async function loadWorkspaceGitDiffFiles({ preferredPath = '', preferredOldPath = '' } = {}) {
+async function loadWorkspaceGitDiffFiles({
+  preferredPath = '',
+  preferredOldPath = '',
+  fromRefresh = false,
+  autoRedirected = false,
+} = {}) {
   if (!gitDiffState.open || !gitDiffState.wsId) return;
   const seq = ++gitDiffState.filesSeq;
   gitDiffState.fileSeq++;
@@ -47130,18 +47331,56 @@ async function loadWorkspaceGitDiffFiles({ preferredPath = '', preferredOldPath 
       seq !== gitDiffState.filesSeq ||
       gitDiffState.wsId !== ctxWsId ||
       gitDiffState.scope !== ctxScope ||
-      gitDiffState.mode !== ctxMode
+      gitDiffState.mode !== ctxMode ||
+      gitDiffState.repoId !== ctxRepoId
     ) {
       return;
     }
     gitDiffState.filesLoading = false;
     gitDiffState.filesResp = resp;
-    if (ctxScope === 'data' && resp?.repo_id && !gitDiffState.repoId) {
+    if (
+      ctxScope === 'data' &&
+      Array.isArray(resp?.repo_summaries) &&
+      resp.repo_summaries.length > 0
+    ) {
+      gitDiffState.repoSummaries = resp.repo_summaries;
+      gitDiffState.repoSummariesWsId = ctxWsId;
+      gitDiffState.repoSummariesMode = ctxMode;
+      const changed = resp.repo_summaries.filter(
+        r => r && r.has_changes && Number(r.changed_files || 0) > 0
+      );
+      const respInChanged = Boolean(
+        resp.repo_id &&
+          changed.some(
+            r => String(r.repo_id || '').toLowerCase() === String(resp.repo_id).toLowerCase()
+          )
+      );
+      if (
+        !autoRedirected &&
+        changed.length > 0 &&
+        !respInChanged &&
+        (!preferredPath || (fromRefresh && Number(resp.total_files || 0) === 0))
+      ) {
+        const bestId = pickPreferredChangedRepoId(changed);
+        if (bestId) {
+          gitDiffState.repoId = bestId;
+          return loadWorkspaceGitDiffFiles({ autoRedirected: true });
+        }
+      }
+      if (changed.length === 0) {
+        if (!(preferredPath && !fromRefresh)) {
+          gitDiffState.repoId = '';
+        }
+      } else if (resp.repo_id) {
+        gitDiffState.repoId = resp.repo_id;
+      }
+    } else if (ctxScope === 'data' && resp?.repo_id && !gitDiffState.repoId) {
       gitDiffState.repoId = resp.repo_id;
     }
     const files = Array.isArray(resp?.files) ? resp.files : [];
     const pick = preferredPath
-      ? files.find(f => f.path === preferredPath) || { path: preferredPath, old_path: preferredOldPath || '' }
+      ? files.find(f => f.path === preferredPath) ||
+        (fromRefresh ? files[0] || null : { path: preferredPath, old_path: preferredOldPath || '' })
       : files[0] || null;
     if (pick && !resp?.unavailable_reason) {
       await loadWorkspaceGitDiffFile(pick.path, pick.old_path || '');
@@ -47168,6 +47407,13 @@ function closeWorkspaceGitDiffModal() {
   gitDiffState.fileSeq++;
   gitDiffState.filesLoading = false;
   gitDiffState.fileLoading = false;
+  gitDiffState.filesResp = null;
+  gitDiffState.fileResp = null;
+  gitDiffState.selectedPath = '';
+  gitDiffState.selectedOldPath = '';
+  gitDiffState.repoSummaries = [];
+  gitDiffState.repoSummariesWsId = null;
+  gitDiffState.repoSummariesMode = '';
   document.getElementById('ws-git-diff-modal')?.classList.remove('gd-fullscreen-backdrop');
   document.getElementById('gd-dialog')?.classList.remove('gd-fullscreen');
   syncFullscreenBodyLock();
@@ -47185,32 +47431,56 @@ async function openWorkspaceGitDiffModal(
   let targetPath = String(path || '').replace(/^\/+|\/+$/g, '');
   let targetOldPath = String(oldPath || '').replace(/^\/+|\/+$/g, '');
   if (normScope === 'data') {
-    const resolved = resolveMultiRepoPathForDiff(w, targetPath, repoId, { pathIsMounted });
-    targetRepoId = resolved.repoId;
-    if (targetPath) targetPath = resolved.relPath;
-    if (targetOldPath && pathIsMounted) {
-      targetOldPath = resolveMultiRepoPathForDiff(w, targetOldPath, targetRepoId, {
-        pathIsMounted: true,
-      }).relPath;
+    const multiRepos = getEnabledMultiDataReposForDiff(wsId);
+    if (!repoId && !targetPath && multiRepos.length > 0) {
+      targetRepoId = '';
+    } else {
+      const resolved = resolveMultiRepoPathForDiff(w, targetPath, repoId, { pathIsMounted });
+      targetRepoId = resolved.repoId;
+      if (targetPath) targetPath = resolved.relPath;
+      if (targetOldPath && pathIsMounted) {
+        targetOldPath = resolveMultiRepoPathForDiff(w, targetOldPath, targetRepoId, {
+          pathIsMounted: true,
+        }).relPath;
+      }
     }
   }
   let chosenMode = mode;
   if (!['working_tree', 'unpushed', 'last_commit'].includes(chosenMode)) {
     const gs = state.wsGitStatusById[wsId];
-    const repoObj =
-      normScope === 'workspace'
-        ? gs?.workspace_repo
-        : gs?.layout_mode === 'MULTI_SUBDIR' && Array.isArray(gs?.data_repos)
-          ? gs.data_repos.find(r => r && r.repo_id === targetRepoId)?.status || gs.data_repo
-          : gs?.data_repo;
     if (
-      repoObj &&
-      !repoObj.dirty_count &&
-      (repoObj.sync_state === 'AHEAD' || repoObj.sync_state === 'DIVERGED')
+      normScope === 'data' &&
+      !targetRepoId &&
+      gs?.layout_mode === 'MULTI_SUBDIR' &&
+      Array.isArray(gs?.data_repos) &&
+      gs.data_repos.length > 0
     ) {
-      chosenMode = 'unpushed';
+      const enabledStatuses = gs.data_repos
+        .filter(r => r && r.enabled !== false && r.status)
+        .map(r => r.status);
+      const anyDirty = enabledStatuses.some(
+        st => Number(st.dirty_count || 0) > 0 || Boolean(st.has_uncommitted_changes)
+      );
+      const anyAheadOrDiverged = enabledStatuses.some(
+        st => st.sync_state === 'AHEAD' || st.sync_state === 'DIVERGED'
+      );
+      chosenMode = !anyDirty && anyAheadOrDiverged ? 'unpushed' : 'working_tree';
     } else {
-      chosenMode = 'working_tree';
+      const repoObj =
+        normScope === 'workspace'
+          ? gs?.workspace_repo
+          : gs?.layout_mode === 'MULTI_SUBDIR' && Array.isArray(gs?.data_repos)
+            ? gs.data_repos.find(r => r && r.repo_id === targetRepoId)?.status || gs.data_repo
+            : gs?.data_repo;
+      if (
+        repoObj &&
+        !repoObj.dirty_count &&
+        (repoObj.sync_state === 'AHEAD' || repoObj.sync_state === 'DIVERGED')
+      ) {
+        chosenMode = 'unpushed';
+      } else {
+        chosenMode = 'working_tree';
+      }
     }
   }
 
@@ -47225,6 +47495,9 @@ async function openWorkspaceGitDiffModal(
   gitDiffState.fileError = null;
   gitDiffState.filesResp = null;
   gitDiffState.fileResp = null;
+  gitDiffState.repoSummaries = [];
+  gitDiffState.repoSummariesWsId = null;
+  gitDiffState.repoSummariesMode = '';
   gitDiffState.selectedPath = targetPath;
   gitDiffState.selectedOldPath = targetOldPath;
   const listEl = document.getElementById('gd-file-list');
@@ -47290,10 +47563,10 @@ document.addEventListener('click', e => {
     const nextScope = gdScopeBtn.getAttribute('data-gd-scope') === 'data' ? 'data' : 'workspace';
     if (nextScope !== gitDiffState.scope) {
       gitDiffState.scope = nextScope;
-      gitDiffState.repoId =
-        nextScope === 'data'
-          ? getEnabledMultiDataReposForDiff(gitDiffState.wsId)[0]?.repo_id || ''
-          : '';
+      gitDiffState.repoId = '';
+      gitDiffState.repoSummaries = [];
+      gitDiffState.repoSummariesWsId = null;
+      gitDiffState.repoSummariesMode = '';
       gitDiffState.filter = '';
       loadWorkspaceGitDiffFiles();
     }
@@ -47304,6 +47577,9 @@ document.addEventListener('click', e => {
     const nextMode = gdModeBtn.getAttribute('data-gd-mode') || 'working_tree';
     if (nextMode !== gitDiffState.mode) {
       gitDiffState.mode = nextMode;
+      gitDiffState.repoSummaries = [];
+      gitDiffState.repoSummariesWsId = null;
+      gitDiffState.repoSummariesMode = '';
       loadWorkspaceGitDiffFiles();
     }
     return;
@@ -47325,6 +47601,7 @@ document.addEventListener('click', e => {
     loadWorkspaceGitDiffFiles({
       preferredPath: gitDiffState.selectedPath,
       preferredOldPath: gitDiffState.selectedOldPath,
+      fromRefresh: true,
     });
     return;
   }
@@ -47369,7 +47646,9 @@ document.addEventListener('click', e => {
 
 document.getElementById('gd-repo-select')?.addEventListener('change', e => {
   if (!gitDiffState.open) return;
-  gitDiffState.repoId = String(e.target.value || '');
+  const nextVal = String(e.target.value || '');
+  if (!nextVal) return;
+  gitDiffState.repoId = nextVal;
   gitDiffState.filter = '';
   loadWorkspaceGitDiffFiles();
 });

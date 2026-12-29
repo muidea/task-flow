@@ -1833,6 +1833,22 @@ pub struct WorkspaceGitDiffFilesQuery {
     pub mode: GitDiffCompareMode,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDiffRepoSummary {
+    #[serde(default)]
+    pub repo_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_path: Option<String>,
+    #[serde(default)]
+    pub sync_policy: DataRepoSyncPolicy,
+    #[serde(default)]
+    pub has_changes: bool,
+    #[serde(default)]
+    pub changed_files: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceGitDiffFilesResponse {
     pub workspace_id: String,
@@ -1869,6 +1885,8 @@ pub struct WorkspaceGitDiffFilesResponse {
     pub unavailable_reason: Option<String>,
     #[serde(default)]
     pub files: Vec<GitDiffFileSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repo_summaries: Vec<GitDiffRepoSummary>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -3921,14 +3939,44 @@ mod tests {
                 deletions: 2,
                 repo_id: Some("backend".into()),
             }],
+            repo_summaries: vec![],
         };
         let encoded = serde_json::to_value(&files_resp).unwrap();
         assert_eq!(encoded["mode"], "unpushed");
         assert_eq!(encoded["files"][0]["status"], "RENAMED");
         assert!(encoded.get("unavailable_reason").is_none());
+        assert!(encoded.get("repo_summaries").is_none());
         let decoded: WorkspaceGitDiffFilesResponse = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded.files.len(), 1);
         assert_eq!(decoded.files[0].old_path.as_deref(), Some("src/old.rs"));
+        assert!(decoded.repo_summaries.is_empty());
+
+        let mut files_with_summaries = files_resp;
+        files_with_summaries.repo_summaries = vec![
+            GitDiffRepoSummary {
+                repo_id: "clean-a".into(),
+                mount_path: Some("services/clean-a".into()),
+                sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                has_changes: false,
+                changed_files: 0,
+                unavailable_reason: None,
+            },
+            GitDiffRepoSummary {
+                repo_id: "dirty-b".into(),
+                mount_path: Some("services/dirty-b".into()),
+                sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                has_changes: true,
+                changed_files: 3,
+                unavailable_reason: None,
+            },
+        ];
+        let enc_sum = serde_json::to_value(&files_with_summaries).unwrap();
+        assert_eq!(enc_sum["repo_summaries"].as_array().unwrap().len(), 2);
+        assert_eq!(enc_sum["repo_summaries"][1]["repo_id"], "dirty-b");
+        assert_eq!(enc_sum["repo_summaries"][1]["has_changes"], true);
+        assert_eq!(enc_sum["repo_summaries"][1]["changed_files"], 3);
+        let dec_sum: WorkspaceGitDiffFilesResponse = serde_json::from_value(enc_sum).unwrap();
+        assert_eq!(dec_sum.repo_summaries, files_with_summaries.repo_summaries);
 
         let file_resp = WorkspaceGitDiffFileResponse {
             workspace_id: "WS-1".into(),

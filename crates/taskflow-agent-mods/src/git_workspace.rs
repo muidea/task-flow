@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     io::{Read, Seek, SeekFrom},
     num::NonZeroUsize,
@@ -29,21 +29,22 @@ use taskflow_proto::{
     AgentWorkspaceGitStatusRequest, CleanWorkspaceTmpResponse, CommitReason, ConflictFileDetail,
     DataRepoAnchor, DataRepoConfig, DataRepoOpResult, DataRepoRole, DataRepoRuntimeState,
     DataRepoSyncPolicy, DataRootConfig, DataRootInfo, GcWorkspaceResponse, GitDiffCompareMode,
-    GitDiffFileStatus, GitDiffFileSummary, GitDirtyFileEntry, GitRemoteSyncState, GitRepoScope,
-    GitStatusSource, MigrationMode, NamedRepoGitStatus, PrefetchWorkspaceRequest,
-    PrefetchWorkspaceResponse, ProcessDataAnchor, ProcessDataStoreConfig, PushDataRepoRequest,
-    PushDataRepoResponse, RefreshDataRepoRequest, RefreshDataRepoResponse, RepoGitStatus,
-    SealedDataRepoRef, SessionUpdateRecord, SyncDataRepoConfigRequest, SyncWorkspaceFilesRequest,
-    SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult, TurnAttachmentRef,
-    UploadChatAttachmentsResponse, WorkspaceContextFile, WorkspaceFileContentResponse,
-    WorkspaceFileEntry, WorkspaceFileScope, WorkspaceFileSearchResponse, WorkspaceFileSource,
-    WorkspaceFileZone, WorkspaceGitDiffFileResponse, WorkspaceGitDiffFilesResponse,
-    WorkspaceGitStatusResponse, WorkspaceRetentionPolicy, WorkspaceTmpStatsResponse,
-    build_content_disposition_attachment, classify_workspace_file_zone,
-    compact_session_update_payload, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
-    normalize_and_validate_dir_path, normalize_and_validate_repo_mount_path,
-    normalize_and_validate_work_dir, normalize_and_validate_workspace_file_path,
-    resolve_preview_mode_and_limit, sanitize_attachment_filename, sanitize_git_url_for_display,
+    GitDiffFileStatus, GitDiffFileSummary, GitDiffRepoSummary, GitDirtyFileEntry,
+    GitRemoteSyncState, GitRepoScope, GitStatusSource, MigrationMode, NamedRepoGitStatus,
+    PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, ProcessDataAnchor, ProcessDataStoreConfig,
+    PushDataRepoRequest, PushDataRepoResponse, RefreshDataRepoRequest, RefreshDataRepoResponse,
+    RepoGitStatus, SealedDataRepoRef, SessionUpdateRecord, SyncDataRepoConfigRequest,
+    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult,
+    TurnAttachmentRef, UploadChatAttachmentsResponse, WorkspaceContextFile,
+    WorkspaceFileContentResponse, WorkspaceFileEntry, WorkspaceFileScope,
+    WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileZone,
+    WorkspaceGitDiffFileResponse, WorkspaceGitDiffFilesResponse, WorkspaceGitStatusResponse,
+    WorkspaceRetentionPolicy, WorkspaceTmpStatsResponse, build_content_disposition_attachment,
+    classify_workspace_file_zone, compact_session_update_payload, decode_bounded_utf8_preview,
+    detect_is_binary, guess_mime_type, normalize_and_validate_dir_path,
+    normalize_and_validate_repo_mount_path, normalize_and_validate_work_dir,
+    normalize_and_validate_workspace_file_path, resolve_preview_mode_and_limit,
+    sanitize_attachment_filename, sanitize_git_url_for_display,
     topics::{AGENT_WORKSPACE_GC, AGENT_WORKSPACE_PREFETCH},
     validate_process_data_store_config, validate_workspace_id_segment,
 };
@@ -10600,12 +10601,434 @@ impl GitWorkspaceService {
         req: &AgentWorkspaceGitDiffFilesRequest,
     ) -> TaskFlowResult<WorkspaceGitDiffFilesResponse> {
         let safe_ws_id = validate_workspace_id_segment(&req.workspace_id)?;
+        let Some(pds) = req
+            .process_data_store
+            .as_ref()
+            .filter(|p| req.scope == GitRepoScope::Data && p.enabled && p.is_multi_repo())
+        else {
+            return self
+                .list_workspace_git_diff_files_single(req, &safe_ws_id, None)
+                .await;
+        };
+
+        let enabled_repos = pds.effective_repos();
+        if enabled_repos.is_empty() {
+            return self
+                .list_workspace_git_diff_files_single(req, &safe_ws_id, None)
+                .await;
+        }
+
+        let explicit_repo = req
+            .repo_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let data_root_opt = self
+            .resolve_existing_data_dir(&safe_ws_id, req.work_dir.as_deref())
+            .ok();
+        let data_root_ref = data_root_opt.as_deref();
+        let sem = Semaphore::new(MULTI_REPO_CHECKOUT_CONCURRENCY);
+
+        if let Some(tid) = explicit_repo {
+            let Some(chosen_idx) = enabled_repos
+                .iter()
+                .position(|r| r.repo_id.eq_ignore_ascii_case(tid))
+            else {
+                return Err(TaskFlowError::NotFound(format!(
+                    "repo_id '{tid}' not found in workspace '{safe_ws_id}'"
+                )));
+            };
+            let chosen_repo_id = enabled_repos[chosen_idx].repo_id.clone();
+            let mut resp = self
+                .list_workspace_git_diff_files_single(req, &safe_ws_id, Some(&chosen_repo_id))
+                .await?;
+            let other_futs = enabled_repos.iter().enumerate().map(|(idx, repo_cfg)| {
+                let sem = &sem;
+                let safe_ws_id = &safe_ws_id;
+                let work_dir = req.work_dir.as_deref();
+                async move {
+                    if idx == chosen_idx {
+                        return None;
+                    }
+                    let _permit = sem.acquire().await.ok()?;
+                    Some(
+                        self.probe_subrepo_git_diff_summary(
+                            safe_ws_id,
+                            work_dir,
+                            data_root_ref,
+                            repo_cfg,
+                            req.mode,
+                        )
+                        .await,
+                    )
+                }
+            });
+            let probed = join_all(other_futs).await;
+            let mut summaries = Vec::with_capacity(enabled_repos.len());
+            for (idx, (repo_cfg, slot)) in enabled_repos.iter().zip(probed).enumerate() {
+                if idx == chosen_idx {
+                    summaries.push(GitDiffRepoSummary {
+                        repo_id: repo_cfg.repo_id.clone(),
+                        mount_path: Some(repo_cfg.effective_mount_path()),
+                        sync_policy: repo_cfg.sync_policy,
+                        has_changes: resp.total_files > 0,
+                        changed_files: resp.total_files,
+                        unavailable_reason: resp.unavailable_reason.clone(),
+                    });
+                } else if let Some(s) = slot {
+                    summaries.push(s);
+                } else {
+                    summaries.push(GitDiffRepoSummary {
+                        repo_id: repo_cfg.repo_id.clone(),
+                        mount_path: Some(repo_cfg.effective_mount_path()),
+                        sync_policy: repo_cfg.sync_policy,
+                        has_changes: false,
+                        changed_files: 0,
+                        unavailable_reason: Some("并发探测槽位已关闭".to_string()),
+                    });
+                }
+            }
+            resp.repo_summaries = summaries;
+            return Ok(resp);
+        }
+
+        let probe_futs = enabled_repos.iter().map(|repo_cfg| {
+            let sem = &sem;
+            let safe_ws_id = &safe_ws_id;
+            let work_dir = req.work_dir.as_deref();
+            async move {
+                let Ok(_permit) = sem.acquire().await else {
+                    return GitDiffRepoSummary {
+                        repo_id: repo_cfg.repo_id.clone(),
+                        mount_path: Some(repo_cfg.effective_mount_path()),
+                        sync_policy: repo_cfg.sync_policy,
+                        has_changes: false,
+                        changed_files: 0,
+                        unavailable_reason: Some("并发探测槽位已关闭".to_string()),
+                    };
+                };
+                self.probe_subrepo_git_diff_summary(
+                    safe_ws_id,
+                    work_dir,
+                    data_root_ref,
+                    repo_cfg,
+                    req.mode,
+                )
+                .await
+            }
+        });
+        let mut summaries = join_all(probe_futs).await;
+        let chosen_idx = summaries
+            .iter()
+            .position(|s| s.has_changes && s.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
+            .or_else(|| summaries.iter().position(|s| s.has_changes))
+            .or_else(|| {
+                summaries
+                    .iter()
+                    .position(|s| s.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
+            })
+            .unwrap_or(0);
+        let chosen_repo_id = enabled_repos[chosen_idx].repo_id.clone();
+        let mut resp = self
+            .list_workspace_git_diff_files_single(req, &safe_ws_id, Some(&chosen_repo_id))
+            .await?;
+        summaries[chosen_idx].has_changes = resp.total_files > 0;
+        summaries[chosen_idx].changed_files = resp.total_files;
+        summaries[chosen_idx].unavailable_reason = resp.unavailable_reason.clone();
+        resp.repo_summaries = summaries;
+        Ok(resp)
+    }
+
+    async fn probe_subrepo_git_diff_summary(
+        &self,
+        safe_ws_id: &str,
+        work_dir: Option<&str>,
+        data_root: Option<&Path>,
+        repo_cfg: &DataRepoConfig,
+        mode: GitDiffCompareMode,
+    ) -> GitDiffRepoSummary {
+        let clean_mount = repo_cfg.effective_mount_path();
+        let base_summary = |reason: Option<String>| GitDiffRepoSummary {
+            repo_id: repo_cfg.repo_id.clone(),
+            mount_path: Some(clean_mount.clone()),
+            sync_policy: repo_cfg.sync_policy,
+            has_changes: false,
+            changed_files: 0,
+            unavailable_reason: reason,
+        };
+        let Some(root) = data_root else {
+            return base_summary(Some("数据目录尚未在节点检出".to_string()));
+        };
+        let sub_dir =
+            match Self::resolve_safe_subrepo_dir(root, &clean_mount, "process_data_store.repos") {
+                Ok((_, d)) => d,
+                Err(e) => return base_summary(Some(e.to_string())),
+            };
+        if !sub_dir.is_dir() {
+            return base_summary(Some("数据子仓尚未在节点检出".to_string()));
+        }
+        if !self.is_strict_git_repo_root(&sub_dir).await {
+            return base_summary(Some(
+                "当前目录不是独立 Git 仓库，暂不支持差异比对".to_string(),
+            ));
+        }
+
+        let count_paths_with_untracked = |name_status_raw: &str,
+                                          porcelain_map: &BTreeMap<String, PorcelainDiffEntry>|
+         -> u32 {
+            let mut paths: BTreeSet<String> = BTreeSet::new();
+            for (_status, old_path, path) in parse_git_name_status_z(name_status_raw) {
+                if is_git_diff_hidden_path(GitRepoScope::Data, &path)
+                    || old_path
+                        .as_deref()
+                        .is_some_and(|op| is_git_diff_hidden_path(GitRepoScope::Data, op))
+                {
+                    continue;
+                }
+                paths.insert(path);
+            }
+            for (path, p_entry) in porcelain_map {
+                if !p_entry.untracked || is_git_diff_hidden_path(GitRepoScope::Data, path) {
+                    continue;
+                }
+                let Ok((_clean, safe_path)) = self.resolve_safe_file_path(&sub_dir, path) else {
+                    continue;
+                };
+                if self.is_diff_blocked_secret_path(
+                    GitRepoScope::Data,
+                    safe_ws_id,
+                    work_dir,
+                    &safe_path,
+                ) {
+                    continue;
+                }
+                paths.insert(path.clone());
+            }
+            paths.len() as u32
+        };
+
+        match mode {
+            GitDiffCompareMode::WorkingTree => {
+                let raw_status = match self
+                    .run_git_raw_with_timeout(
+                        &sub_dir,
+                        &[],
+                        &[
+                            "--no-optional-locks",
+                            "status",
+                            "--porcelain=v1",
+                            "-uall",
+                            "-z",
+                        ],
+                        GIT_DIFF_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e) => return base_summary(Some(e.to_string())),
+                };
+                let porcelain_map = parse_porcelain_diff_entries(&raw_status, GitRepoScope::Data);
+                if porcelain_map.is_empty() {
+                    return base_summary(None);
+                }
+                let has_head = self
+                    .run_git_with_timeout(
+                        &sub_dir,
+                        &[],
+                        &["--no-optional-locks", "rev-parse", "--verify", "HEAD"],
+                        GIT_DIFF_TIMEOUT,
+                    )
+                    .await
+                    .ok()
+                    .is_some_and(|s| !s.trim().is_empty());
+                let base_spec = if has_head { "HEAD" } else { GIT_EMPTY_TREE_SHA };
+                let name_status_raw = match self
+                    .run_git_raw_with_timeout(
+                        &sub_dir,
+                        &[],
+                        &[
+                            "--no-optional-locks",
+                            "diff",
+                            "--name-status",
+                            "-z",
+                            "--find-renames",
+                            base_spec,
+                            "--",
+                            ".",
+                        ],
+                        GIT_DIFF_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e) => return base_summary(Some(e.to_string())),
+                };
+                let changed_files = count_paths_with_untracked(&name_status_raw, &porcelain_map);
+                GitDiffRepoSummary {
+                    repo_id: repo_cfg.repo_id.clone(),
+                    mount_path: Some(clean_mount),
+                    sync_policy: repo_cfg.sync_policy,
+                    has_changes: changed_files > 0,
+                    changed_files,
+                    unavailable_reason: None,
+                }
+            }
+            GitDiffCompareMode::Unpushed => {
+                let meta = self
+                    .inspect_repo_diff_meta(
+                        &sub_dir,
+                        repo_cfg.configured_branch(),
+                        Some(&repo_cfg.base_ref),
+                    )
+                    .await;
+                let Some(ref rref) = meta.remote_ref else {
+                    return base_summary(Some(
+                        "当前分支尚未关联远端追踪分支，暂无法按远端基线比对；可切换为「本地未提交」或「最近一次提交」".to_string(),
+                    ));
+                };
+                let raw_status = match self
+                    .run_git_raw_with_timeout(
+                        &sub_dir,
+                        &[],
+                        &[
+                            "--no-optional-locks",
+                            "status",
+                            "--porcelain=v1",
+                            "-uall",
+                            "-z",
+                        ],
+                        GIT_DIFF_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e) => return base_summary(Some(e.to_string())),
+                };
+                let porcelain_map = parse_porcelain_diff_entries(&raw_status, GitRepoScope::Data);
+                if porcelain_map.is_empty()
+                    && meta.head_sha.is_some()
+                    && meta.head_sha == meta.remote_sha
+                {
+                    return base_summary(None);
+                }
+                let base_spec = format!("refs/remotes/{rref}");
+                let name_status_raw = match self
+                    .run_git_raw_with_timeout(
+                        &sub_dir,
+                        &[],
+                        &[
+                            "--no-optional-locks",
+                            "diff",
+                            "--name-status",
+                            "-z",
+                            "--find-renames",
+                            base_spec.as_str(),
+                            "--",
+                            ".",
+                        ],
+                        GIT_DIFF_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e) => return base_summary(Some(e.to_string())),
+                };
+                let changed_files = count_paths_with_untracked(&name_status_raw, &porcelain_map);
+                GitDiffRepoSummary {
+                    repo_id: repo_cfg.repo_id.clone(),
+                    mount_path: Some(clean_mount),
+                    sync_policy: repo_cfg.sync_policy,
+                    has_changes: changed_files > 0,
+                    changed_files,
+                    unavailable_reason: None,
+                }
+            }
+            GitDiffCompareMode::LastCommit => {
+                let head_sha = self
+                    .run_git_with_timeout(
+                        &sub_dir,
+                        &[],
+                        &["--no-optional-locks", "rev-parse", "--verify", "HEAD"],
+                        GIT_DIFF_TIMEOUT,
+                    )
+                    .await
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if head_sha.is_none() {
+                    return base_summary(Some("当前仓库尚无历史提交记录".to_string()));
+                }
+                let parent_sha = self
+                    .run_git_with_timeout(
+                        &sub_dir,
+                        &[],
+                        &["--no-optional-locks", "rev-parse", "--verify", "HEAD^"],
+                        GIT_DIFF_TIMEOUT,
+                    )
+                    .await
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let base_spec = parent_sha.unwrap_or_else(|| GIT_EMPTY_TREE_SHA.to_string());
+                let name_status_raw = match self
+                    .run_git_raw_with_timeout(
+                        &sub_dir,
+                        &[],
+                        &[
+                            "--no-optional-locks",
+                            "diff",
+                            "--name-status",
+                            "-z",
+                            "--find-renames",
+                            base_spec.as_str(),
+                            "HEAD",
+                            "--",
+                            ".",
+                        ],
+                        GIT_DIFF_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e) => return base_summary(Some(e.to_string())),
+                };
+                let mut paths: BTreeSet<String> = BTreeSet::new();
+                for (_status, old_path, path) in parse_git_name_status_z(&name_status_raw) {
+                    if is_git_diff_hidden_path(GitRepoScope::Data, &path)
+                        || old_path
+                            .as_deref()
+                            .is_some_and(|op| is_git_diff_hidden_path(GitRepoScope::Data, op))
+                    {
+                        continue;
+                    }
+                    paths.insert(path);
+                }
+                let changed_files = paths.len() as u32;
+                GitDiffRepoSummary {
+                    repo_id: repo_cfg.repo_id.clone(),
+                    mount_path: Some(clean_mount),
+                    sync_policy: repo_cfg.sync_policy,
+                    has_changes: changed_files > 0,
+                    changed_files,
+                    unavailable_reason: None,
+                }
+            }
+        }
+    }
+
+    async fn list_workspace_git_diff_files_single(
+        &self,
+        req: &AgentWorkspaceGitDiffFilesRequest,
+        safe_ws_id: &str,
+        override_repo_id: Option<&str>,
+    ) -> TaskFlowResult<WorkspaceGitDiffFilesResponse> {
+        let safe_ws_id = safe_ws_id.to_string();
         let (target_opt, repo_id_out, mount_path_out, expected_branch, fallback_base_ref) = self
             .resolve_git_diff_target(
                 &safe_ws_id,
                 req.work_dir.as_deref(),
                 req.scope,
-                req.repo_id.as_deref(),
+                override_repo_id.or(req.repo_id.as_deref()),
                 req.process_data_store.as_ref(),
                 req.workspace_expected_branch.as_deref(),
                 req.workspace_base_ref.as_deref(),
@@ -10642,6 +11065,7 @@ impl GitWorkspaceService {
                 truncated_files: false,
                 unavailable_reason: Some(reason),
                 files: Vec::new(),
+                repo_summaries: Vec::new(),
             };
 
         let dir = match target_opt {
@@ -10982,6 +11406,7 @@ impl GitWorkspaceService {
             truncated_files,
             unavailable_reason: None,
             files: all_files,
+            repo_summaries: Vec::new(),
         })
     }
 
@@ -22926,6 +23351,202 @@ source = "git+https://example.com/repo.git#111"
         assert_eq!(diff.path, "backend/src/main.rs");
         assert!(diff.patch.contains("-fn main() { /* v1 */ }"));
         assert!(diff.patch.contains("+fn main() { /* v2 */ }"));
+    }
+
+    #[tokio::test]
+    async fn git_diff_multi_subdir_repo_summaries_and_auto_select_changed_repo() {
+        let root = tempfile::tempdir().unwrap();
+        let ws_root = root.path().join("ws-root");
+        let scratch_root = root.path().join("scratch");
+        let ws_id = "WS-DIFF-SUM";
+        let data_dir = ws_root.join(".workdata").join(ws_id);
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&scratch_root).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?} failed: {:?}", out);
+        };
+        let init_subrepo = |name: &str, file: &str, body: &str| -> (PathBuf, String) {
+            let sub = data_dir.join(name);
+            let bare = root.path().join(format!("{name}.git"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::create_dir_all(&bare).unwrap();
+            run_git(&bare, &["init", "--bare", "-b", "master"]);
+            run_git(&sub, &["init", "-b", "master"]);
+            run_git(&sub, &["config", "core.autocrlf", "false"]);
+            run_git(&sub, &["config", "user.name", "Sum Tester"]);
+            run_git(&sub, &["config", "user.email", "sum@example.com"]);
+            let url = format!("file://{}", bare.to_string_lossy());
+            run_git(&sub, &["remote", "add", "origin", &url]);
+            std::fs::write(sub.join(file), body).unwrap();
+            run_git(&sub, &["add", "-A"]);
+            run_git(&sub, &["commit", "-m", &format!("init {name}")]);
+            run_git(&sub, &["push", "-u", "origin", "master"]);
+            (sub, url)
+        };
+
+        let (dir_clean, url_clean) = init_subrepo("clean-a", "a.rs", "pub fn a() {}\n");
+        let (dir_dirty, url_dirty) = init_subrepo("dirty-b", "b.rs", "pub fn b1() {}\n");
+        let (_dir_ro, url_ro) = init_subrepo("ro-c", "c.md", "# ro\n");
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "clean-a".into(),
+                    mount_path: "clean-a".into(),
+                    git_repo_url: url_clean,
+                    base_ref: "master".into(),
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    role: DataRepoRole::Primary,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "dirty-b".into(),
+                    mount_path: "dirty-b".into(),
+                    git_repo_url: url_dirty,
+                    base_ref: "master".into(),
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    role: DataRepoRole::Component,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "ro-c".into(),
+                    mount_path: "ro-c".into(),
+                    git_repo_url: url_ro,
+                    base_ref: "master".into(),
+                    sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                    role: DataRepoRole::Dependency,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            scratch_root: Some(scratch_root.to_string_lossy().to_string()),
+            ..Default::default()
+        });
+
+        // 1. WorkingTree: modify + untracked in dirty-b -> auto-select dirty-b, summaries match 0/2/0
+        std::fs::write(dir_dirty.join("b.rs"), "pub fn b2() {}\n").unwrap();
+        std::fs::write(dir_dirty.join("new_b.rs"), "pub fn nb() {}\n").unwrap();
+
+        let wt = svc
+            .list_workspace_git_diff_files(&AgentWorkspaceGitDiffFilesRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Data,
+                repo_id: None,
+                mode: GitDiffCompareMode::WorkingTree,
+                process_data_store: Some(pds.clone()),
+                workspace_base_ref: None,
+                workspace_expected_branch: None,
+                data_expected_branch: Some("master".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(wt.repo_id.as_deref(), Some("dirty-b"));
+        assert_eq!(wt.total_files, 2);
+        assert_eq!(wt.repo_summaries.len(), 3);
+        assert!(!wt.repo_summaries[0].has_changes);
+        assert_eq!(wt.repo_summaries[0].changed_files, 0);
+        assert!(wt.repo_summaries[1].has_changes);
+        assert_eq!(wt.repo_summaries[1].changed_files, 2);
+        assert!(!wt.repo_summaries[2].has_changes);
+        assert_eq!(wt.repo_summaries[2].changed_files, 0);
+
+        // 2. Commit dirty-b without push -> WorkingTree all clean, Unpushed auto-selects dirty-b
+        run_git(&dir_dirty, &["add", "-A"]);
+        run_git(&dir_dirty, &["commit", "-m", "local b2"]);
+
+        let wt_clean = svc
+            .list_workspace_git_diff_files(&AgentWorkspaceGitDiffFilesRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Data,
+                repo_id: None,
+                mode: GitDiffCompareMode::WorkingTree,
+                process_data_store: Some(pds.clone()),
+                workspace_base_ref: None,
+                workspace_expected_branch: None,
+                data_expected_branch: Some("master".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(wt_clean.total_files, 0);
+        assert!(
+            wt_clean
+                .repo_summaries
+                .iter()
+                .all(|s| !s.has_changes && s.changed_files == 0)
+        );
+
+        let unp = svc
+            .list_workspace_git_diff_files(&AgentWorkspaceGitDiffFilesRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Data,
+                repo_id: None,
+                mode: GitDiffCompareMode::Unpushed,
+                process_data_store: Some(pds.clone()),
+                workspace_base_ref: None,
+                workspace_expected_branch: None,
+                data_expected_branch: Some("master".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(unp.repo_id.as_deref(), Some("dirty-b"));
+        assert_eq!(unp.total_files, 2);
+        assert!(!unp.repo_summaries[0].has_changes);
+        assert!(unp.repo_summaries[1].has_changes);
+        assert_eq!(unp.repo_summaries[1].changed_files, 2);
+        assert!(!unp.repo_summaries[2].has_changes);
+
+        // 3. LastCommit honors explicit repo_id=clean-a while reporting summaries for all repos
+        let _ = dir_clean;
+        let lc = svc
+            .list_workspace_git_diff_files(&AgentWorkspaceGitDiffFilesRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Data,
+                repo_id: Some("clean-a".into()),
+                mode: GitDiffCompareMode::LastCommit,
+                process_data_store: Some(pds.clone()),
+                workspace_base_ref: None,
+                workspace_expected_branch: None,
+                data_expected_branch: Some("master".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(lc.repo_id.as_deref(), Some("clean-a"));
+        assert_eq!(lc.total_files, 1);
+        assert_eq!(lc.repo_summaries[0].changed_files, 1);
+        assert_eq!(lc.repo_summaries[1].changed_files, 2);
+        assert_eq!(lc.repo_summaries[2].changed_files, 1);
+
+        // 4. Unknown repo_id still returns NotFound
+        let missing_err = svc
+            .list_workspace_git_diff_files(&AgentWorkspaceGitDiffFilesRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Data,
+                repo_id: Some("does-not-exist".into()),
+                mode: GitDiffCompareMode::WorkingTree,
+                process_data_store: Some(pds),
+                workspace_base_ref: None,
+                workspace_expected_branch: None,
+                data_expected_branch: Some("master".into()),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(missing_err, TaskFlowError::NotFound(_)));
     }
 
     #[tokio::test]
