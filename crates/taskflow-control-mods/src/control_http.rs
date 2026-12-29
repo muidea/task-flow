@@ -2409,18 +2409,18 @@ async fn dispatch_register_node(
     req: CreateNodeRequest,
 ) -> Result<(StatusCode, Json<WorkerNodeView>), AppHttpError> {
     let lane = req.node_id.clone().unwrap_or_else(|| req.endpoint.clone());
-    let handle = s
-        .external
-        .request::<_, Value>(
-            CONTROL_NODES_REGISTER,
-            Destination::Component(ComponentRef::module("node-registry")),
-            NodeRegisterMsg(req),
-            MessageOptions {
-                lane_key: Some(lane),
-                ..Default::default()
-            },
-        )
-        .map_err(map_hub_err)?;
+    let handle = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        CONTROL_NODES_REGISTER,
+        Destination::Component(ComponentRef::module("node-registry")),
+        NodeRegisterMsg(req),
+        MessageOptions {
+            lane_key: Some(lane),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = handle
         .wait(Duration::from_secs(10))
         .await
@@ -2437,21 +2437,21 @@ async fn patch_node(
     Json(req): Json<PatchNodeRequest>,
 ) -> Result<Json<WorkerNodeView>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let handle = s
-        .external
-        .request::<_, Value>(
-            CONTROL_NODES_PATCH,
-            Destination::Component(ComponentRef::module("node-registry")),
-            NodePatchMsg {
-                node_id: node_id.clone(),
-                req,
-            },
-            MessageOptions {
-                lane_key: Some(node_id),
-                ..Default::default()
-            },
-        )
-        .map_err(map_hub_err)?;
+    let handle = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        CONTROL_NODES_PATCH,
+        Destination::Component(ComponentRef::module("node-registry")),
+        NodePatchMsg {
+            node_id: node_id.clone(),
+            req,
+        },
+        MessageOptions {
+            lane_key: Some(node_id),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = handle
         .wait(Duration::from_secs(10))
         .await
@@ -2858,21 +2858,21 @@ async fn create_workspace(
             None
         })
         .collect();
-    let handle = s
-        .external
-        .request::<_, Value>(
-            CONTROL_WORKSPACES_CREATE,
-            Destination::Component(ComponentRef::module("state-ledger")),
-            WorkspaceCreateMsg {
-                req,
-                idempotency_key: idem,
-            },
-            MessageOptions {
-                lane_key: Some(lane),
-                ..Default::default()
-            },
-        )
-        .map_err(map_hub_err)?;
+    let handle = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        CONTROL_WORKSPACES_CREATE,
+        Destination::Component(ComponentRef::module("state-ledger")),
+        WorkspaceCreateMsg {
+            req,
+            idempotency_key: idem,
+        },
+        MessageOptions {
+            lane_key: Some(lane),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = handle
         .wait(Duration::from_secs(10))
         .await
@@ -3749,20 +3749,20 @@ async fn delete_workspace(
             })?
     };
 
-    let handle = s
-        .external
-        .request::<_, Value>(
-            CONTROL_WORKSPACES_DELETE,
-            Destination::Component(ComponentRef::module("state-ledger")),
-            WorkspaceDeleteMsg {
-                workspace_id: ws_id.clone(),
-            },
-            MessageOptions {
-                lane_key: Some(ws_id.clone()),
-                ..Default::default()
-            },
-        )
-        .map_err(map_hub_err)?;
+    let handle = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        CONTROL_WORKSPACES_DELETE,
+        Destination::Component(ComponentRef::module("state-ledger")),
+        WorkspaceDeleteMsg {
+            workspace_id: ws_id.clone(),
+        },
+        MessageOptions {
+            lane_key: Some(ws_id.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = handle
         .wait(Duration::from_secs(10))
         .await
@@ -4091,23 +4091,23 @@ async fn post_workspace_context_files(
         req.files.len(),
         ws_id
     );
-    let handle = s
-        .external
-        .request::<_, Value>(
-            CONTROL_WORKSPACES_CONTEXT_MUTATE,
-            Destination::Component(ComponentRef::module("state-ledger")),
-            WorkspaceContextMutateMsg {
-                workspace_id: ws_id.clone(),
-                upserts: req.files,
-                deletes: vec![],
-                message: msg_text,
-            },
-            MessageOptions {
-                lane_key: Some(ws_id.clone()),
-                ..Default::default()
-            },
-        )
-        .map_err(map_hub_err)?;
+    let handle = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        CONTROL_WORKSPACES_CONTEXT_MUTATE,
+        Destination::Component(ComponentRef::module("state-ledger")),
+        WorkspaceContextMutateMsg {
+            workspace_id: ws_id.clone(),
+            upserts: req.files,
+            deletes: vec![],
+            message: msg_text,
+        },
+        MessageOptions {
+            lane_key: Some(ws_id.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = handle
         .wait(Duration::from_secs(10))
         .await
@@ -4128,23 +4128,23 @@ async fn delete_workspace_context_file(
 ) -> Result<Json<ContextInspectorResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
     let msg_text = format!("remove context file {} in {}", q.path, ws_id);
-    let handle = s
-        .external
-        .request::<_, Value>(
-            CONTROL_WORKSPACES_CONTEXT_MUTATE,
-            Destination::Component(ComponentRef::module("state-ledger")),
-            WorkspaceContextMutateMsg {
-                workspace_id: ws_id.clone(),
-                upserts: vec![],
-                deletes: vec![q.path],
-                message: msg_text,
-            },
-            MessageOptions {
-                lane_key: Some(ws_id.clone()),
-                ..Default::default()
-            },
-        )
-        .map_err(map_hub_err)?;
+    let handle = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        CONTROL_WORKSPACES_CONTEXT_MUTATE,
+        Destination::Component(ComponentRef::module("state-ledger")),
+        WorkspaceContextMutateMsg {
+            workspace_id: ws_id.clone(),
+            upserts: vec![],
+            deletes: vec![q.path],
+            message: msg_text,
+        },
+        MessageOptions {
+            lane_key: Some(ws_id.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = handle
         .wait(Duration::from_secs(10))
         .await
@@ -7953,31 +7953,31 @@ async fn post_sync_workspace_delivery_state(
     let draft_guards =
         crate::draft_http::acquire_sorted_draft_guards(s.dispatching_drafts.clone(), &target_ids)
             .await?;
-    let h = s
-        .external
-        .request::<_, Value>(
-            CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
-            Destination::Component(ComponentRef::module("state-ledger")),
-            WorkspaceFlushDeliveryMdMsg {
-                workspace_id: ws_id.clone(),
-                draft_ids: Some(target_ids),
-                mutation: Some(DeliveryStateMutation {
-                    commit_sha: commit_sha.clone(),
-                    commit_shas: commit_shas.clone(),
-                    release_tag: release_tag.clone(),
-                    note: note_checked,
-                    only_if_unbound: false,
-                    expected_item_id: None,
-                    expected_followup_count: None,
-                    expected_reopen_count: None,
-                }),
-            },
-            MessageOptions {
-                lane_key: Some(format!("delivery-flush:{ws_id}")),
-                ..Default::default()
-            },
-        )
-        .map_err(map_hub_err)?;
+    let h = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
+        Destination::Component(ComponentRef::module("state-ledger")),
+        WorkspaceFlushDeliveryMdMsg {
+            workspace_id: ws_id.clone(),
+            draft_ids: Some(target_ids),
+            mutation: Some(DeliveryStateMutation {
+                commit_sha: commit_sha.clone(),
+                commit_shas: commit_shas.clone(),
+                release_tag: release_tag.clone(),
+                note: note_checked,
+                only_if_unbound: false,
+                expected_item_id: None,
+                expected_followup_count: None,
+                expected_reopen_count: None,
+            }),
+        },
+        MessageOptions {
+            lane_key: Some(format!("delivery-flush:{ws_id}")),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = h.wait(Duration::from_secs(30)).await.map_err(map_hub_err)?;
     let res: WorkspaceFlushDeliveryMdResult = decode_reply(reply)?;
     drop(draft_guards);
@@ -10405,22 +10405,22 @@ async fn post_workspace_action(
     } else {
         Duration::from_secs(45)
     };
-    let handle = s
-        .external
-        .request::<_, Value>(
-            CONTROL_WORKSPACES_ACTION,
-            Destination::Component(ComponentRef::module("state-ledger")),
-            WorkspaceActionMsg {
-                workspace_id: ws_id.clone(),
-                req,
-                preferred_item_id: None,
-            },
-            MessageOptions {
-                lane_key: Some(format!("action:{ws_id}")),
-                ..Default::default()
-            },
-        )
-        .map_err(map_hub_err)?;
+    let handle = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        CONTROL_WORKSPACES_ACTION,
+        Destination::Component(ComponentRef::module("state-ledger")),
+        WorkspaceActionMsg {
+            workspace_id: ws_id.clone(),
+            req,
+            preferred_item_id: None,
+        },
+        MessageOptions {
+            lane_key: Some(format!("action:{ws_id}")),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = handle.wait(wait_timeout).await.map_err(map_hub_err)?;
     let ws: Workspace = decode_reply(reply)?;
     Ok(Json(ws))
@@ -10433,22 +10433,22 @@ async fn post_migrate_workspace(
     Json(req): Json<MigrateWorkspaceRequest>,
 ) -> Result<(StatusCode, Json<MigrationOrder>), AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let handle = s
-        .external
-        .request::<_, Value>(
-            MIGRATION_EXECUTE,
-            Destination::Component(ComponentRef::module("migration-orchestrator")),
-            MigrationExecuteMsg {
-                workspace_id: ws_id.clone(),
-                req,
-                preferred_item_id: None,
-            },
-            MessageOptions {
-                lane_key: Some(ws_id),
-                ..Default::default()
-            },
-        )
-        .map_err(map_hub_err)?;
+    let handle = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        MIGRATION_EXECUTE,
+        Destination::Component(ComponentRef::module("migration-orchestrator")),
+        MigrationExecuteMsg {
+            workspace_id: ws_id.clone(),
+            req,
+            preferred_item_id: None,
+        },
+        MessageOptions {
+            lane_key: Some(ws_id),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = handle
         .wait(Duration::from_secs(15))
         .await
@@ -10464,18 +10464,18 @@ async fn get_workspace_runtime(
     Query(q): Query<RuntimeSnapshotQuery>,
 ) -> Result<Json<HostedWorkspaceSnapshot>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let handle = s
-        .external
-        .request::<_, Value>(
-            HOSTING_PROXY_RUNTIME,
-            Destination::Component(ComponentRef::module("hosting-proxy")),
-            ProxyRuntimeMsg {
-                workspace_id: ws_id,
-                tail_lines: q.tail_lines,
-            },
-            MessageOptions::default(),
-        )
-        .map_err(map_hub_err)?;
+    let handle = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        HOSTING_PROXY_RUNTIME,
+        Destination::Component(ComponentRef::module("hosting-proxy")),
+        ProxyRuntimeMsg {
+            workspace_id: ws_id,
+            tail_lines: q.tail_lines,
+        },
+        MessageOptions::default(),
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = handle
         .wait(Duration::from_secs(15))
         .await
@@ -10903,17 +10903,17 @@ async fn post_stream_ticket(
     Path(ws_id): Path<String>,
 ) -> Result<Json<StreamTicketResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let handle = s
-        .external
-        .request::<_, Value>(
-            HOSTING_PROXY_ISSUE_TICKET,
-            Destination::Component(ComponentRef::module("hosting-proxy")),
-            IssueTicketMsg {
-                workspace_id: ws_id,
-            },
-            MessageOptions::default(),
-        )
-        .map_err(map_hub_err)?;
+    let handle = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        HOSTING_PROXY_ISSUE_TICKET,
+        Destination::Component(ComponentRef::module("hosting-proxy")),
+        IssueTicketMsg {
+            workspace_id: ws_id,
+        },
+        MessageOptions::default(),
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = handle
         .wait(Duration::from_secs(5))
         .await
@@ -10933,19 +10933,19 @@ async fn request_proxy_stream(
     since_seq: u64,
     last_event_id: Option<String>,
 ) -> Result<taskflow_proto::TaskFlowResult<Response>, AppHttpError> {
-    let handle = s
-        .external
-        .request::<_, ProxyStreamResponseSlot>(
-            HOSTING_PROXY_STREAM,
-            Destination::Component(ComponentRef::module("hosting-proxy")),
-            ProxyStreamMsg {
-                workspace_id: ws_id.to_string(),
-                since_seq,
-                last_event_id,
-            },
-            MessageOptions::default(),
-        )
-        .map_err(map_hub_err)?;
+    let handle = crate::messages::request_external_wait::<_, ProxyStreamResponseSlot>(
+        &s.external,
+        HOSTING_PROXY_STREAM,
+        Destination::Component(ComponentRef::module("hosting-proxy")),
+        ProxyStreamMsg {
+            workspace_id: ws_id.to_string(),
+            since_seq,
+            last_event_id,
+        },
+        MessageOptions::default(),
+    )
+    .await
+    .map_err(map_hub_err)?;
     let slot = handle
         .wait(Duration::from_secs(15))
         .await
@@ -10964,18 +10964,18 @@ async fn get_workspace_stream(
     Query(q): Query<ControlStreamQuery>,
 ) -> Result<Response, AppHttpError> {
     let ticket_ok = if let Some(ref ticket) = q.ticket {
-        let h = s
-            .external
-            .request::<_, Value>(
-                HOSTING_PROXY_CONSUME_TICKET,
-                Destination::Component(ComponentRef::module("hosting-proxy")),
-                ConsumeTicketMsg {
-                    workspace_id: ws_id.clone(),
-                    ticket: ticket.clone(),
-                },
-                MessageOptions::default(),
-            )
-            .map_err(map_hub_err)?;
+        let h = crate::messages::request_external_wait::<_, Value>(
+            &s.external,
+            HOSTING_PROXY_CONSUME_TICKET,
+            Destination::Component(ComponentRef::module("hosting-proxy")),
+            ConsumeTicketMsg {
+                workspace_id: ws_id.clone(),
+                ticket: ticket.clone(),
+            },
+            MessageOptions::default(),
+        )
+        .await
+        .map_err(map_hub_err)?;
         let reply = h.wait(Duration::from_secs(5)).await.map_err(map_hub_err)?;
         decode_reply::<bool>(reply).unwrap_or(false)
     } else {
@@ -11016,7 +11016,8 @@ async fn get_workspace_stream(
                 "workspace {ws_id} is initializing on node; please retry shortly"
             ))));
         }
-        let reattach_ok = match s.external.request::<_, Value>(
+        let reattach_ok = match crate::messages::request_external_wait::<_, Value>(
+            &s.external,
             CONTROL_WORKSPACES_REATTACH_IDLE,
             Destination::Component(ComponentRef::module("state-ledger")),
             WorkspaceReattachIdleMsg {
@@ -11026,7 +11027,9 @@ async fn get_workspace_stream(
                 lane_key: Some(format!("reattach:{ws_id}")),
                 ..Default::default()
             },
-        ) {
+        )
+        .await
+        {
             Ok(h) => match h.wait(Duration::from_secs(60)).await {
                 Ok(reply) => decode_reply::<bool>(reply).unwrap_or(false),
                 Err(_) => false,
@@ -11148,21 +11151,21 @@ async fn post_workspace_input(
         } => Some((session_key.clone(), item_id.clone())),
         _ => None,
     };
-    let handle = s
-        .external
-        .request::<_, Value>(
-            HOSTING_PROXY_INPUT,
-            Destination::Component(ComponentRef::module("hosting-proxy")),
-            ProxyInputMsg {
-                workspace_id: ws_id.clone(),
-                cmd,
-                skip_eval_gate_wait: false,
-                allow_review_supplement: false,
-                expected_review_cycle_id: None,
-            },
-            MessageOptions::default(),
-        )
-        .map_err(map_hub_err)?;
+    let handle = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        HOSTING_PROXY_INPUT,
+        Destination::Component(ComponentRef::module("hosting-proxy")),
+        ProxyInputMsg {
+            workspace_id: ws_id.clone(),
+            cmd,
+            skip_eval_gate_wait: false,
+            allow_review_supplement: false,
+            expected_review_cycle_id: None,
+        },
+        MessageOptions::default(),
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = handle.wait(wait_timeout).await.map_err(map_hub_err)?;
     let ack: WorkspaceInputAck = decode_reply(reply)?;
     if ack.accepted
@@ -11204,7 +11207,8 @@ async fn post_workspace_input(
                 )
                 .await;
                 let mut main_session_profile = None;
-                if let Ok(handle) = s.external.request::<_, Value>(
+                if let Ok(handle) = crate::messages::request_external_wait::<_, Value>(
+                    &s.external,
                     HOSTING_PROXY_RUNTIME,
                     Destination::Component(ComponentRef::module("hosting-proxy")),
                     ProxyRuntimeMsg {
@@ -11212,11 +11216,13 @@ async fn post_workspace_input(
                         tail_lines: 0,
                     },
                     MessageOptions::default(),
-                ) && let Ok(Ok(reply)) = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    handle.wait(Duration::from_secs(5)),
                 )
                 .await
+                    && let Ok(Ok(reply)) = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        handle.wait(Duration::from_secs(5)),
+                    )
+                    .await
                     && let Ok(snap) = decode_reply::<HostedWorkspaceSnapshot>(reply)
                 {
                     main_session_profile = snap
@@ -11492,7 +11498,8 @@ async fn delete_workspace_queued_turn(
 }
 
 async fn try_dispatch_next_queued_turn_rpc(s: &HttpState, ws_id: &str) -> bool {
-    if let Ok(h) = s.external.request::<_, Value>(
+    if let Ok(h) = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
         CONTROL_WORKSPACES_DISPATCH_NEXT,
         Destination::Component(ComponentRef::module("state-ledger")),
         WorkspaceDispatchNextMsg {
@@ -11503,7 +11510,9 @@ async fn try_dispatch_next_queued_turn_rpc(s: &HttpState, ws_id: &str) -> bool {
             lane_key: Some(format!("dispatch:{ws_id}")),
             ..Default::default()
         },
-    ) && let Ok(reply) = h.wait(DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT).await
+    )
+    .await
+        && let Ok(reply) = h.wait(DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT).await
         && let Ok(val) = decode_reply::<Value>(reply)
         && val.get("dispatched").and_then(Value::as_bool) == Some(true)
     {
@@ -12281,7 +12290,8 @@ async fn promote_workspace_queued_turn_inner(
                         review_cycle_id: None,
                     },
                 };
-                let rpc_res = match s.external.request::<_, Value>(
+                let rpc_res = match crate::messages::request_external_wait::<_, Value>(
+                    &s.external,
                     HOSTING_PROXY_INPUT,
                     Destination::Component(ComponentRef::module("hosting-proxy")),
                     ProxyInputMsg {
@@ -12292,7 +12302,9 @@ async fn promote_workspace_queued_turn_inner(
                         expected_review_cycle_id: None,
                     },
                     MessageOptions::default(),
-                ) {
+                )
+                .await
+                {
                     Ok(h) => match h.wait(Duration::from_secs(22)).await {
                         Ok(reply) => decode_reply::<WorkspaceInputAck>(reply),
                         Err(e) => Err(map_hub_err(e)),
@@ -12412,7 +12424,8 @@ async fn promote_workspace_queued_turn_inner(
                 item_id: Some(active.item_id),
             },
         };
-        if let Ok(h) = s.external.request::<_, Value>(
+        if let Ok(h) = crate::messages::request_external_wait::<_, Value>(
+            &s.external,
             HOSTING_PROXY_INPUT,
             Destination::Component(ComponentRef::module("hosting-proxy")),
             ProxyInputMsg {
@@ -12423,7 +12436,9 @@ async fn promote_workspace_queued_turn_inner(
                 expected_review_cycle_id: None,
             },
             MessageOptions::default(),
-        ) && let Ok(reply) = h.wait(Duration::from_secs(10)).await
+        )
+        .await
+            && let Ok(reply) = h.wait(Duration::from_secs(10)).await
             && decode_reply::<WorkspaceInputAck>(reply).is_ok()
         {
             action = "PROMOTED_AND_INTERRUPTED".to_string();
@@ -12872,21 +12887,21 @@ async fn create_managed_subsession(
         );
         "SCHEDULING".to_string()
     } else {
-        let h = s
-            .external
-            .request::<_, Value>(
-                CONTROL_WORKSPACES_DISPATCH_NEXT,
-                Destination::Component(ComponentRef::module("state-ledger")),
-                WorkspaceDispatchNextMsg {
-                    workspace_id: ws_id.clone(),
-                    preferred_item_id: Some(item.item_id.clone()),
-                },
-                MessageOptions {
-                    lane_key: Some(format!("dispatch:{ws_id}")),
-                    ..Default::default()
-                },
-            )
-            .map_err(map_hub_err)?;
+        let h = crate::messages::request_external_wait::<_, Value>(
+            &s.external,
+            CONTROL_WORKSPACES_DISPATCH_NEXT,
+            Destination::Component(ComponentRef::module("state-ledger")),
+            WorkspaceDispatchNextMsg {
+                workspace_id: ws_id.clone(),
+                preferred_item_id: Some(item.item_id.clone()),
+            },
+            MessageOptions {
+                lane_key: Some(format!("dispatch:{ws_id}")),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(map_hub_err)?;
         let reply = h
             .wait(DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT)
             .await
@@ -13031,7 +13046,8 @@ async fn review_managed_subsession(
             let updated = lease
                 .mark_managed_subsession_destroyed(&ws_id, &sub_id)
                 .await?;
-            if let Ok(h) = s.external.request::<_, Value>(
+            if let Ok(h) = crate::messages::request_external_wait::<_, Value>(
+                &s.external,
                 CONTROL_WORKSPACES_DISPATCH_NEXT,
                 Destination::Component(ComponentRef::module("state-ledger")),
                 WorkspaceDispatchNextMsg {
@@ -13042,7 +13058,9 @@ async fn review_managed_subsession(
                     lane_key: Some(format!("dispatch:{ws_id}")),
                     ..Default::default()
                 },
-            ) {
+            )
+            .await
+            {
                 tokio::spawn(async move {
                     let _ = h.wait(DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT).await;
                 });
@@ -13202,21 +13220,21 @@ async fn review_managed_subsession(
                     PublishPolicy::DropNewest,
                 );
             } else {
-                let h = s
-                    .external
-                    .request::<_, Value>(
-                        CONTROL_WORKSPACES_DISPATCH_NEXT,
-                        Destination::Component(ComponentRef::module("state-ledger")),
-                        WorkspaceDispatchNextMsg {
-                            workspace_id: ws_id.clone(),
-                            preferred_item_id: Some(new_item.item_id.clone()),
-                        },
-                        MessageOptions {
-                            lane_key: Some(format!("dispatch:{ws_id}")),
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(map_hub_err)?;
+                let h = crate::messages::request_external_wait::<_, Value>(
+                    &s.external,
+                    CONTROL_WORKSPACES_DISPATCH_NEXT,
+                    Destination::Component(ComponentRef::module("state-ledger")),
+                    WorkspaceDispatchNextMsg {
+                        workspace_id: ws_id.clone(),
+                        preferred_item_id: Some(new_item.item_id.clone()),
+                    },
+                    MessageOptions {
+                        lane_key: Some(format!("dispatch:{ws_id}")),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(map_hub_err)?;
                 tokio::spawn(async move {
                     let _ = h.wait(DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT).await;
                 });
@@ -13312,25 +13330,25 @@ async fn post_reclaim_workspace_subsessions(
 ) -> Result<Json<ReclaimWorkspaceSubsessionsResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
     let req = body.map(|b| b.0).unwrap_or_default();
-    let h = s
-        .external
-        .request::<_, Value>(
-            CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS,
-            Destination::Component(ComponentRef::module("state-ledger")),
-            WorkspaceReclaimSubsessionsMsg {
-                workspace_id: ws_id.clone(),
-                draft_ids: req.draft_ids,
-                include_idle_acp_sessions: req.include_idle_acp_sessions.unwrap_or(false),
-                sweep_legacy_closed: req.sweep_legacy_closed.unwrap_or(false),
-                destroy_only: false,
-                wait_if_inflight: true,
-            },
-            MessageOptions {
-                lane_key: Some(format!("reclaim:{ws_id}")),
-                ..Default::default()
-            },
-        )
-        .map_err(map_hub_err)?;
+    let h = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS,
+        Destination::Component(ComponentRef::module("state-ledger")),
+        WorkspaceReclaimSubsessionsMsg {
+            workspace_id: ws_id.clone(),
+            draft_ids: req.draft_ids,
+            include_idle_acp_sessions: req.include_idle_acp_sessions.unwrap_or(false),
+            sweep_legacy_closed: req.sweep_legacy_closed.unwrap_or(false),
+            destroy_only: false,
+            wait_if_inflight: true,
+        },
+        MessageOptions {
+            lane_key: Some(format!("reclaim:{ws_id}")),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = h.wait(Duration::from_secs(60)).await.map_err(map_hub_err)?;
     let res: ReclaimWorkspaceSubsessionsResponse = decode_reply(reply)?;
     Ok(Json(res))
@@ -13364,18 +13382,18 @@ async fn dispatch_review_cycle_action_command(
     msg: crate::messages::WorkspaceReviewCycleActionMsg,
 ) -> Result<taskflow_proto::ReviewCycleActionResponse, AppHttpError> {
     let ws_id = msg.workspace_id.clone();
-    let h = s
-        .external
-        .request::<_, Value>(
-            crate::state_ledger::CONTROL_WORKSPACES_REVIEW_CYCLE_ACTION,
-            Destination::Component(ComponentRef::module("state-ledger")),
-            msg,
-            MessageOptions {
-                lane_key: Some(format!("review-action:{ws_id}")),
-                ..Default::default()
-            },
-        )
-        .map_err(map_hub_err)?;
+    let h = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        crate::state_ledger::CONTROL_WORKSPACES_REVIEW_CYCLE_ACTION,
+        Destination::Component(ComponentRef::module("state-ledger")),
+        msg,
+        MessageOptions {
+            lane_key: Some(format!("review-action:{ws_id}")),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = h.wait(Duration::from_secs(60)).await.map_err(map_hub_err)?;
     Ok(decode_reply(reply)?)
 }
@@ -14258,28 +14276,28 @@ pub(crate) async fn execute_prepared_workspace_turn(
                 || ws.assigned_node_id.is_none()
                 || ws.status == WorkspaceStatus::Unbound)
         {
-            let h = s
-                .external
-                .request::<_, Value>(
-                    MIGRATION_EXECUTE,
-                    Destination::Component(ComponentRef::module("migration-orchestrator")),
-                    MigrationExecuteMsg {
-                        workspace_id: ws_id.clone(),
-                        req: MigrateWorkspaceRequest {
-                            target_node_id: Some(target.clone()),
-                            mode: MigrationMode::LiveCheckpoint,
-                            operator: "user".into(),
-                            reason: "submit ACP turn on target node".into(),
-                            force_takeover: false,
-                        },
-                        preferred_item_id: Some(item.item_id.clone()),
+            let h = crate::messages::request_external_wait::<_, Value>(
+                &s.external,
+                MIGRATION_EXECUTE,
+                Destination::Component(ComponentRef::module("migration-orchestrator")),
+                MigrationExecuteMsg {
+                    workspace_id: ws_id.clone(),
+                    req: MigrateWorkspaceRequest {
+                        target_node_id: Some(target.clone()),
+                        mode: MigrationMode::LiveCheckpoint,
+                        operator: "user".into(),
+                        reason: "submit ACP turn on target node".into(),
+                        force_takeover: false,
                     },
-                    MessageOptions {
-                        lane_key: Some(ws_id.clone()),
-                        ..Default::default()
-                    },
-                )
-                .map_err(map_hub_err)?;
+                    preferred_item_id: Some(item.item_id.clone()),
+                },
+                MessageOptions {
+                    lane_key: Some(ws_id.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(map_hub_err)?;
             let reply = h
                 .wait(DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT)
                 .await
@@ -14292,26 +14310,26 @@ pub(crate) async fn execute_prepared_workspace_turn(
             } else {
                 WorkspaceAction::Resume
             };
-            let h = s
-                .external
-                .request::<_, Value>(
-                    CONTROL_WORKSPACES_ACTION,
-                    Destination::Component(ComponentRef::module("state-ledger")),
-                    WorkspaceActionMsg {
-                        workspace_id: ws_id.clone(),
-                        req: WorkspaceActionRequest {
-                            action,
-                            expected_version: None,
-                            reason: Some("submit ACP turn".into()),
-                        },
-                        preferred_item_id: Some(item.item_id.clone()),
+            let h = crate::messages::request_external_wait::<_, Value>(
+                &s.external,
+                CONTROL_WORKSPACES_ACTION,
+                Destination::Component(ComponentRef::module("state-ledger")),
+                WorkspaceActionMsg {
+                    workspace_id: ws_id.clone(),
+                    req: WorkspaceActionRequest {
+                        action,
+                        expected_version: None,
+                        reason: Some("submit ACP turn".into()),
                     },
-                    MessageOptions {
-                        lane_key: Some(format!("action:{ws_id}")),
-                        ..Default::default()
-                    },
-                )
-                .map_err(map_hub_err)?;
+                    preferred_item_id: Some(item.item_id.clone()),
+                },
+                MessageOptions {
+                    lane_key: Some(format!("action:{ws_id}")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(map_hub_err)?;
             let reply = h
                 .wait(WORKSPACE_START_RESUME_ACTION_WAIT_TIMEOUT)
                 .await
@@ -14452,7 +14470,8 @@ pub(crate) async fn execute_prepared_workspace_turn(
             },
         };
         let input_res: Result<WorkspaceInputAck, AppHttpError> =
-            match s.external.request::<_, Value>(
+            match crate::messages::request_external_wait::<_, Value>(
+                &s.external,
                 HOSTING_PROXY_INPUT,
                 Destination::Component(ComponentRef::module("hosting-proxy")),
                 ProxyInputMsg {
@@ -14463,7 +14482,9 @@ pub(crate) async fn execute_prepared_workspace_turn(
                     expected_review_cycle_id: None,
                 },
                 MessageOptions::default(),
-            ) {
+            )
+            .await
+            {
                 Ok(h) => match h.wait(Duration::from_secs(30)).await {
                     Ok(reply) => decode_reply::<WorkspaceInputAck>(reply).map_err(AppHttpError),
                     Err(e) => Err(AppHttpError(map_hub_err(e))),
@@ -14869,7 +14890,8 @@ async fn execute_append_active_turn_for_submit(
     };
     let _ = dispatch_guard.take();
     drop(lease);
-    let rpc_res = match s.external.request::<_, Value>(
+    let rpc_res = match crate::messages::request_external_wait::<_, Value>(
+        &s.external,
         HOSTING_PROXY_INPUT,
         Destination::Component(ComponentRef::module("hosting-proxy")),
         ProxyInputMsg {
@@ -14880,7 +14902,9 @@ async fn execute_append_active_turn_for_submit(
             expected_review_cycle_id: None,
         },
         MessageOptions::default(),
-    ) {
+    )
+    .await
+    {
         Ok(h) => match h.wait(Duration::from_secs(22)).await {
             Ok(reply) => decode_reply::<WorkspaceInputAck>(reply),
             Err(e) => Err(map_hub_err(e)),
@@ -15744,26 +15768,26 @@ async fn fallback_execute_acp_turn(
             .apply_task_item_action(&updated_item.item_id, TaskItemAction::Resume, None)
             .await;
         let _ = dispatch_guard.take();
-        let h = s
-            .external
-            .request::<_, Value>(
-                CONTROL_WORKSPACES_ACTION,
-                Destination::Component(ComponentRef::module("state-ledger")),
-                WorkspaceActionMsg {
-                    workspace_id: ws.workspace_id.clone(),
-                    req: WorkspaceActionRequest {
-                        action: WorkspaceAction::Resume,
-                        expected_version: None,
-                        reason: Some("reactivate SessionIdle workspace on turn".into()),
-                    },
-                    preferred_item_id: Some(updated_item.item_id.clone()),
+        let h = crate::messages::request_external_wait::<_, Value>(
+            &s.external,
+            CONTROL_WORKSPACES_ACTION,
+            Destination::Component(ComponentRef::module("state-ledger")),
+            WorkspaceActionMsg {
+                workspace_id: ws.workspace_id.clone(),
+                req: WorkspaceActionRequest {
+                    action: WorkspaceAction::Resume,
+                    expected_version: None,
+                    reason: Some("reactivate SessionIdle workspace on turn".into()),
                 },
-                MessageOptions {
-                    lane_key: Some(format!("action:{}", ws.workspace_id)),
-                    ..Default::default()
-                },
-            )
-            .map_err(map_hub_err)?;
+                preferred_item_id: Some(updated_item.item_id.clone()),
+            },
+            MessageOptions {
+                lane_key: Some(format!("action:{}", ws.workspace_id)),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(map_hub_err)?;
         let reply = h
             .wait(WORKSPACE_START_RESUME_ACTION_WAIT_TIMEOUT)
             .await
@@ -17604,18 +17628,18 @@ async fn post_item_action(
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         lease.get_task_item(&item_id).await?.workspace_id
     };
-    let handle = s
-        .external
-        .request::<_, Value>(
-            CONTROL_ITEMS_ACTION,
-            Destination::Component(ComponentRef::module("state-ledger")),
-            TaskItemActionMsg { item_id, req },
-            MessageOptions {
-                lane_key: Some(format!("action:{lane_ws_id}")),
-                ..Default::default()
-            },
-        )
-        .map_err(map_hub_err)?;
+    let handle = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        CONTROL_ITEMS_ACTION,
+        Destination::Component(ComponentRef::module("state-ledger")),
+        TaskItemActionMsg { item_id, req },
+        MessageOptions {
+            lane_key: Some(format!("action:{lane_ws_id}")),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = handle
         .wait(Duration::from_secs(20))
         .await
@@ -17660,21 +17684,21 @@ async fn post_heartbeat(
     Json(req): Json<NodeHeartbeatRequest>,
 ) -> Result<Json<NodeHeartbeatResponse>, AppHttpError> {
     check_cluster_auth(&s, &headers)?;
-    let handle = s
-        .external
-        .request::<_, Value>(
-            CONTROL_NODES_HEARTBEAT,
-            Destination::Component(ComponentRef::module("node-registry")),
-            NodeHeartbeatMsg {
-                node_id: node_id.clone(),
-                req,
-            },
-            MessageOptions {
-                lane_key: Some(node_id),
-                ..Default::default()
-            },
-        )
-        .map_err(map_hub_err)?;
+    let handle = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        CONTROL_NODES_HEARTBEAT,
+        Destination::Component(ComponentRef::module("node-registry")),
+        NodeHeartbeatMsg {
+            node_id: node_id.clone(),
+            req,
+        },
+        MessageOptions {
+            lane_key: Some(node_id),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = handle
         .wait(Duration::from_secs(20))
         .await
@@ -17691,21 +17715,21 @@ async fn post_commit_state(
 ) -> Result<(StatusCode, Json<AuthoritativeWorkspaceState>), AppHttpError> {
     check_cluster_auth(&s, &headers)?;
     let export_snaps = req.data_repo_export_snapshots.clone();
-    let handle = s
-        .external
-        .request::<_, Value>(
-            CONTROL_WORKSPACES_STATE_COMMIT,
-            Destination::Component(ComponentRef::module("state-ledger")),
-            WorkspaceStateCommitMsg {
-                workspace_id: ws_id.clone(),
-                req,
-            },
-            MessageOptions {
-                lane_key: Some(ws_id.clone()),
-                ..Default::default()
-            },
-        )
-        .map_err(map_hub_err)?;
+    let handle = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        CONTROL_WORKSPACES_STATE_COMMIT,
+        Destination::Component(ComponentRef::module("state-ledger")),
+        WorkspaceStateCommitMsg {
+            workspace_id: ws_id.clone(),
+            req,
+        },
+        MessageOptions {
+            lane_key: Some(ws_id.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = handle
         .wait(Duration::from_secs(30))
         .await
@@ -17750,21 +17774,21 @@ async fn post_report_workspace_status(
     Json(req): Json<ReportWorkspaceStatusRequest>,
 ) -> Result<Json<Workspace>, AppHttpError> {
     check_cluster_auth(&s, &headers)?;
-    let handle = s
-        .external
-        .request::<_, Value>(
-            CONTROL_WORKSPACES_REPORT,
-            Destination::Component(ComponentRef::module("state-ledger")),
-            WorkspaceReportMsg {
-                workspace_id: ws_id.clone(),
-                req,
-            },
-            MessageOptions {
-                lane_key: Some(ws_id),
-                ..Default::default()
-            },
-        )
-        .map_err(map_hub_err)?;
+    let handle = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        CONTROL_WORKSPACES_REPORT,
+        Destination::Component(ComponentRef::module("state-ledger")),
+        WorkspaceReportMsg {
+            workspace_id: ws_id.clone(),
+            req,
+        },
+        MessageOptions {
+            lane_key: Some(ws_id),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = handle
         .wait(Duration::from_secs(30))
         .await
@@ -18008,23 +18032,23 @@ async fn post_submit_proposals(
     Json(req): Json<SubmitProposalsRequest>,
 ) -> Result<Json<Workspace>, AppHttpError> {
     check_cluster_auth(&s, &headers)?;
-    let handle = s
-        .external
-        .request::<_, Value>(
-            CONTROL_PROPOSALS_SUBMIT,
-            Destination::Component(ComponentRef::module("state-ledger")),
-            WorkspaceProposalsMsg {
-                workspace_id: ws_id.clone(),
-                epoch: req.epoch,
-                instance_token: req.instance_token,
-                interaction: req.interaction,
-            },
-            MessageOptions {
-                lane_key: Some(ws_id),
-                ..Default::default()
-            },
-        )
-        .map_err(map_hub_err)?;
+    let handle = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        CONTROL_PROPOSALS_SUBMIT,
+        Destination::Component(ComponentRef::module("state-ledger")),
+        WorkspaceProposalsMsg {
+            workspace_id: ws_id.clone(),
+            epoch: req.epoch,
+            instance_token: req.instance_token,
+            interaction: req.interaction,
+        },
+        MessageOptions {
+            lane_key: Some(ws_id),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_hub_err)?;
     let reply = handle
         .wait(Duration::from_secs(30))
         .await

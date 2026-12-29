@@ -4059,26 +4059,29 @@ impl SelfInspectionCoordinator {
         if stage2_status == SelfInspectionStage2Status::DeferredBusy {
             if transitioned_to_running {
                 let _ = repo
-                    .finish_self_inspection_run(FinishSelfInspectionRunInput {
-                        run_id: run.run_id.clone(),
-                        status: SelfInspectionRunStatus::PartialStage1Only,
-                        inspected_workspace_ids: run.inspected_workspace_ids,
-                        active_turns_count: run.active_turns_count,
-                        stage1_health_score: run.stage1_health_score,
-                        stage1_metrics: run.stage1_metrics,
-                        stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
-                        stage2_status: SelfInspectionStage2Status::DeferredBusy,
-                        stage2_job_id,
-                        stage2_summary: None,
-                        findings: run.findings,
-                        auto_actions: run.auto_actions,
-                        warnings: run.warnings,
-                        error_message: None,
-                        duration_ms: run.duration_ms + started.elapsed().as_millis() as i64,
-                    })
+                    .finish_self_inspection_run_registering_pending_stage2(
+                        FinishSelfInspectionRunInput {
+                            run_id: run.run_id.clone(),
+                            status: SelfInspectionRunStatus::PartialStage1Only,
+                            inspected_workspace_ids: run.inspected_workspace_ids,
+                            active_turns_count: run.active_turns_count,
+                            stage1_health_score: run.stage1_health_score,
+                            stage1_metrics: run.stage1_metrics,
+                            stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+                            stage2_status: SelfInspectionStage2Status::DeferredBusy,
+                            stage2_job_id,
+                            stage2_summary: None,
+                            findings: run.findings,
+                            auto_actions: run.auto_actions,
+                            warnings: run.warnings,
+                            error_message: None,
+                            duration_ms: run.duration_ms + started.elapsed().as_millis() as i64,
+                        },
+                    )
                     .await;
+            } else {
+                let _ = repo.set_pending_stage2_run_id(Some(&run.run_id)).await;
             }
-            let _ = repo.set_pending_stage2_run_id(Some(&run.run_id)).await;
             return;
         }
         if !transitioned_to_running {
@@ -5456,7 +5459,7 @@ impl SelfInspectionCoordinator {
             );
         }
 
-        repo.finish_self_inspection_run(FinishSelfInspectionRunInput {
+        let finish_input = FinishSelfInspectionRunInput {
             run_id: run_id.to_string(),
             status: final_status,
             inspected_workspace_ids: output.inspected_workspace_ids,
@@ -5472,23 +5475,12 @@ impl SelfInspectionCoordinator {
             warnings,
             error_message: None,
             duration_ms: started.elapsed().as_millis() as i64,
-        })
-        .await?;
+        };
         if deferred_pending {
-            // Supersede any existing pending DEFERRED_BUSY run even if this run was triggered manually.
-            if let Ok(cur_settings) = repo.get_or_init_self_inspection_settings().await
-                && let Some(ref old_pending) = cur_settings.pending_stage2_run_id
-                && old_pending != run_id
-            {
-                let _ = repo
-                    .mark_self_inspection_run_stage2_superseded(
-                        old_pending,
-                        SelfInspectionStage2Status::Superseded,
-                        Some("已被更新的自检运行覆盖。"),
-                    )
-                    .await?;
-            }
-            repo.set_pending_stage2_run_id(Some(run_id)).await?;
+            repo.finish_self_inspection_run_registering_pending_stage2(finish_input)
+                .await?;
+        } else {
+            repo.finish_self_inspection_run(finish_input).await?;
         }
         Ok(())
     }

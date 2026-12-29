@@ -2886,7 +2886,8 @@ async fn reroute_draft(
                 action: TaskItemAction::Pause,
                 reason: Some(cancel_reason.clone()),
             };
-            if let Ok(h) = s.external.request::<_, Value>(
+            if let Ok(h) = crate::messages::request_external_wait::<_, Value>(
+                &s.external,
                 CONTROL_ITEMS_ACTION,
                 Destination::Component(ComponentRef::module("state-ledger")),
                 TaskItemActionMsg {
@@ -2897,7 +2898,9 @@ async fn reroute_draft(
                     lane_key: Some(format!("action:{old_ws_id}")),
                     ..Default::default()
                 },
-            ) {
+            )
+            .await
+            {
                 let _ = h.wait(Duration::from_secs(10)).await;
             }
         }
@@ -2905,7 +2908,8 @@ async fn reroute_draft(
             action: TaskItemAction::Skip,
             reason: Some(cancel_reason),
         };
-        if let Ok(h) = s.external.request::<_, Value>(
+        if let Ok(h) = crate::messages::request_external_wait::<_, Value>(
+            &s.external,
             CONTROL_ITEMS_ACTION,
             Destination::Component(ComponentRef::module("state-ledger")),
             TaskItemActionMsg {
@@ -2916,7 +2920,9 @@ async fn reroute_draft(
                 lane_key: Some(format!("action:{old_ws_id}")),
                 ..Default::default()
             },
-        ) {
+        )
+        .await
+        {
             let _ = h.wait(Duration::from_secs(10)).await;
         }
         cancelled_old_item_id = Some(old_item.item_id.clone());
@@ -3241,21 +3247,21 @@ async fn trigger_draft(
         latest_ws.status,
         WorkspaceStatus::Idle | WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
     ) {
-        let handle = s
-            .external
-            .request::<_, Value>(
-                CONTROL_WORKSPACES_DISPATCH_NEXT,
-                Destination::Component(ComponentRef::module("state-ledger")),
-                WorkspaceDispatchNextMsg {
-                    workspace_id: ws_id.clone(),
-                    preferred_item_id: Some(item.item_id.clone()),
-                },
-                MessageOptions {
-                    lane_key: Some(format!("dispatch:{ws_id}")),
-                    ..Default::default()
-                },
-            )
-            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let handle = crate::messages::request_external_wait::<_, Value>(
+            &s.external,
+            CONTROL_WORKSPACES_DISPATCH_NEXT,
+            Destination::Component(ComponentRef::module("state-ledger")),
+            WorkspaceDispatchNextMsg {
+                workspace_id: ws_id.clone(),
+                preferred_item_id: Some(item.item_id.clone()),
+            },
+            MessageOptions {
+                lane_key: Some(format!("dispatch:{ws_id}")),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         let reply = handle
             .wait(Duration::from_secs(60))
             .await
@@ -3757,21 +3763,21 @@ async fn followup_draft(
             latest_ws.status,
             WorkspaceStatus::Idle | WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
         ) {
-            let handle = s
-                .external
-                .request::<_, Value>(
-                    CONTROL_WORKSPACES_DISPATCH_NEXT,
-                    Destination::Component(ComponentRef::module("state-ledger")),
-                    WorkspaceDispatchNextMsg {
-                        workspace_id: created.workspace_id.clone(),
-                        preferred_item_id: Some(created.item_id.clone()),
-                    },
-                    MessageOptions {
-                        lane_key: Some(format!("dispatch:{}", created.workspace_id)),
-                        ..Default::default()
-                    },
-                )
-                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            let handle = crate::messages::request_external_wait::<_, Value>(
+                &s.external,
+                CONTROL_WORKSPACES_DISPATCH_NEXT,
+                Destination::Component(ComponentRef::module("state-ledger")),
+                WorkspaceDispatchNextMsg {
+                    workspace_id: created.workspace_id.clone(),
+                    preferred_item_id: Some(created.item_id.clone()),
+                },
+                MessageOptions {
+                    lane_key: Some(format!("dispatch:{}", created.workspace_id)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
             match handle.wait(Duration::from_secs(60)).await {
                 Ok(reply) => match decode_reply::<Value>(reply) {
                     Ok(v) if v.get("dispatched").and_then(Value::as_bool) == Some(true) => {
@@ -3890,7 +3896,8 @@ async fn reclaim_draft_subsession_best_effort(
             reclaim_record: None,
         },
     };
-    match s.external.request::<_, Value>(
+    match crate::messages::request_external_wait::<_, Value>(
+        &s.external,
         HOSTING_PROXY_INPUT,
         Destination::Component(ComponentRef::module("hosting-proxy")),
         ProxyInputMsg {
@@ -3901,7 +3908,9 @@ async fn reclaim_draft_subsession_best_effort(
             expected_review_cycle_id: None,
         },
         MessageOptions::default(),
-    ) {
+    )
+    .await
+    {
         Ok(handle) => match handle.wait(Duration::from_secs(30)).await {
             Ok(reply) => match decode_reply::<WorkspaceInputAck>(reply) {
                 Ok(_) => {

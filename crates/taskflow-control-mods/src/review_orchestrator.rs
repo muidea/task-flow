@@ -1769,7 +1769,8 @@ pub async fn deliver_review_supplemental_note_live(
             review_cycle_id: Some(cycle_id.to_string()),
         },
     };
-    let rpc_res = match external.request::<_, Value>(
+    let rpc_res = match crate::messages::request_external_wait::<_, Value>(
+        external,
         crate::hosting_proxy::HOSTING_PROXY_INPUT,
         modorch::Destination::Component(modorch::ComponentRef::module("hosting-proxy")),
         crate::hosting_proxy::ProxyInputMsg {
@@ -1780,7 +1781,9 @@ pub async fn deliver_review_supplemental_note_live(
             expected_review_cycle_id: Some(cycle_id.to_string()),
         },
         modorch::MessageOptions::default(),
-    ) {
+    )
+    .await
+    {
         Ok(h) => match h.wait(Duration::from_secs(22)).await {
             Ok(reply) => {
                 crate::messages::decode_reply::<WorkspaceInputAck>(reply).map_err(|e| e.to_string())

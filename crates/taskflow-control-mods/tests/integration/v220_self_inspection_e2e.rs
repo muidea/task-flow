@@ -1261,7 +1261,7 @@ async fn v220_rcy_7a60_f01_f02_cancel_stage2_and_zero_activity_pending_retry() {
         .await
         .unwrap();
     let mut r1: Option<SelfInspectionRunDetail> = None;
-    for _ in 0..40 {
+    for _ in 0..120 {
         let d: SelfInspectionRunDetail = client
             .get(format!(
                 "{base_url}/api/v1/self-inspection/runs/{}",
@@ -1280,7 +1280,7 @@ async fn v220_rcy_7a60_f01_f02_cancel_stage2_and_zero_activity_pending_retry() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let r1 = r1.unwrap();
+    let r1 = r1.expect("trig1 must reach terminal status");
     assert_eq!(
         r1.stage2_status,
         taskflow_proto::SelfInspectionStage2Status::DeferredBusy
@@ -1319,7 +1319,7 @@ async fn v220_rcy_7a60_f01_f02_cancel_stage2_and_zero_activity_pending_retry() {
         .await
         .unwrap();
     let mut r2: Option<SelfInspectionRunDetail> = None;
-    for _ in 0..40 {
+    for _ in 0..120 {
         let d: SelfInspectionRunDetail = client
             .get(format!(
                 "{base_url}/api/v1/self-inspection/runs/{}",
@@ -1338,7 +1338,7 @@ async fn v220_rcy_7a60_f01_f02_cancel_stage2_and_zero_activity_pending_retry() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let r2 = r2.unwrap();
+    let r2 = r2.expect("trig2 must reach terminal status");
     assert_eq!(
         r2.stage2_status,
         taskflow_proto::SelfInspectionStage2Status::DeferredBusy
@@ -1355,7 +1355,8 @@ async fn v220_rcy_7a60_f01_f02_cancel_stage2_and_zero_activity_pending_retry() {
         .json()
         .await
         .unwrap();
-    for _ in 0..40 {
+    let mut r3: Option<SelfInspectionRunDetail> = None;
+    for _ in 0..120 {
         let d: SelfInspectionRunDetail = client
             .get(format!(
                 "{base_url}/api/v1/self-inspection/runs/{}",
@@ -1369,10 +1370,16 @@ async fn v220_rcy_7a60_f01_f02_cancel_stage2_and_zero_activity_pending_retry() {
             .await
             .unwrap();
         if d.status.is_terminal() {
+            r3 = Some(d);
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let r3 = r3.expect("trig3 must reach terminal status");
+    assert_eq!(
+        r3.stage2_status,
+        taskflow_proto::SelfInspectionStage2Status::DeferredBusy
+    );
     let r2_after: SelfInspectionRunDetail = client
         .get(format!(
             "{base_url}/api/v1/self-inspection/runs/{}",

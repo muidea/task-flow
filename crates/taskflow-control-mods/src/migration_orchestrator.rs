@@ -1102,20 +1102,32 @@ async fn run_migration_workflow(
 
     let _handover_act_guard = (order.action_type != MigrationActionType::Unbind)
         .then(|| lease.enter_workspace_activating(&order.workspace_id));
-    let handover_res = hub.request::<_, Value>(
-        CONTROL_WORKSPACES_HANDOVER,
-        Destination::Component(ComponentRef::module("state-ledger")),
-        WorkspaceHandoverMsg {
-            workspace_id: order.workspace_id.clone(),
-            order_id: order.order_id.clone(),
-            target_node_id: order.target_node_id.clone(),
-            target_status,
-        },
-        MessageOptions {
-            lane_key: Some(order.workspace_id.clone()),
-            ..Default::default()
-        },
-    );
+    let mut handover_res = Err(FrameworkError::NotReady);
+    for attempt in 0..25 {
+        let res = hub.request::<_, Value>(
+            CONTROL_WORKSPACES_HANDOVER,
+            Destination::Component(ComponentRef::module("state-ledger")),
+            WorkspaceHandoverMsg {
+                workspace_id: order.workspace_id.clone(),
+                order_id: order.order_id.clone(),
+                target_node_id: order.target_node_id.clone(),
+                target_status,
+            },
+            MessageOptions {
+                lane_key: Some(order.workspace_id.clone()),
+                ..Default::default()
+            },
+        );
+        match res {
+            Err(FrameworkError::Backpressure(_)) if attempt + 1 < 25 => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => {
+                handover_res = other;
+                break;
+            }
+        }
+    }
 
     let (ws_after, updated_order) = match handover_res {
         Ok(handle) => match handle.wait(Duration::from_secs(30)).await {

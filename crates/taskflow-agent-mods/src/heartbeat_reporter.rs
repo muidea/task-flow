@@ -354,21 +354,34 @@ impl SerialHandler for HeartbeatTriggerHandler {
 }
 
 async fn query_agent_profiles(hub: &EventHub) -> Option<(Vec<AgentProfileInfo>, Option<String>)> {
-    match hub.request::<_, crate::messages::AgentProfilesSnapshotReply>(
-        AGENT_PROFILES_SNAPSHOT,
-        Destination::Component(ComponentRef::module("session-supervisor")),
-        crate::messages::AgentProfilesSnapshotMsg,
-        MessageOptions {
-            lane_key: Some(AGENT_PROFILES_SNAPSHOT_LANE.into()),
-            ..Default::default()
-        },
-    ) {
-        Ok(h) => h
+    let mut handle = None;
+    for attempt in 0..10 {
+        match hub.request::<_, crate::messages::AgentProfilesSnapshotReply>(
+            AGENT_PROFILES_SNAPSHOT,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            crate::messages::AgentProfilesSnapshotMsg,
+            MessageOptions {
+                lane_key: Some(AGENT_PROFILES_SNAPSHOT_LANE.into()),
+                ..Default::default()
+            },
+        ) {
+            Ok(h) => {
+                handle = Some(h);
+                break;
+            }
+            Err(FrameworkError::Backpressure(_)) if attempt + 1 < 10 => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(_) => return None,
+        }
+    }
+    match handle {
+        Some(h) => h
             .wait(Duration::from_secs(2))
             .await
             .ok()
             .map(|r| (r.profiles.clone(), r.updated_at.clone())),
-        Err(_) => None,
+        None => None,
     }
 }
 
@@ -508,8 +521,9 @@ async fn send_heartbeat_once(
         let mut guard = host_info_collector.lock().await;
         guard.collect().await
     };
-    let hosted_workspaces: Vec<HostedWorkspaceReport> = match hub
-        .request::<_, Vec<HostedWorkspaceReport>>(
+    let mut snapshot_handle = None;
+    for attempt in 0..10 {
+        match hub.request::<_, Vec<HostedWorkspaceReport>>(
             AGENT_WORKSPACES_SNAPSHOT,
             Destination::Component(ComponentRef::module("session-supervisor")),
             crate::messages::WorkspacesSnapshotMsg,
@@ -518,12 +532,23 @@ async fn send_heartbeat_once(
                 ..Default::default()
             },
         ) {
-        Ok(h) => h
+            Ok(h) => {
+                snapshot_handle = Some(h);
+                break;
+            }
+            Err(FrameworkError::Backpressure(_)) if attempt + 1 < 10 => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(_) => break,
+        }
+    }
+    let hosted_workspaces: Vec<HostedWorkspaceReport> = match snapshot_handle {
+        Some(h) => h
             .wait(Duration::from_secs(3))
             .await
             .map(|r| (*r).clone())
             .unwrap_or_default(),
-        Err(_) => Vec::new(),
+        None => Vec::new(),
     };
 
     host_info.disks = metrics.disks.clone();

@@ -1034,6 +1034,30 @@ async fn healthz(State(s): State<AgentRpcState>) -> impl IntoResponse {
     }))
 }
 
+const AGENT_HUB_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn request_agent_hub<'a, T, R>(
+    external: &'a ExternalEventHub,
+    topic: &'static str,
+    destination: Destination,
+    request: T,
+    options: MessageOptions,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = FrameworkResult<RequestHandle<R>>> + Send + 'a>,
+>
+where
+    T: Send + Sync + 'static,
+    R: Send + Sync + 'static,
+{
+    Box::pin(external.request_wait(
+        topic,
+        destination,
+        request,
+        options,
+        AGENT_HUB_ADMISSION_TIMEOUT,
+    ))
+}
+
 async fn post_prefetch(
     State(s): State<AgentRpcState>,
     headers: HeaderMap,
@@ -1043,18 +1067,18 @@ async fn post_prefetch(
     req.git_repo_url = resolve_control_relative_url(&s.control_url, &req.git_repo_url);
     let has_pds = req.process_data_store.as_ref().is_some_and(|c| c.enabled);
     let lane = req.workspace_id.clone();
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_PREFETCH,
-            Destination::Component(ComponentRef::initiator("git-workspace")),
-            WorkspacePrefetchMsg(req),
-            MessageOptions {
-                lane_key: Some(lane),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_PREFETCH,
+        Destination::Component(ComponentRef::initiator("git-workspace")),
+        WorkspacePrefetchMsg(req),
+        MessageOptions {
+            lane_key: Some(lane),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let timeout = if has_pds {
         Duration::from_secs(1200)
     } else {
@@ -1091,18 +1115,18 @@ async fn post_activate(
         .as_ref()
         .is_some_and(|c| c.enabled);
     let lane = req.workspace_id.clone();
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_ACTIVATE,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspaceActivateMsg(req),
-            MessageOptions {
-                lane_key: Some(lane),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_ACTIVATE,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        WorkspaceActivateMsg(req),
+        MessageOptions {
+            lane_key: Some(lane),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let timeout = if has_pds {
         Duration::from_secs(1200)
     } else {
@@ -1119,18 +1143,18 @@ async fn post_gc(
 ) -> Result<Json<GcWorkspaceResponse>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
     let lane = req.workspace_id.clone();
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_GC,
-            Destination::Component(ComponentRef::initiator("git-workspace")),
-            WorkspaceGcMsg(req),
-            MessageOptions {
-                lane_key: Some(lane),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_GC,
+        Destination::Component(ComponentRef::initiator("git-workspace")),
+        WorkspaceGcMsg(req),
+        MessageOptions {
+            lane_key: Some(lane),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(10))
         .await
@@ -1138,7 +1162,7 @@ async fn post_gc(
     let resp: GcWorkspaceResponse = decode_reply(reply)?;
     if resp.scheduled && !resp.skipped_newer_epoch {
         let ws_id = resp.workspace_id.clone();
-        let _ = s.external.publish(
+        let _ = Box::pin(s.external.publish_wait(
             AGENT_WORKSPACE_FENCED,
             Destination::Component(ComponentRef::module("session-supervisor")),
             WorkspaceFencedEvent {
@@ -1149,8 +1173,9 @@ async fn post_gc(
                 lane_key: Some(ws_id),
                 ..Default::default()
             },
-            PublishPolicy::DropNewest,
-        );
+            Duration::from_secs(2),
+        ))
+        .await;
     }
     Ok(Json(resp))
 }
@@ -1165,18 +1190,18 @@ async fn post_quiesce(
     req.workspace_id = ws_id.clone();
     req.git_repo_url = resolve_control_relative_url(&s.control_url, &req.git_repo_url);
     let timeout = Duration::from_secs(req.timeout_sec.saturating_add(10));
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_QUIESCE,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspaceQuiesceMsg(req),
-            MessageOptions {
-                lane_key: Some(ws_id),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_QUIESCE,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        WorkspaceQuiesceMsg(req),
+        MessageOptions {
+            lane_key: Some(ws_id),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle.wait(timeout).await.map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))
 }
@@ -1196,21 +1221,21 @@ async fn post_action(
     }
     reject_if_activating(&s.git_handle, &ws_id)?;
     let is_item_stop = req.keep_workspace_active;
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_ACTION,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspaceActionMsg {
-                workspace_id: ws_id.clone(),
-                req,
-            },
-            MessageOptions {
-                lane_key: Some(ws_id),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_ACTION,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        WorkspaceActionMsg {
+            workspace_id: ws_id.clone(),
+            req,
+        },
+        MessageOptions {
+            lane_key: Some(ws_id),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let wait_timeout = if is_item_stop {
         Duration::from_secs(30)
     } else {
@@ -1229,21 +1254,21 @@ async fn post_execute_item(
     verify_cluster_token(&s.cluster_token, &headers)?;
     reject_if_upgrading(&s.upgrade_in_progress)?;
     reject_if_activating(&s.git_handle, &ws_id)?;
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_ITEM_EXECUTE,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspaceExecuteItemMsg {
-                workspace_id: ws_id.clone(),
-                req,
-            },
-            MessageOptions {
-                lane_key: Some(ws_id),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_ITEM_EXECUTE,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        WorkspaceExecuteItemMsg {
+            workspace_id: ws_id.clone(),
+            req,
+        },
+        MessageOptions {
+            lane_key: Some(ws_id),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(30))
         .await
@@ -1258,21 +1283,21 @@ async fn get_runtime(
     Query(q): Query<RuntimeSnapshotQuery>,
 ) -> Result<Json<HostedWorkspaceSnapshot>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_RUNTIME_QUERY,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspaceRuntimeQueryMsg {
-                workspace_id: ws_id.clone(),
-                tail_lines: q.tail_lines.clamp(1, 2000),
-            },
-            MessageOptions {
-                lane_key: Some(format!("read:{ws_id}")),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_RUNTIME_QUERY,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        WorkspaceRuntimeQueryMsg {
+            workspace_id: ws_id.clone(),
+            tail_lines: q.tail_lines.clamp(1, 2000),
+        },
+        MessageOptions {
+            lane_key: Some(format!("read:{ws_id}")),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(10))
         .await
@@ -1303,21 +1328,21 @@ async fn get_stream(
         })
         .unwrap_or(0);
 
-    let handle = s
-        .external
-        .request::<_, TaskFlowResult<WorkspaceStreamSubscription>>(
-            AGENT_WORKSPACE_STREAM_SUB,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspaceStreamSubscribeMsg {
-                workspace_id: ws_id.clone(),
-                since_seq,
-            },
-            MessageOptions {
-                lane_key: Some(format!("read:{ws_id}")),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, TaskFlowResult<WorkspaceStreamSubscription>>(
+        &s.external,
+        AGENT_WORKSPACE_STREAM_SUB,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        WorkspaceStreamSubscribeMsg {
+            workspace_id: ws_id.clone(),
+            since_seq,
+        },
+        MessageOptions {
+            lane_key: Some(format!("read:{ws_id}")),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let sub_arc = handle.wait(Duration::from_secs(5)).await.map_err(map_err)?;
     let sub_res = Arc::try_unwrap(sub_arc)
         .map_err(|_| TaskFlowError::Internal("duplicate stream subscription handle".into()))?;
@@ -1424,21 +1449,21 @@ async fn post_input(
     } else {
         Duration::from_secs(15)
     };
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_INPUT,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspaceInputMsg {
-                workspace_id: ws_id.clone(),
-                cmd,
-            },
-            MessageOptions {
-                lane_key: Some(lane_key),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_INPUT,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        WorkspaceInputMsg {
+            workspace_id: ws_id.clone(),
+            cmd,
+        },
+        MessageOptions {
+            lane_key: Some(lane_key),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle.wait(wait_timeout).await.map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))
 }
@@ -1786,18 +1811,18 @@ async fn post_upgrade(
         .into());
     }
 
-    let snapshot_handle = s
-        .external
-        .request::<_, Vec<HostedWorkspaceReport>>(
-            AGENT_WORKSPACES_SNAPSHOT,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspacesSnapshotMsg,
-            MessageOptions {
-                lane_key: Some("__snapshot__".into()),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let snapshot_handle = request_agent_hub::<_, Vec<HostedWorkspaceReport>>(
+        &s.external,
+        AGENT_WORKSPACES_SNAPSHOT,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        WorkspacesSnapshotMsg,
+        MessageOptions {
+            lane_key: Some("__snapshot__".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let hosted = snapshot_handle
         .wait(Duration::from_secs(3))
         .await
@@ -1877,18 +1902,18 @@ async fn post_upgrade(
 
     // Always run live upgrade pre-quiesce even if the pre-download snapshot was empty,
     // so any in-flight activation that raced with UpgradeFlightGuard::acquire is caught.
-    let q_handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_PREPARE_UPGRADE_QUIESCE,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            UpgradeQuiesceMsg,
-            MessageOptions {
-                lane_key: Some("__upgrade__".into()),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let q_handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_PREPARE_UPGRADE_QUIESCE,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        UpgradeQuiesceMsg,
+        MessageOptions {
+            lane_key: Some("__upgrade__".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let q_reply = q_handle
         .wait(Duration::from_secs(30))
         .await
@@ -2438,18 +2463,18 @@ async fn post_sync_workspace_files(
     let ws_id = validate_workspace_id_segment(&ws_id)?;
     req.workspace_id = ws_id.clone();
     req.git_repo_url = resolve_control_relative_url(&s.control_url, &req.git_repo_url);
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_SYNC_FILES,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspaceSyncFilesMsg(req),
-            MessageOptions {
-                lane_key: Some(format!("sync:{ws_id}")),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_SYNC_FILES,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        WorkspaceSyncFilesMsg(req),
+        MessageOptions {
+            lane_key: Some(format!("sync:{ws_id}")),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(30))
         .await
@@ -2467,18 +2492,18 @@ async fn post_sync_workspace_resources(
     reject_if_upgrading(&s.upgrade_in_progress)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
     req.workspace_id = ws_id.clone();
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_SYNC_RESOURCES,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspaceSyncResourcesMsg(req),
-            MessageOptions {
-                lane_key: Some(format!("sync:{ws_id}")),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_SYNC_RESOURCES,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        WorkspaceSyncResourcesMsg(req),
+        MessageOptions {
+            lane_key: Some(format!("sync:{ws_id}")),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(30))
         .await
@@ -2496,18 +2521,18 @@ async fn post_sync_workspace_shared_context(
     reject_if_upgrading(&s.upgrade_in_progress)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
     req.workspace_id = ws_id.clone();
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_SYNC_SHARED_CONTEXT,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspaceSyncSharedContextMsg(req),
-            MessageOptions {
-                lane_key: Some(format!("sync:{ws_id}")),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_SYNC_SHARED_CONTEXT,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        WorkspaceSyncSharedContextMsg(req),
+        MessageOptions {
+            lane_key: Some(format!("sync:{ws_id}")),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(30))
         .await
@@ -2534,18 +2559,18 @@ async fn post_push_data_repo(
         Some(rid) => format!("data-repo:{ws_id}:{}", rid.to_ascii_lowercase()),
         None => format!("data-repo:{ws_id}"),
     };
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_DATA_PUSH,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspacePushDataRepoMsg(req),
-            MessageOptions {
-                lane_key: Some(lane_key),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_DATA_PUSH,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        WorkspacePushDataRepoMsg(req),
+        MessageOptions {
+            lane_key: Some(lane_key),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(120))
         .await
@@ -2572,18 +2597,18 @@ async fn post_refresh_data_repo(
         Some(rid) => format!("data-repo:{ws_id}:{}", rid.to_ascii_lowercase()),
         None => format!("data-repo:{ws_id}"),
     };
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_DATA_REFRESH,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspaceRefreshDataRepoMsg(req),
-            MessageOptions {
-                lane_key: Some(lane_key),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_DATA_REFRESH,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        WorkspaceRefreshDataRepoMsg(req),
+        MessageOptions {
+            lane_key: Some(lane_key),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(120))
         .await
@@ -2601,18 +2626,18 @@ async fn post_sync_data_repo_config(
     reject_if_upgrading(&s.upgrade_in_progress)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
     req.workspace_id = ws_id.clone();
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_DATA_CONFIG_SYNC,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspaceSyncDataRepoConfigMsg(req),
-            MessageOptions {
-                lane_key: Some(format!("data-repo:{ws_id}")),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_DATA_CONFIG_SYNC,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        WorkspaceSyncDataRepoConfigMsg(req),
+        MessageOptions {
+            lane_key: Some(format!("data-repo:{ws_id}")),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(30))
         .await
@@ -2630,18 +2655,18 @@ async fn post_sync_workspace_metadata(
     reject_if_upgrading(&s.upgrade_in_progress)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
     req.workspace_id = ws_id.clone();
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_METADATA_SYNC,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspaceSyncMetadataMsg(req),
-            MessageOptions {
-                lane_key: Some(format!("ws:{ws_id}")),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_METADATA_SYNC,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        WorkspaceSyncMetadataMsg(req),
+        MessageOptions {
+            lane_key: Some(format!("ws:{ws_id}")),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(30))
         .await
@@ -2669,21 +2694,21 @@ async fn post_run_workspace_guards(
         }
     }
     let mut cancel_guard = CancelGuard(Some(cancel_tx));
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_RUN_GUARDS,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspaceRunGuardsMsg {
-                req,
-                cancel_rx: Some(cancel_rx),
-            },
-            MessageOptions {
-                lane_key: Some(format!("guards:{ws_id}")),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_RUN_GUARDS,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        WorkspaceRunGuardsMsg {
+            req,
+            cancel_rx: Some(cancel_rx),
+        },
+        MessageOptions {
+            lane_key: Some(format!("guards:{ws_id}")),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(
             taskflow_proto::GUARD_MANUAL_RUN_RPC_TIMEOUT_SECS,
@@ -2716,18 +2741,18 @@ async fn post_refresh_profiles(
 ) -> Result<Json<RefreshNodeProfilesResponse>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
     let req = req.map(|Json(r)| r).unwrap_or_default();
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_PROFILES_REFRESH,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            AgentProfilesRefreshMsg { req },
-            MessageOptions {
-                lane_key: Some(AGENT_PROFILES_REFRESH_LANE.into()),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_PROFILES_REFRESH,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        AgentProfilesRefreshMsg { req },
+        MessageOptions {
+            lane_key: Some(AGENT_PROFILES_REFRESH_LANE.into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(25))
         .await
@@ -2749,27 +2774,27 @@ async fn post_workspace_acp_profile_options(
             "agent_profile cannot be empty".into(),
         )));
     }
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_ACP_PROFILE_OPTIONS,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspaceAcpProfileOptionsMsg {
-                workspace_id: ws_id.clone(),
-                req: WorkspaceAcpProfileOptionsRequest {
-                    agent_profile: clean_profile.clone(),
-                    force: req.force,
-                },
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_ACP_PROFILE_OPTIONS,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        WorkspaceAcpProfileOptionsMsg {
+            workspace_id: ws_id.clone(),
+            req: WorkspaceAcpProfileOptionsRequest {
+                agent_profile: clean_profile.clone(),
+                force: req.force,
             },
-            MessageOptions {
-                lane_key: Some(format!(
-                    "{AGENT_PROFILE_OPTIONS_LANE_PREFIX}{ws_id}:{}",
-                    clean_profile.to_ascii_lowercase()
-                )),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+        },
+        MessageOptions {
+            lane_key: Some(format!(
+                "{AGENT_PROFILE_OPTIONS_LANE_PREFIX}{ws_id}:{}",
+                clean_profile.to_ascii_lowercase()
+            )),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(12))
         .await
@@ -2836,18 +2861,18 @@ async fn post_compact_workspace_git(
     reject_if_upgrading(&s.upgrade_in_progress)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
     let map_err = |e: modorch::FrameworkError| TaskFlowError::Internal(e.to_string());
-    let snap_handle = s
-        .external
-        .request::<_, Vec<HostedWorkspaceReport>>(
-            AGENT_WORKSPACES_SNAPSHOT,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspacesSnapshotMsg,
-            MessageOptions {
-                lane_key: Some("__snapshot__".into()),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let snap_handle = request_agent_hub::<_, Vec<HostedWorkspaceReport>>(
+        &s.external,
+        AGENT_WORKSPACES_SNAPSHOT,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        WorkspacesSnapshotMsg,
+        MessageOptions {
+            lane_key: Some("__snapshot__".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let hosted = snap_handle
         .wait(Duration::from_secs(3))
         .await
@@ -3082,18 +3107,18 @@ async fn post_triage_run(
         .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64))
         % 4;
     let lane = format!("__triage_{lane_idx}__");
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_TRIAGE_RUN,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            AgentTriageRunMsg { req },
-            MessageOptions {
-                lane_key: Some(lane),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_TRIAGE_RUN,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        AgentTriageRunMsg { req },
+        MessageOptions {
+            lane_key: Some(lane),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(60))
         .await
@@ -3142,21 +3167,21 @@ async fn post_workspace_context_refresh_audit(
     reject_if_upgrading(&s.upgrade_in_progress)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
     let lane = format!("__context_refresh_{ws_id}__");
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_START,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            ContextRefreshAuditStartMsg {
-                workspace_id: ws_id,
-                req,
-            },
-            MessageOptions {
-                lane_key: Some(lane),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_START,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        ContextRefreshAuditStartMsg {
+            workspace_id: ws_id,
+            req,
+        },
+        MessageOptions {
+            lane_key: Some(lane),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(15))
         .await
@@ -3172,21 +3197,21 @@ async fn get_workspace_context_refresh_audit(
     verify_cluster_token(&s.cluster_token, &headers)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
     let lane = format!("__context_refresh_{ws_id}__");
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_STATUS,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            ContextRefreshAuditStatusMsg {
-                workspace_id: ws_id,
-                job_id,
-            },
-            MessageOptions {
-                lane_key: Some(lane),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_STATUS,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        ContextRefreshAuditStatusMsg {
+            workspace_id: ws_id,
+            job_id,
+        },
+        MessageOptions {
+            lane_key: Some(lane),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(10))
         .await
@@ -3202,21 +3227,21 @@ async fn post_workspace_context_refresh_audit_cancel(
     verify_cluster_token(&s.cluster_token, &headers)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
     let lane = format!("__context_refresh_{ws_id}__");
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_CANCEL,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            ContextRefreshAuditCancelMsg {
-                workspace_id: ws_id,
-                job_id,
-            },
-            MessageOptions {
-                lane_key: Some(lane),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_CONTEXT_REFRESH_AUDIT_CANCEL,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        ContextRefreshAuditCancelMsg {
+            workspace_id: ws_id,
+            job_id,
+        },
+        MessageOptions {
+            lane_key: Some(lane),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(10))
         .await
@@ -3239,21 +3264,21 @@ async fn post_workspace_self_inspection_audit(
     verify_cluster_token(&s.cluster_token, &headers)?;
     reject_if_upgrading(&s.upgrade_in_progress)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_START,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            SelfInspectionAuditStartMsg {
-                workspace_id: ws_id,
-                req,
-            },
-            MessageOptions {
-                lane_key: Some("__self_inspection__".to_string()),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_START,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        SelfInspectionAuditStartMsg {
+            workspace_id: ws_id,
+            req,
+        },
+        MessageOptions {
+            lane_key: Some("__self_inspection__".to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(15))
         .await
@@ -3268,21 +3293,21 @@ async fn get_workspace_self_inspection_audit(
 ) -> Result<Json<taskflow_proto::AgentSelfInspectionAuditStatusResponse>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_STATUS,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            SelfInspectionAuditStatusMsg {
-                workspace_id: ws_id,
-                job_id,
-            },
-            MessageOptions {
-                lane_key: Some("__self_inspection__".to_string()),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_STATUS,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        SelfInspectionAuditStatusMsg {
+            workspace_id: ws_id,
+            job_id,
+        },
+        MessageOptions {
+            lane_key: Some("__self_inspection__".to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(10))
         .await
@@ -3297,21 +3322,21 @@ async fn post_workspace_self_inspection_audit_cancel(
 ) -> Result<Json<taskflow_proto::AgentSelfInspectionAuditStatusResponse>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
-    let handle = s
-        .external
-        .request::<_, Value>(
-            AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_CANCEL,
-            Destination::Component(ComponentRef::module("session-supervisor")),
-            SelfInspectionAuditCancelMsg {
-                workspace_id: ws_id,
-                job_id,
-            },
-            MessageOptions {
-                lane_key: Some("__self_inspection__".to_string()),
-                ..Default::default()
-            },
-        )
-        .map_err(map_err)?;
+    let handle = request_agent_hub::<_, Value>(
+        &s.external,
+        AGENT_WORKSPACE_SELF_INSPECTION_AUDIT_CANCEL,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        SelfInspectionAuditCancelMsg {
+            workspace_id: ws_id,
+            job_id,
+        },
+        MessageOptions {
+            lane_key: Some("__self_inspection__".to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(10))
         .await
@@ -4657,6 +4682,166 @@ mod tests {
             "unexpected quiescing busy message: {}",
             err_q.message
         );
+
+        srv.abort();
+        handle
+            .shutdown_checked(ShutdownOptions::default())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_prefetch_and_gc_on_fresh_dynamic_lane_never_hits_queue_full() {
+        use super::*;
+        use crate::git_workspace::GitWorkspaceFactory;
+        use crate::session_supervisor::SessionSupervisorFactory;
+        use std::sync::OnceLock;
+
+        struct LocalGitSpyFactory(Arc<OnceLock<ServiceHandle<GitWorkspaceService>>>);
+        struct LocalGitSpy(Arc<OnceLock<ServiceHandle<GitWorkspaceService>>>);
+
+        impl ModuleFactory for LocalGitSpyFactory {
+            fn descriptor(&self) -> ComponentDescriptor {
+                let mut d = ComponentDescriptor::new(ComponentRef::module("git-spy-lane"));
+                d.requires = vec![ComponentRef::initiator("git-workspace")];
+                d.execution = ExecutionPolicy::Concurrent {
+                    max_in_flight: std::num::NonZeroUsize::new(1).expect("non-zero"),
+                };
+                d.failure = FailurePolicy::StopDependents;
+                d
+            }
+            fn create(&self, _config: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
+                Ok(Box::new(LocalGitSpy(self.0.clone())))
+            }
+        }
+
+        #[async_trait]
+        impl Lifecycle for LocalGitSpy {
+            async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
+                let svc = ctx.services.get::<GitWorkspaceService>(
+                    &ComponentRef::initiator("git-workspace"),
+                    "git-workspace",
+                )?;
+                let _ = self.0.set(svc);
+                Ok(())
+            }
+        }
+
+        #[async_trait]
+        impl Module for LocalGitSpy {
+            fn descriptor(&self) -> ComponentDescriptor {
+                LocalGitSpyFactory(self.0.clone()).descriptor()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws");
+        let scratch_root = tmp.path().join("scratch");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(&scratch_root).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let spy_slot = Arc::new(OnceLock::new());
+        let mut b = ApplicationBuilder::new("agent-fresh-lane-race-test");
+        b.register_initiator(GitWorkspaceFactory)
+            .unwrap()
+            .register_module(SessionSupervisorFactory)
+            .unwrap()
+            .register_module(LocalGitSpyFactory(spy_slot.clone()))
+            .unwrap();
+        let mut sel = ComponentSelection::new();
+        sel.configure(
+            ComponentRef::initiator("git-workspace"),
+            serde_json::json!({ "workspace_root": ws_root, "scratch_root": scratch_root }),
+        );
+        sel.configure(
+            ComponentRef::module("session-supervisor"),
+            serde_json::json!({
+                "node_id": "n-lane-race",
+                "control_url": "http://127.0.0.1:19999"
+            }),
+        );
+        sel.configure(ComponentRef::module("git-spy-lane"), serde_json::json!({}));
+        let handle = b
+            .selection(sel)
+            .resolve_dependencies(DependencyResolution::RequireSelected)
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+
+        let git_svc = spy_slot.get().expect("git handle captured").clone();
+        let state = AgentRpcState {
+            external: handle.event_hub().external(),
+            git_handle: git_svc,
+            hosting_mode: HostingMode::Manual,
+            service_name: None,
+            restart_trigger: Arc::new(RestartTrigger::new()),
+            update_state_dir: state_dir,
+            _legacy_update_http_proxy: None,
+            local_health_url: "http://127.0.0.1:19090/healthz".into(),
+            ephemeral_listen_port: false,
+            control_url: "http://127.0.0.1:19999".into(),
+            node_id: "n-lane-race".into(),
+            cluster_token: "tok-lane".into(),
+            upgrade_in_progress: Arc::new(AtomicBool::new(false)),
+            stage_state: Arc::new(Mutex::new(None)),
+            stage_io_lock: Arc::new(tokio::sync::Mutex::new(())),
+            shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_agent_tunnel_router(state);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for idx in 0..20 {
+            let ws_id = format!("WS-FRESH-LANE-{idx}");
+            let gc_req = GcWorkspaceRequest {
+                workspace_id: ws_id.clone(),
+                work_dir: Some(ws_id.clone()),
+                expected_epoch: 1,
+                retain_secs: 0,
+            };
+            let pf_req = PrefetchWorkspaceRequest {
+                workspace_id: ws_id.clone(),
+                work_dir: Some(ws_id),
+                git_repo_url: "http://127.0.0.1:1/nonexistent.git".into(),
+                source_branch: "main".into(),
+                target_sha: "0000000000000000000000000000000000000000".into(),
+                scoped_git_token: None,
+                process_data_store: None,
+                target_data_branch: None,
+                target_data_sha: None,
+                target_data_repos: std::collections::BTreeMap::new(),
+            };
+            let (gc_res, pf_res) = tokio::join!(
+                client
+                    .post(format!("http://{addr}/agent/v1/workspaces/gc"))
+                    .header("X-TaskFlow-Cluster-Token", "tok-lane")
+                    .json(&gc_req)
+                    .send(),
+                client
+                    .post(format!("http://{addr}/agent/v1/workspaces/prefetch"))
+                    .header("X-TaskFlow-Cluster-Token", "tok-lane")
+                    .json(&pf_req)
+                    .send()
+            );
+            let gc_body = gc_res.unwrap().text().await.unwrap();
+            let pf_body = pf_res.unwrap().text().await.unwrap();
+            assert!(
+                !gc_body.contains("queue full") && !gc_body.contains("Backpressure"),
+                "gc hit backpressure on fresh lane {idx}: {gc_body}"
+            );
+            assert!(
+                !pf_body.contains("queue full") && !pf_body.contains("Backpressure"),
+                "prefetch hit backpressure on fresh lane {idx}: {pf_body}"
+            );
+        }
 
         srv.abort();
         handle

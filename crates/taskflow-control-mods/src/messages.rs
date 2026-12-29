@@ -1,6 +1,11 @@
-use modorch::{FrameworkError, MessageEnvelope};
+use modorch::{
+    Destination, ExternalEventHub, FrameworkError, FrameworkResult, MessageEnvelope,
+    MessageOptions, RequestHandle,
+};
 use serde_json::Value;
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use taskflow_proto::{
     CommitWorkspaceStateRequest, CreateNodeRequest, CreateWorkspaceRequest,
     MigrateWorkspaceRequest, ModorchRuntimeSummary, NodeHealthStatus, NodeHeartbeatRequest,
@@ -295,6 +300,28 @@ pub fn map_hub_err(err: FrameworkError) -> TaskFlowError {
         ));
     }
     TaskFlowError::Internal(format!("internal orchestration error: {err}"))
+}
+
+pub(crate) const CONTROL_HUB_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) fn request_external_wait<'a, T, R>(
+    external: &'a ExternalEventHub,
+    topic: &'static str,
+    destination: Destination,
+    request: T,
+    options: MessageOptions,
+) -> Pin<Box<dyn std::future::Future<Output = FrameworkResult<RequestHandle<R>>> + Send + 'a>>
+where
+    T: Send + Sync + 'static,
+    R: Send + Sync + 'static,
+{
+    Box::pin(external.request_wait(
+        topic,
+        destination,
+        request,
+        options,
+        CONTROL_HUB_ADMISSION_TIMEOUT,
+    ))
 }
 
 pub fn extract_payload<T: Send + Sync + 'static>(
