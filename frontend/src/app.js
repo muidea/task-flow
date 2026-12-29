@@ -16851,8 +16851,9 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
     .map(id => {
       const ex = execById.get(id);
       if (!ex) return id;
-      const failKind =
-        ex.status === 'failed' ? classifyEmptyTurnToolFailure([ex])?.kind || 'f' : '';
+      const failKind = isEmptyTurnFailureStatus(ex.status)
+        ? classifyEmptyTurnToolFailure([ex])?.kind || 'f'
+        : '';
       return `${id}:${ex.status}:${failKind}:${ex.kind}:${ex.name}:${ex.target || ''}`;
     })
     .join(',');
@@ -44900,13 +44901,21 @@ function formatMarkdownErrorBlock(label, rawError) {
 const EMPTY_TURN_PERMISSION_FAILURE_RE =
   /permission check failed|user denied permission|TaskFlow 权限边界拦截|TaskFlow 已自动拦截|rejected.*permission/i;
 
+function isEmptyTurnFailureStatus(status) {
+  return status === 'failed' || status === 'blocked';
+}
+
 function classifyEmptyTurnToolFailure(execRefs) {
-  const failed = Array.isArray(execRefs) ? execRefs.filter(ex => ex && ex.status === 'failed') : [];
+  const failed = Array.isArray(execRefs)
+    ? execRefs.filter(ex => ex && isEmptyTurnFailureStatus(ex.status))
+    : [];
   if (!failed.length) return null;
-  const permHit = failed.find(ex =>
-    EMPTY_TURN_PERMISSION_FAILURE_RE.test(
-      `${ex.output || ''}\n${ex.name || ''}\n${ex.detail || ''}`
-    )
+  const permHit = failed.find(
+    ex =>
+      ex.status === 'blocked' ||
+      EMPTY_TURN_PERMISSION_FAILURE_RE.test(
+        `${ex.output || ''}\n${ex.name || ''}\n${ex.detail || ''}`
+      )
   );
   const primary = permHit || failed[0];
   return {

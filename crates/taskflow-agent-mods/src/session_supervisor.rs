@@ -14335,21 +14335,25 @@ async fn ensure_persistent_acp_session(
         }
 
         let spawn_as_read_only = is_review_session || effective_perm == AcpPermissionMode::ReadOnly;
+        let trusted_toolchain_env =
+            crate::acp_driver::TrustedToolchainEnv::from_host_env_snapshot(&env_snap);
         let mut spawn_env = env.clone();
         let mut client = Arc::new(if spawn_as_read_only {
-            AcpProcessClient::spawn_read_only(
+            AcpProcessClient::spawn_read_only_with_trusted_toolchain_env(
                 &resolved_acp_path,
                 &profile.config.args,
                 workspace_dir,
                 &spawn_env,
+                trusted_toolchain_env.clone(),
             )
             .await?
         } else {
-            AcpProcessClient::spawn(
+            AcpProcessClient::spawn_with_trusted_toolchain_env(
                 &resolved_acp_path,
                 &profile.config.args,
                 workspace_dir,
                 &spawn_env,
+                trusted_toolchain_env.clone(),
             )
             .await?
         });
@@ -14387,19 +14391,21 @@ async fn ensure_persistent_acp_session(
                 spawn_env.insert(k.clone(), v.clone());
             }
             client = Arc::new(if spawn_as_read_only {
-                AcpProcessClient::spawn_read_only(
+                AcpProcessClient::spawn_read_only_with_trusted_toolchain_env(
                     &resolved_acp_path,
                     &profile.config.args,
                     workspace_dir,
                     &spawn_env,
+                    trusted_toolchain_env.clone(),
                 )
                 .await?
             } else {
-                AcpProcessClient::spawn(
+                AcpProcessClient::spawn_with_trusted_toolchain_env(
                     &resolved_acp_path,
                     &profile.config.args,
                     workspace_dir,
                     &spawn_env,
+                    trusted_toolchain_env.clone(),
                 )
                 .await?
             });
@@ -14434,19 +14440,21 @@ async fn ensure_persistent_acp_session(
             client.terminate().await;
             strip_workorch_llm_provider_env(&mut spawn_env);
             client = Arc::new(if spawn_as_read_only {
-                AcpProcessClient::spawn_read_only(
+                AcpProcessClient::spawn_read_only_with_trusted_toolchain_env(
                     &resolved_acp_path,
                     &profile.config.args,
                     workspace_dir,
                     &spawn_env,
+                    trusted_toolchain_env.clone(),
                 )
                 .await?
             } else {
-                AcpProcessClient::spawn(
+                AcpProcessClient::spawn_with_trusted_toolchain_env(
                     &resolved_acp_path,
                     &profile.config.args,
                     workspace_dir,
                     &spawn_env,
+                    trusted_toolchain_env.clone(),
                 )
                 .await?
             });
@@ -24163,11 +24171,14 @@ async fn probe_workspace_acp_profile_options(
         apply_workorch_probe_env_guardrails(&mut probe_env, pdir, &workspace_dir, &tmp_dir);
     }
 
-    let client = match AcpProcessClient::spawn_read_only(
+    let trusted_probe_env =
+        crate::acp_driver::TrustedToolchainEnv::from_host_env_snapshot(&env_snap);
+    let client = match AcpProcessClient::spawn_read_only_with_trusted_toolchain_env(
         &resolved_path,
         &profile.config.args,
         &probe_cwd,
         &probe_env,
+        trusted_probe_env.clone(),
     )
     .await
     {
@@ -24199,11 +24210,12 @@ async fn probe_workspace_acp_profile_options(
                 fallback_env.insert(k.clone(), v.clone());
             }
             let fallback_client = Arc::new(
-                AcpProcessClient::spawn_read_only(
+                AcpProcessClient::spawn_read_only_with_trusted_toolchain_env(
                     &resolved_path,
                     &profile.config.args,
                     &probe_cwd,
                     &fallback_env,
+                    trusted_probe_env.clone(),
                 )
                 .await?,
             );
@@ -24237,11 +24249,12 @@ async fn probe_workspace_acp_profile_options(
             let mut clean_env = probe_env.clone();
             strip_workorch_llm_provider_env(&mut clean_env);
             let upgrade_client = Arc::new(
-                AcpProcessClient::spawn_read_only(
+                AcpProcessClient::spawn_read_only_with_trusted_toolchain_env(
                     &resolved_path,
                     &profile.config.args,
                     &probe_cwd,
                     &clean_env,
+                    trusted_probe_env.clone(),
                 )
                 .await?,
             );
@@ -25383,9 +25396,16 @@ async fn run_context_refresh_audit_sidecar_with_steer_bounds(
         return;
     }
 
-    let spawn_res =
-        AcpProcessClient::spawn_read_only(&bin_str, &profile.config.args, &ws_dir, &audit_env)
-            .await;
+    let trusted_audit_env =
+        crate::acp_driver::TrustedToolchainEnv::from_host_env_snapshot(&env_snap);
+    let spawn_res = AcpProcessClient::spawn_read_only_with_trusted_toolchain_env(
+        &bin_str,
+        &profile.config.args,
+        &ws_dir,
+        &audit_env,
+        trusted_audit_env.clone(),
+    )
+    .await;
     let initial_client = match spawn_res {
         Ok(c) => Arc::new(c),
         Err(err) => {
@@ -25420,8 +25440,14 @@ async fn run_context_refresh_audit_sidecar_with_steer_bounds(
                 fb_env.insert(k.clone(), v.clone());
             }
             let fb_client = Arc::new(
-                AcpProcessClient::spawn_read_only(&bin_str, &profile.config.args, &ws_dir, &fb_env)
-                    .await?,
+                AcpProcessClient::spawn_read_only_with_trusted_toolchain_env(
+                    &bin_str,
+                    &profile.config.args,
+                    &ws_dir,
+                    &fb_env,
+                    trusted_audit_env.clone(),
+                )
+                .await?,
             );
             fb_client.set_redactor(redactor.clone());
             *active_client_for_run.lock().await = Some(fb_client.clone());
@@ -26414,12 +26440,14 @@ async fn run_self_inspection_audit_sidecar(
         return;
     }
 
-    // Layer 2: spawn_read_only.
-    let initial_client = match AcpProcessClient::spawn_read_only(
+    // Layer 2: spawn_read_only with trusted toolchain env.
+    let trusted_si_env = crate::acp_driver::TrustedToolchainEnv::from_host_env_snapshot(&env_snap);
+    let initial_client = match AcpProcessClient::spawn_read_only_with_trusted_toolchain_env(
         &bin_str,
         &profile.config.args,
         &ws_dir,
         &audit_env,
+        trusted_si_env.clone(),
     )
     .await
     {
@@ -26452,8 +26480,14 @@ async fn run_self_inspection_audit_sidecar(
                 fb_env.insert(k.clone(), v.clone());
             }
             let fb_client = Arc::new(
-                AcpProcessClient::spawn_read_only(&bin_str, &profile.config.args, &ws_dir, &fb_env)
-                    .await?,
+                AcpProcessClient::spawn_read_only_with_trusted_toolchain_env(
+                    &bin_str,
+                    &profile.config.args,
+                    &ws_dir,
+                    &fb_env,
+                    trusted_si_env.clone(),
+                )
+                .await?,
             );
             fb_client.set_redactor(redactor.clone());
             *active_client_for_run.lock().await = Some(fb_client.clone());

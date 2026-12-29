@@ -331,6 +331,8 @@ function createConsoleUxHarness(apiOverrides = {}) {
         renderWorkspaceFilesView,
         renderConsoleQueuedItemsBar,
         renderAcpTurnCard,
+        computeAcpTurnRenderSig,
+        ingestSessionUpdate,
         renderWsDetail,
         syncAcpDefaultSelectPair,
         resolveEffortDisplayMeta,
@@ -3099,6 +3101,81 @@ test('renderAcpTurnCard surfaces empty completed turn failure notice for permiss
 
   const okTurn = makeTurn(28, ['tc-ok']);
   assert.ok(!app.renderAcpTurnCard(okTurn).includes('data-empty-turn-failure-notice='));
+
+  // 4) [F-03] End-to-end ingestSessionUpdate with status='denied'/'blocked' (no permission regex in output)
+  // and synthetic tf-perm-guard-* payload must render permission notice.
+  app.state.liveConsole.executions = [];
+  delete app.state.liveConsole.turnsBySession.main;
+  app.state.liveConsole.rawEvents = [];
+  for (const [turnIdx, callId, rawStatus, rawTitle, rawOutput] of [
+    [30, 'tc-denied', 'denied', 'read_file', 'access denied'],
+    [31, 'tc-blocked', 'blocked', 'sandbox_op', ''],
+    [
+      32,
+      'tf-perm-guard-tc-orig',
+      'failed',
+      'TaskFlow 权限边界拦截: read_file',
+      'TaskFlow 已自动拦截越界只读路径权限请求（/etc/passwd）。',
+    ],
+  ]) {
+    app.ingestSessionUpdate({
+      session_key: 'main',
+      turn_index: turnIdx,
+      kind: 'USER_PROMPT',
+      payload: { text: '继续' },
+    });
+    app.ingestSessionUpdate({
+      session_key: 'main',
+      turn_index: turnIdx,
+      kind: 'TOOL_CALL',
+      payload: { toolCallId: callId, kind: 'read', title: rawTitle, status: 'running' },
+    });
+    app.ingestSessionUpdate({
+      session_key: 'main',
+      turn_index: turnIdx,
+      kind: 'TOOL_CALL_UPDATE',
+      payload: { toolCallId: callId, kind: 'read', title: rawTitle, status: rawStatus, rawOutput },
+    });
+    app.ingestSessionUpdate({
+      session_key: 'main',
+      turn_index: turnIdx,
+      kind: 'TURN_COMPLETED',
+      payload: { stop_reason: 'end_turn' },
+    });
+    const t = app.state.liveConsole.turnsBySession.main.turns[turnIdx];
+    const html = app.renderAcpTurnCard(t);
+    assert.ok(
+      html.includes('data-empty-turn-failure-notice="permission"'),
+      `turn ${turnIdx} (${rawStatus}) must render permission notice`
+    );
+  }
+
+  // 5) [F-03] computeAcpTurnRenderSig must invalidate on completed->blocked and tool_failed->permission
+  const sigTurn = app.state.liveConsole.turnsBySession.main.turns[32];
+  const execMap = new Map();
+  const sampleEx = {
+    exec_id: 'tf-perm-guard-tc-orig',
+    kind: 'tool',
+    name: 'read_file',
+    target: 'file.rs',
+    status: 'completed',
+    output: '',
+  };
+  execMap.set(sampleEx.exec_id, sampleEx);
+  const sigCompleted = app.computeAcpTurnRenderSig(sigTurn, app.state.liveConsole, {}, execMap);
+  sampleEx.status = 'blocked';
+  const sigBlocked = app.computeAcpTurnRenderSig(sigTurn, app.state.liveConsole, {}, execMap);
+  assert.notEqual(sigCompleted, sigBlocked, 'completed -> blocked must invalidate render cache');
+  sampleEx.status = 'failed';
+  sampleEx.output = 'exit status 1';
+  const sigToolFailed = app.computeAcpTurnRenderSig(sigTurn, app.state.liveConsole, {}, execMap);
+  sampleEx.output = 'permission check failed';
+  const sigPermFailed = app.computeAcpTurnRenderSig(sigTurn, app.state.liveConsole, {}, execMap);
+  assert.notEqual(
+    sigToolFailed,
+    sigPermFailed,
+    'tool_failed -> permission output change must invalidate render cache'
+  );
 
   pendingTimers.clear();
 });

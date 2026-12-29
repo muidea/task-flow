@@ -1308,6 +1308,11 @@ const RESERVED_ENV_NAMES: &[&str] = &[
     "TMP",
     "TEMP",
     "TMPDIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GOMODCACHE",
+    "GOPATH",
+    "GOROOT",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "NO_PROXY",
@@ -2153,6 +2158,12 @@ mod tests {
         assert!(validate_env_alias_name("BASH_ENV").is_err());
         assert!(validate_env_alias_name("NODE_OPTIONS").is_err());
         assert!(validate_env_alias_name("SSH_ASKPASS").is_err());
+        assert!(validate_env_alias_name("CARGO_HOME").is_err());
+        assert!(validate_env_alias_name("cargo_home").is_err());
+        assert!(validate_env_alias_name("RUSTUP_HOME").is_err());
+        assert!(validate_env_alias_name("GOMODCACHE").is_err());
+        assert!(validate_env_alias_name("GOPATH").is_err());
+        assert!(validate_env_alias_name("GOROOT").is_err());
 
         assert!(validate_entity_id("CRED-01_prod.v1", "credential_id").is_ok());
         assert!(validate_entity_id("../bad", "credential_id").is_err());
