@@ -17,6 +17,8 @@ use taskflow_proto::{
 use tokio::io::AsyncReadExt;
 
 pub const GUARD_TOTAL_TURN_BUDGET_SECS: u64 = 300;
+pub const GUARD_EXTRA_BUDGET_PER_REPO_SECS: u64 = 90;
+pub const GUARD_TOTAL_TURN_BUDGET_MAX_SECS: u64 = 600;
 pub const GUARD_OUTPUT_TAIL_MAX_BYTES: usize = 4096;
 pub const GUARD_MATCHED_FILES_PREVIEW_LIMIT: usize = 10;
 const GUARD_STREAM_CAPTURE_CAP_BYTES: usize = 64 * 1024;
@@ -103,10 +105,12 @@ pub struct GuardExecutionContext<'a> {
 }
 
 pub async fn run_governance_guards(ctx: GuardExecutionContext<'_>) -> Vec<GuardRunEvidence> {
-    run_governance_guards_with_limits(
+    run_governance_guards_inner(
         &ctx,
         GUARD_TOTAL_TURN_BUDGET_SECS,
         GOVERNANCE_MIN_TIMEOUT_SECS,
+        true,
+        effective_guard_max_heavy_concurrency(),
     )
     .await
 }
@@ -124,10 +128,12 @@ pub async fn run_governance_guards_with_wall_ms(
         hydrate_guard_result_cache_from_tmp(td, ctx.workspace_dir);
     }
     let started = Instant::now();
-    let runs = run_governance_guards_with_limits(
+    let runs = run_governance_guards_inner(
         &ctx,
         GUARD_TOTAL_TURN_BUDGET_SECS,
         GOVERNANCE_MIN_TIMEOUT_SECS,
+        true,
+        effective_guard_max_heavy_concurrency(),
     )
     .await;
     let wall_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -179,17 +185,96 @@ fn verify_cwd_contained(root: &Path, candidate: &Path) -> Result<PathBuf, String
     Ok(canon_cand)
 }
 
+fn strip_ansi_escape_sequences(input: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = input.as_bytes();
+    if !bytes.contains(&0x1b) {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut copy_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        out.push_str(&input[copy_start..i]);
+        if i + 1 >= bytes.len() {
+            i += 1;
+            copy_start = i;
+            break;
+        }
+        match bytes[i + 1] {
+            b'[' => {
+                // CSI: parameter bytes (0x30..=0x3f), intermediate bytes (0x20..=0x2f), final byte (0x40..=0x7e).
+                let mut j = i + 2;
+                while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
+                    j += 1;
+                }
+                while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+                    j += 1;
+                }
+                if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
+                    j += 1;
+                }
+                i = j;
+            }
+            b']' => {
+                // OSC: terminated by BEL (0x07) or ST (ESC \). Stop before '\n' if unterminated.
+                let mut j = i + 2;
+                while j < bytes.len() {
+                    if bytes[j] == 0x07 {
+                        j += 1;
+                        break;
+                    }
+                    if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                        j += 2;
+                        break;
+                    }
+                    if bytes[j] == b'\n' {
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j;
+            }
+            b'(' | b')' | b'*' | b'+' => {
+                if i + 2 < bytes.len() && (0x20..=0x7e).contains(&bytes[i + 2]) {
+                    i += 3;
+                } else {
+                    i += 2;
+                }
+            }
+            0x40..=0x7e => {
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+        copy_start = i;
+    }
+    if copy_start < bytes.len() {
+        out.push_str(&input[copy_start..]);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn truncate_utf8_tail_and_redact_with_prefix(
     raw: &[u8],
     redactor: &SecretRedactor,
     notice_prefix: Option<&str>,
 ) -> String {
     let text = String::from_utf8_lossy(raw);
-    let redacted = redactor.redact_str(text.as_ref());
+    let clean_text = strip_ansi_escape_sequences(text.as_ref());
+    let redacted = redactor.redact_str(clean_text.as_ref());
     let redacted_notice = notice_prefix
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| redactor.redact_str(s));
+        .map(|s| {
+            let clean = strip_ansi_escape_sequences(s);
+            redactor.redact_str(clean.as_ref())
+        });
     let prefix_with_nl = match redacted_notice {
         Some(n) if !redacted.is_empty() => format!("{n}\n"),
         Some(n) => n,
@@ -248,8 +333,10 @@ fn format_guard_streams_tail_redacted(
 ) -> String {
     let stdout_lossy = String::from_utf8_lossy(stdout_raw);
     let stderr_lossy = String::from_utf8_lossy(stderr_raw);
-    let stdout_str = redactor.redact_str(stdout_lossy.as_ref());
-    let stderr_str = redactor.redact_str(stderr_lossy.as_ref());
+    let stdout_clean = strip_ansi_escape_sequences(stdout_lossy.as_ref());
+    let stderr_clean = strip_ansi_escape_sequences(stderr_lossy.as_ref());
+    let stdout_str = redactor.redact_str(stdout_clean.as_ref());
+    let stderr_str = redactor.redact_str(stderr_clean.as_ref());
 
     if stderr_str.is_empty() {
         return truncate_utf8_tail_and_redact_with_prefix(stdout_raw, redactor, notice_prefix);
@@ -261,7 +348,10 @@ fn format_guard_streams_tail_redacted(
     let redacted_notice = notice_prefix
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| redactor.redact_str(s));
+        .map(|s| {
+            let clean = strip_ansi_escape_sequences(s);
+            redactor.redact_str(clean.as_ref())
+        });
     let prefix_with_nl = match redacted_notice {
         Some(n) => format!("{n}\n"),
         None => String::new(),
@@ -1688,6 +1778,7 @@ fn verify_repo_cargo_version_bump_only_sync(safe_cwd: &Path, pre_head: Option<&s
 const GUARD_RESULT_CACHE_TTL: Duration = Duration::from_secs(1800);
 const GUARD_RESULT_CACHE_MAX_ENTRIES: usize = 128;
 const GUARD_DEFAULT_MAX_CONCURRENT_CWDS: usize = 4;
+const GUARD_DEFAULT_MAX_HEAVY_CONCURRENT: usize = 2;
 const GUARD_FINGERPRINT_MAX_FILES: usize = 256;
 const GUARD_FINGERPRINT_MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -1870,6 +1961,35 @@ fn effective_guard_max_concurrency() -> usize {
         .unwrap_or(GUARD_DEFAULT_MAX_CONCURRENT_CWDS)
 }
 
+fn effective_guard_max_heavy_concurrency() -> usize {
+    let max_cwd = effective_guard_max_concurrency();
+    std::env::var("TASKFLOW_GUARD_MAX_HEAVY_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 8))
+        .unwrap_or_else(|| GUARD_DEFAULT_MAX_HEAVY_CONCURRENT.min(max_cwd))
+}
+
+fn compute_effective_turn_budget_secs(
+    base_budget_secs: u64,
+    active_cwd_count: usize,
+    allow_elastic: bool,
+    env_override: Option<&str>,
+) -> u64 {
+    if !allow_elastic {
+        return base_budget_secs.max(1);
+    }
+    if let Some(v) = env_override.and_then(|s| s.trim().parse::<u64>().ok()) {
+        return v.clamp(60, 1800);
+    }
+    let extra = active_cwd_count
+        .saturating_sub(1)
+        .saturating_mul(GUARD_EXTRA_BUDGET_PER_REPO_SECS as usize) as u64;
+    base_budget_secs
+        .saturating_add(extra)
+        .clamp(1, GUARD_TOTAL_TURN_BUDGET_MAX_SECS)
+}
+
 fn parse_safe_go_test_leading_env(tok: &str) -> Option<(&str, &str)> {
     if !is_shell_env_assignment(tok) {
         return None;
@@ -2000,31 +2120,11 @@ fn is_benign_go_makefile_export(no_comment: &str) -> bool {
     }
 }
 
-fn unwrap_safe_make_go_test_command(trimmed: &str, safe_cwd: &Path) -> Option<String> {
+fn extract_safe_make_target_and_read_makefile(
+    trimmed: &str,
+    safe_cwd: &Path,
+) -> Option<(String, String)> {
     const MAX_MAKEFILE_BYTES: u64 = 256 * 1024;
-    const UNSAFE_MAKE_DIRECTIVES: &[&str] = &[
-        "export",
-        "unexport",
-        ".EXPORT_ALL_VARIABLES",
-        "include",
-        "-include",
-        "sinclude",
-        "ifeq",
-        "ifneq",
-        "ifdef",
-        "ifndef",
-        "else",
-        "endif",
-        "define",
-        "endef",
-        "undefine",
-        "override",
-        "vpath",
-        ".ONESHELL",
-        ".SHELLFLAGS",
-        ".RECIPEPREFIX",
-        "SHELL",
-    ];
     if trimmed.contains("&&")
         || trimmed.contains("||")
         || trimmed.contains('|')
@@ -2068,6 +2168,34 @@ fn unwrap_safe_make_go_test_command(trimmed: &str, safe_cwd: &Path) -> Option<St
         return None;
     }
     let content = std::fs::read_to_string(&makefile_path).ok()?;
+    Some((target.to_string(), content))
+}
+
+fn unwrap_safe_make_go_test_command(trimmed: &str, safe_cwd: &Path) -> Option<String> {
+    const UNSAFE_MAKE_DIRECTIVES: &[&str] = &[
+        "export",
+        "unexport",
+        ".EXPORT_ALL_VARIABLES",
+        "include",
+        "-include",
+        "sinclude",
+        "ifeq",
+        "ifneq",
+        "ifdef",
+        "ifndef",
+        "else",
+        "endif",
+        "define",
+        "endef",
+        "undefine",
+        "override",
+        "vpath",
+        ".ONESHELL",
+        ".SHELLFLAGS",
+        ".RECIPEPREFIX",
+        "SHELL",
+    ];
+    let (target, content) = extract_safe_make_target_and_read_makefile(trimmed, safe_cwd)?;
     let lines: Vec<&str> = content.lines().collect();
     let mut found_idx: Option<usize> = None;
     let mut prev_line_continued = false;
@@ -2101,7 +2229,7 @@ fn unwrap_safe_make_go_test_command(trimmed: &str, safe_cwd: &Path) -> Option<St
             && !rhs.starts_with(":=")
         {
             let lhs_targets: Vec<&str> = lhs.split_whitespace().collect();
-            if lhs_targets.contains(&target) {
+            if lhs_targets.contains(&target.as_str()) {
                 if prev_line_continued
                     || lhs_targets.len() != 1
                     || !rhs.trim().is_empty()
@@ -2157,6 +2285,418 @@ fn unwrap_safe_make_go_test_command(trimmed: &str, safe_cwd: &Path) -> Option<St
     is_safe_go_test_scope_command(&candidate).then_some(candidate)
 }
 
+fn detect_node_pkg_manager(safe_cwd: &Path) -> &'static str {
+    if safe_cwd.join("pnpm-lock.yaml").is_file() {
+        "pnpm"
+    } else if safe_cwd.join("yarn.lock").is_file() {
+        "yarn"
+    } else {
+        "npm"
+    }
+}
+
+fn package_json_has_real_script(safe_cwd: &Path, script_name: &str) -> bool {
+    const MAX_PACKAGE_JSON_BYTES: u64 = 512 * 1024;
+    let pkg_path = safe_cwd.join("package.json");
+    let Ok(meta) = std::fs::symlink_metadata(&pkg_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_PACKAGE_JSON_BYTES
+    {
+        return false;
+    }
+    let Ok(content) = std::fs::read_to_string(&pkg_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return false;
+    };
+    let Some(script) = val
+        .get("scripts")
+        .and_then(|s| s.get(script_name))
+        .and_then(|v| v.as_str())
+    else {
+        return false;
+    };
+    let trimmed = script.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if script_name == "test" && trimmed.to_ascii_lowercase().contains("no test specified") {
+        return false;
+    }
+    true
+}
+
+fn is_safe_node_script_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+}
+
+#[derive(Clone, Copy)]
+enum SafeMakePkgRunner {
+    Fixed(&'static str),
+    ConditionalYarnOrNpm,
+    ConditionalPnpmOrNpm,
+}
+
+impl SafeMakePkgRunner {
+    fn resolve(self, safe_cwd: &Path) -> Option<&'static str> {
+        match self {
+            Self::Fixed(m) => Some(m),
+            Self::ConditionalYarnOrNpm => (safe_cwd.join("yarn.lock").is_file()
+                && !safe_cwd.join("pnpm-lock.yaml").is_file())
+            .then_some("yarn"),
+            Self::ConditionalPnpmOrNpm => {
+                safe_cwd.join("pnpm-lock.yaml").is_file().then_some("pnpm")
+            }
+        }
+    }
+}
+
+fn parse_safe_make_pkg_runner_rhs(raw_rhs: &str) -> Option<SafeMakePkgRunner> {
+    let compact = raw_rhs.split_whitespace().collect::<Vec<_>>().join(" ");
+    match compact.as_str() {
+        "yarn" => Some(SafeMakePkgRunner::Fixed("yarn")),
+        "pnpm" => Some(SafeMakePkgRunner::Fixed("pnpm")),
+        "npm" | "npm run" => Some(SafeMakePkgRunner::Fixed("npm")),
+        "$(shell command -v yarn >/dev/null 2>&1 && echo yarn || echo npm run)"
+        | "$(shell command -v yarn >/dev/null 2>&1 && echo yarn || echo npm)" => {
+            Some(SafeMakePkgRunner::ConditionalYarnOrNpm)
+        }
+        "$(shell command -v pnpm >/dev/null 2>&1 && echo pnpm || echo npm run)"
+        | "$(shell command -v pnpm >/dev/null 2>&1 && echo pnpm || echo npm)" => {
+            Some(SafeMakePkgRunner::ConditionalPnpmOrNpm)
+        }
+        _ => None,
+    }
+}
+
+fn parse_make_var_assignment(no_comment: &str) -> Option<(&str, &str)> {
+    let (lhs, rhs) = if let Some((l, r)) = no_comment.split_once(":=") {
+        (l, r)
+    } else if let Some((l, r)) = no_comment.split_once("?=") {
+        (l, r)
+    } else if let Some((l, r)) = no_comment.split_once('=') {
+        if l.contains(':') {
+            return None;
+        }
+        (l, r)
+    } else {
+        return None;
+    };
+    let name = lhs.trim();
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some((name, rhs.trim()))
+}
+
+fn parse_node_pkg_script_tokens<'a>(
+    tokens: &[&'a str],
+    pkg_runner_vars: &BTreeMap<String, SafeMakePkgRunner>,
+    safe_cwd: &Path,
+) -> Option<(&'static str, &'a str)> {
+    let first = *tokens.first()?;
+    let mgr = match first {
+        "yarn" | "pnpm" | "npm" => match first {
+            "yarn" => "yarn",
+            "pnpm" => "pnpm",
+            _ => "npm",
+        },
+        tok if (tok.starts_with("$(") && tok.ends_with(')'))
+            || (tok.starts_with("${") && tok.ends_with('}')) =>
+        {
+            let var_name = &tok[2..tok.len() - 1];
+            pkg_runner_vars.get(var_name)?.resolve(safe_cwd)?
+        }
+        _ => return None,
+    };
+    let script = match &tokens[1..] {
+        [s] => *s,
+        ["run", s] => *s,
+        _ => return None,
+    };
+    if !is_safe_node_script_name(script) || !package_json_has_real_script(safe_cwd, script) {
+        return None;
+    }
+    Some((mgr, script))
+}
+
+fn unwrap_safe_make_node_script_command(trimmed: &str, safe_cwd: &Path) -> Option<String> {
+    const UNSAFE_MAKE_DIRECTIVES: &[&str] = &[
+        "export",
+        "unexport",
+        ".EXPORT_ALL_VARIABLES",
+        "include",
+        "-include",
+        "sinclude",
+        "ifeq",
+        "ifneq",
+        "ifdef",
+        "ifndef",
+        "else",
+        "endif",
+        "define",
+        "endef",
+        "undefine",
+        "override",
+        "vpath",
+        ".ONESHELL",
+        ".SHELLFLAGS",
+        ".RECIPEPREFIX",
+        "SHELL",
+    ];
+    if !safe_cwd.join("package.json").is_file() {
+        return None;
+    }
+    let (target, content) = extract_safe_make_target_and_read_makefile(trimmed, safe_cwd)?;
+    let lines: Vec<&str> = content.lines().collect();
+    let mut pkg_runner_vars: BTreeMap<String, SafeMakePkgRunner> = BTreeMap::new();
+    let mut found_idx: Option<usize> = None;
+    let mut prev_line_continued = false;
+    for (idx, raw_line) in lines.iter().enumerate() {
+        if raw_line.starts_with('\t') {
+            prev_line_continued = raw_line.trim_end().ends_with('\\');
+            continue;
+        }
+        let no_comment = raw_line.split('#').next().unwrap_or("").trim();
+        if no_comment.is_empty() {
+            prev_line_continued = raw_line.trim_end().ends_with('\\');
+            continue;
+        }
+        let leading = no_comment
+            .split(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '?' | '+'))
+            .next()
+            .unwrap_or("");
+        if UNSAFE_MAKE_DIRECTIVES.contains(&leading) {
+            return None;
+        }
+        if !prev_line_continued
+            && !raw_line.trim_end().ends_with('\\')
+            && let Some((var_name, rhs)) = parse_make_var_assignment(no_comment)
+        {
+            if let Some(runner) = parse_safe_make_pkg_runner_rhs(rhs) {
+                pkg_runner_vars.insert(var_name.to_string(), runner);
+            } else {
+                pkg_runner_vars.remove(var_name);
+            }
+            prev_line_continued = false;
+            continue;
+        }
+        if let Some((lhs, rhs)) = no_comment.split_once(':')
+            && !rhs.starts_with('=')
+            && !rhs.starts_with(":=")
+        {
+            let lhs_targets: Vec<&str> = lhs.split_whitespace().collect();
+            if lhs_targets.contains(&target.as_str()) {
+                if prev_line_continued
+                    || lhs_targets.len() != 1
+                    || !rhs.trim().is_empty()
+                    || found_idx.is_some()
+                {
+                    return None;
+                }
+                found_idx = Some(idx);
+            }
+        }
+        prev_line_continued = raw_line.trim_end().ends_with('\\');
+    }
+    let start_idx = found_idx?;
+    let mut exec_cmds = Vec::new();
+    for line in &lines[start_idx + 1..] {
+        if let Some(recipe) = line.strip_prefix('\t') {
+            let r_trim = recipe.trim();
+            if r_trim.is_empty() || r_trim.starts_with('#') {
+                continue;
+            }
+            if r_trim.ends_with('\\')
+                || r_trim.contains("&&")
+                || r_trim.contains("||")
+                || r_trim.contains(';')
+                || r_trim.contains('|')
+                || r_trim.contains('`')
+                || r_trim.contains('>')
+                || r_trim.contains('<')
+            {
+                return None;
+            }
+            let stripped = r_trim.strip_prefix('@').unwrap_or(r_trim).trim();
+            if stripped.starts_with('-') {
+                return None;
+            }
+            if stripped == "echo" || stripped.starts_with("echo ") {
+                continue;
+            }
+            exec_cmds.push(stripped.to_string());
+        } else {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            break;
+        }
+    }
+    if exec_cmds.len() != 1 {
+        return None;
+    }
+    let candidate = exec_cmds.remove(0);
+    let tokens: Vec<&str> = candidate.split_whitespace().collect();
+    if tokens.iter().skip(1).any(|t| t.contains('$')) {
+        return None;
+    }
+    let (mgr, script) = parse_node_pkg_script_tokens(&tokens, &pkg_runner_vars, safe_cwd)?;
+    Some(format!("__tf_node_pkg__:{mgr}:{script}"))
+}
+
+fn canonicalize_builtin_node_pkg_script(trimmed: &str, safe_cwd: &Path) -> Option<String> {
+    if trimmed.starts_with("node -e ")
+        && trimmed.contains("require('fs').existsSync")
+        && trimmed.contains("spawnSync")
+        && trimmed.contains("pnpm-lock.yaml")
+        && trimmed.contains("yarn.lock")
+    {
+        if trimmed.contains("q(p,['test']") && package_json_has_real_script(safe_cwd, "test") {
+            return Some(format!(
+                "__tf_node_pkg__:{}:test",
+                detect_node_pkg_manager(safe_cwd)
+            ));
+        }
+        if trimmed.contains("['run','build']:['build']")
+            && package_json_has_real_script(safe_cwd, "build")
+        {
+            return Some(format!(
+                "__tf_node_pkg__:{}:build",
+                detect_node_pkg_manager(safe_cwd)
+            ));
+        }
+        return None;
+    }
+    if has_shell_metachar_or_quote(trimmed) {
+        return None;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let empty_vars = BTreeMap::new();
+    let (mgr, script) = parse_node_pkg_script_tokens(&tokens, &empty_vars, safe_cwd)?;
+    Some(format!("__tf_node_pkg__:{mgr}:{script}"))
+}
+
+fn has_shell_metachar_or_quote(s: &str) -> bool {
+    s.contains("&&")
+        || s.contains("||")
+        || s.contains('|')
+        || s.contains(';')
+        || s.contains('`')
+        || s.contains("$(")
+        || s.contains('>')
+        || s.contains('<')
+        || s.contains('\'')
+        || s.contains('"')
+}
+
+fn canonicalize_guard_command_for_dedup(command: &str, safe_cwd: &Path) -> String {
+    let trimmed = command.trim();
+    if let Some(node_cmd) = canonicalize_builtin_node_pkg_script(trimmed, safe_cwd) {
+        return node_cmd;
+    }
+    if let Some(go_cmd) = unwrap_safe_make_go_test_command(trimmed, safe_cwd) {
+        return go_cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    if let Some(node_cmd) = unwrap_safe_make_node_script_command(trimmed, safe_cwd) {
+        return node_cmd;
+    }
+    if !has_shell_metachar_or_quote(trimmed) {
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if let ["make", "--no-print-directory", target] = tokens.as_slice()
+            && !target.is_empty()
+            && target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return format!("make {target}");
+        }
+        return tokens.join(" ");
+    }
+    trimmed.to_string()
+}
+
+fn is_heavy_guard_segment(segment: &str) -> bool {
+    let tokens: Vec<&str> = segment.split_whitespace().collect();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok == "env" || is_shell_env_assignment(tok) {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(exe) = tokens.get(i).copied() else {
+        return false;
+    };
+    let rest = &tokens[i + 1..];
+    match exe {
+        "go" => matches!(rest.first().copied(), Some("test" | "build")),
+        "cargo" => matches!(
+            rest.first().copied(),
+            Some("test" | "clippy" | "build" | "check" | "bench")
+        ),
+        "make" => {
+            let target = rest.iter().copied().find(|t| !t.starts_with('-'));
+            matches!(
+                target,
+                Some("test" | "build" | "check" | "unit-test" | "e2e" | "ci")
+            )
+        }
+        "vitest" | "jest" | "playwright" | "cypress" | "pytest" | "mocha" => true,
+        "npm" | "yarn" | "pnpm" | "bun" => match rest {
+            ["test" | "build", ..] => true,
+            ["run", sub, ..] => matches!(*sub, "test" | "build" | "e2e"),
+            _ => false,
+        },
+        "mvn" | "gradle" => rest
+            .iter()
+            .any(|t| matches!(*t, "test" | "check" | "verify")),
+        _ => false,
+    }
+}
+
+fn is_heavy_guard_command(command: &str, canonical_command: &str) -> bool {
+    if let Some(rest) = canonical_command.strip_prefix("__tf_node_pkg__:") {
+        if let Some((_, script)) = rest.split_once(':') {
+            let low = script.to_ascii_lowercase();
+            return low == "test"
+                || low == "build"
+                || low == "e2e"
+                || low.starts_with("test:")
+                || low.starts_with("build:");
+        }
+    }
+    let check_cmd =
+        if canonical_command != command.trim() && !canonical_command.starts_with("__tf_") {
+            canonical_command
+        } else {
+            command
+        };
+    for part in check_cmd.split("&&") {
+        for seg in part.split(';') {
+            let trimmed = seg.trim();
+            if !trimmed.is_empty() && is_heavy_guard_segment(trimmed) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn extract_go_mod_flag(command: &str) -> Option<String> {
     let tokens: Vec<&str> = command.split_whitespace().collect();
     let mut i = 0usize;
@@ -2188,6 +2728,97 @@ fn extract_go_mod_flag(command: &str) -> Option<String> {
         i += 1;
     }
     None
+}
+
+fn is_safe_non_go_doc_file_for_go_scoping(rel: &str, safe_cwd: &Path) -> bool {
+    let normalized = rel.trim().replace('\\', "/");
+    let normalized = normalized.strip_prefix("./").unwrap_or(&normalized);
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || normalized
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+    {
+        return false;
+    }
+    let low = normalized.to_ascii_lowercase();
+    let is_pure_doc = if let Some(rest) = low
+        .strip_prefix("docs/")
+        .or_else(|| low.strip_prefix("doc/"))
+    {
+        !rest.is_empty()
+            && (rest.ends_with(".md") || rest.ends_with(".markdown") || rest.ends_with(".txt"))
+    } else if !low.contains('/') {
+        matches!(
+            low.as_str(),
+            "readme.md"
+                | "changelog.md"
+                | "agents.md"
+                | "claude.md"
+                | "license"
+                | "license.md"
+                | "notice"
+                | "notice.md"
+        )
+    } else {
+        false
+    };
+    if !is_pure_doc {
+        return false;
+    }
+    // Sound //go:embed check: Go embed patterns cannot use `..`, so only .go files
+    // in the doc's parent directory or its ancestors up to safe_cwd can embed it.
+    let parent_rel = normalized.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+    let mut cur_rel = Some(parent_rel);
+    while let Some(r) = cur_rel {
+        let dir = if r.is_empty() {
+            safe_cwd.to_path_buf()
+        } else {
+            safe_cwd.join(r)
+        };
+        match std::fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return false;
+                }
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    return false;
+                };
+                for ent in entries {
+                    let Ok(ent) = ent else {
+                        return false;
+                    };
+                    let name = ent.file_name();
+                    if !name.to_string_lossy().to_ascii_lowercase().ends_with(".go") {
+                        continue;
+                    }
+                    let Ok(ft) = ent.file_type() else {
+                        return false;
+                    };
+                    if ft.is_symlink() {
+                        return false;
+                    }
+                    if !ft.is_file() {
+                        continue;
+                    }
+                    let Ok(content) = std::fs::read_to_string(ent.path()) else {
+                        return false;
+                    };
+                    if content.contains("//go:embed") {
+                        return false;
+                    }
+                }
+            }
+        }
+        cur_rel = if r.is_empty() {
+            None
+        } else {
+            Some(r.rsplit_once('/').map(|(p, _)| p).unwrap_or(""))
+        };
+    }
+    true
 }
 
 async fn try_scope_go_module_test_with_pre_head(
@@ -2222,6 +2853,12 @@ async fn try_scope_go_module_test_with_pre_head(
         }
         let low = rel.to_ascii_lowercase();
         if !low.ends_with(".go") || low.ends_with("go.mod") || low.ends_with("go.sum") {
+            if !low.ends_with("go.mod")
+                && !low.ends_with("go.sum")
+                && is_safe_non_go_doc_file_for_go_scoping(&rel, safe_cwd)
+            {
+                continue;
+            }
             return CargoLibScopeDecision::FullWorkspace;
         }
         let dir = match rel.rsplit_once('/') {
@@ -3455,6 +4092,13 @@ fn resolve_rule_targets(
     }
 }
 
+struct DedupFollowerJob<'a> {
+    order_idx: usize,
+    progress_idx: usize,
+    rule: &'a EffectiveGuardRule,
+    target: TargetInvocation,
+}
+
 struct PreparedGuardJob<'a> {
     order_idx: usize,
     progress_idx: usize,
@@ -3462,7 +4106,64 @@ struct PreparedGuardJob<'a> {
     target: TargetInvocation,
     safe_cwd: PathBuf,
     command: String,
+    canonical_command: String,
     scope_note: Option<String>,
+    dedup_followers: Vec<DedupFollowerJob<'a>>,
+}
+
+fn format_dedup_reused_tail(primary_rule_id: &str, primary_tail: &str) -> String {
+    let prefix = format!("[DEDUP_REUSED from={primary_rule_id}]\n");
+    if prefix.len() >= GUARD_OUTPUT_TAIL_MAX_BYTES {
+        return truncate_str_tail_utf8(&prefix, GUARD_OUTPUT_TAIL_MAX_BYTES);
+    }
+    if prefix.len() + primary_tail.len() <= GUARD_OUTPUT_TAIL_MAX_BYTES {
+        return format!("{prefix}{primary_tail}");
+    }
+    let body_budget = GUARD_OUTPUT_TAIL_MAX_BYTES - prefix.len();
+    format!(
+        "{prefix}{}",
+        truncate_str_tail_utf8(primary_tail, body_budget)
+    )
+}
+
+fn push_dedup_followers(
+    followers: Vec<DedupFollowerJob<'_>>,
+    primary_rule_id: &str,
+    primary_ev: &GuardRunEvidence,
+    progress_state: &Arc<Mutex<Vec<GuardRuleProgressItem>>>,
+    lane_out: &mut Vec<(usize, GuardRunEvidence)>,
+) {
+    if followers.is_empty() {
+        return;
+    }
+    let dedup_note = format!("dedup:{primary_rule_id}");
+    let tail = format_dedup_reused_tail(primary_rule_id, &primary_ev.output_tail_redacted);
+    let mut g = progress_state.lock().ok();
+    for f in followers {
+        let ev = GuardRunEvidence {
+            rule_id: f.rule.rule_id.clone(),
+            rule_name: f.rule.name.clone(),
+            source_profile_slug: f.rule.source_profile_slug.clone(),
+            enforcement: f.rule.enforcement,
+            status: primary_ev.status,
+            exit_code: primary_ev.exit_code,
+            duration_ms: 0,
+            matched_files: f.target.matched_files,
+            repo_id: f.target.repo_id,
+            output_tail_redacted: tail.clone(),
+            executed_at: primary_ev.executed_at.clone(),
+            rule_fingerprint: Some(f.rule.spec_fingerprint()),
+            skip_reason: None,
+        };
+        if let Some(ref mut items) = g
+            && let Some(item) = items.get_mut(f.progress_idx)
+        {
+            item.status = ev.status.as_str().to_string();
+            item.duration_ms = 0;
+            item.scope_note = Some(dedup_note.clone());
+        }
+        lane_out.push((f.order_idx, ev));
+    }
 }
 
 fn emit_guard_progress(
@@ -3478,8 +4179,39 @@ fn emit_guard_progress(
 
 #[derive(Default)]
 struct CwdGuardSchedule<'a> {
-    parallel_lanes: BTreeMap<&'static str, Vec<PreparedGuardJob<'a>>>,
-    serial_jobs: Vec<PreparedGuardJob<'a>>,
+    required_parallel_lanes: BTreeMap<&'static str, Vec<PreparedGuardJob<'a>>>,
+    required_serial_jobs: Vec<PreparedGuardJob<'a>>,
+    advisory_parallel_lanes: BTreeMap<&'static str, Vec<PreparedGuardJob<'a>>>,
+    advisory_serial_jobs: Vec<PreparedGuardJob<'a>>,
+}
+
+impl<'a> CwdGuardSchedule<'a> {
+    fn has_required_jobs(&self) -> bool {
+        !self.required_parallel_lanes.is_empty() || !self.required_serial_jobs.is_empty()
+    }
+
+    fn min_order_idx(&self) -> usize {
+        self.required_parallel_lanes
+            .values()
+            .chain(self.advisory_parallel_lanes.values())
+            .flat_map(|v| v.iter())
+            .chain(self.required_serial_jobs.iter())
+            .chain(self.advisory_serial_jobs.iter())
+            .map(|j| j.order_idx)
+            .min()
+            .unwrap_or(usize::MAX)
+    }
+
+    fn sort_lanes(&mut self) {
+        for v in self.required_parallel_lanes.values_mut() {
+            v.sort_by_key(|j| j.order_idx);
+        }
+        self.required_serial_jobs.sort_by_key(|j| j.order_idx);
+        for v in self.advisory_parallel_lanes.values_mut() {
+            v.sort_by_key(|j| j.order_idx);
+        }
+        self.advisory_serial_jobs.sort_by_key(|j| j.order_idx);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3492,6 +4224,7 @@ async fn execute_guard_lane(
     mut cancel_rx_opt: Option<tokio::sync::watch::Receiver<bool>>,
     progress_state: Arc<Mutex<Vec<GuardRuleProgressItem>>>,
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<GuardRuleProgressItem>>>,
+    heavy_semaphore: Arc<tokio::sync::Semaphore>,
     mut current_fp: Option<String>,
     current_os: &str,
 ) -> (Vec<(usize, GuardRunEvidence)>, bool) {
@@ -3500,6 +4233,7 @@ async fn execute_guard_lane(
     let total_jobs = jobs.len();
     for (job_idx, job) in jobs.into_iter().enumerate() {
         let has_more_jobs = job_idx + 1 < total_jobs;
+        let dedup_followers = job.dedup_followers;
         if cancel_rx_opt.as_ref().is_some_and(|rx| *rx.borrow()) {
             let ev = GuardRunEvidence {
                 rule_id: job.rule.rule_id.clone(),
@@ -3522,6 +4256,13 @@ async fn execute_guard_lane(
                 item.status = ev.status.as_str().to_string();
                 item.duration_ms = 0;
             }
+            push_dedup_followers(
+                dedup_followers,
+                &job.rule.rule_id,
+                &ev,
+                &progress_state,
+                &mut lane_out,
+            );
             emit_guard_progress(&progress_state, progress_tx.as_ref());
             lane_out.push((job.order_idx, ev));
             lane_cancelled = true;
@@ -3554,6 +4295,13 @@ async fn execute_guard_lane(
                 item.status = ev.status.as_str().to_string();
                 item.duration_ms = 0;
             }
+            push_dedup_followers(
+                dedup_followers,
+                &job.rule.rule_id,
+                &ev,
+                &progress_state,
+                &mut lane_out,
+            );
             emit_guard_progress(&progress_state, progress_tx.as_ref());
             lane_out.push((job.order_idx, ev));
             continue;
@@ -3579,8 +4327,6 @@ async fn execute_guard_lane(
             .rule
             .timeout_secs
             .clamp(min_rule_timeout_secs, GOVERNANCE_MAX_TIMEOUT_SECS);
-        let remaining = total_budget.saturating_sub(elapsed_turn);
-        let effective_timeout = Duration::from_secs(rule_secs).min(remaining);
 
         let host_env_cache = match ctx.host_env {
             Some(h) => h,
@@ -3662,6 +4408,13 @@ async fn execute_guard_lane(
                     item.status = ev.status.as_str().to_string();
                     item.duration_ms = 0;
                 }
+                push_dedup_followers(
+                    dedup_followers,
+                    &job.rule.rule_id,
+                    &ev,
+                    &progress_state,
+                    &mut lane_out,
+                );
                 emit_guard_progress(&progress_state, progress_tx.as_ref());
                 lane_out.push((job.order_idx, ev));
                 continue;
@@ -3675,7 +4428,7 @@ async fn execute_guard_lane(
                 workspace_dir: canonical_guard_workspace_dir(ctx.workspace_dir),
                 safe_cwd: job.safe_cwd.clone(),
                 rule_id: job.rule.rule_id.clone(),
-                effective_command: job.command.clone(),
+                effective_command: job.canonical_command.clone(),
                 platform: current_os.to_string(),
                 required_tools: required_cmds.clone(),
                 tree_fingerprint: fp.clone(),
@@ -3723,17 +4476,206 @@ async fn execute_guard_lane(
                     item.duration_ms = 0;
                     item.scope_note = Some(cached_note);
                 }
+                push_dedup_followers(
+                    dedup_followers,
+                    &job.rule.rule_id,
+                    &ev,
+                    &progress_state,
+                    &mut lane_out,
+                );
                 emit_guard_progress(&progress_state, progress_tx.as_ref());
                 lane_out.push((job.order_idx, ev));
                 continue;
             }
         }
 
-        if let Ok(mut g) = progress_state.lock()
-            && let Some(item) = g.get_mut(job.progress_idx)
-        {
-            item.status = "RUNNING".to_string();
-            item.scope_note = job.scope_note.clone();
+        // Acquire bounded heavy-test permit after preflight & cache checks (strict lock order: cwd -> heavy).
+        let heavy_permit = if is_heavy_guard_command(&job.command, &job.canonical_command) {
+            let rem_wait = total_budget.saturating_sub(turn_started.elapsed());
+            if rem_wait.is_zero() {
+                let ev = GuardRunEvidence {
+                    rule_id: job.rule.rule_id.clone(),
+                    rule_name: job.rule.name.clone(),
+                    source_profile_slug: job.rule.source_profile_slug.clone(),
+                    enforcement: job.rule.enforcement,
+                    status: GuardRunStatus::TimedOut,
+                    exit_code: None,
+                    duration_ms: 0,
+                    matched_files: job.target.matched_files,
+                    repo_id: job.target.repo_id,
+                    output_tail_redacted: format!(
+                        "turn guard total budget ({}s) exhausted before starting",
+                        total_budget.as_secs()
+                    ),
+                    executed_at: guard_executed_at_now(),
+                    rule_fingerprint: Some(job.rule.spec_fingerprint()),
+                    skip_reason: None,
+                };
+                if let Ok(mut g) = progress_state.lock()
+                    && let Some(item) = g.get_mut(job.progress_idx)
+                {
+                    item.status = ev.status.as_str().to_string();
+                    item.duration_ms = 0;
+                }
+                push_dedup_followers(
+                    dedup_followers,
+                    &job.rule.rule_id,
+                    &ev,
+                    &progress_state,
+                    &mut lane_out,
+                );
+                emit_guard_progress(&progress_state, progress_tx.as_ref());
+                lane_out.push((job.order_idx, ev));
+                continue;
+            }
+            let sem = Arc::clone(&heavy_semaphore);
+            let wait_res = tokio::select! {
+                biased;
+                _ = async {
+                    match cancel_rx_opt.as_mut() {
+                        Some(rx) => {
+                            if !*rx.borrow() {
+                                let _ = rx.changed().await;
+                            }
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => Err(true),
+                _ = tokio::time::sleep(rem_wait) => Err(false),
+                permit = sem.acquire_owned() => Ok(permit.ok()),
+            };
+            match wait_res {
+                Ok(p) => p,
+                Err(true) => {
+                    let ev = GuardRunEvidence {
+                        rule_id: job.rule.rule_id.clone(),
+                        rule_name: job.rule.name.clone(),
+                        source_profile_slug: job.rule.source_profile_slug.clone(),
+                        enforcement: job.rule.enforcement,
+                        status: GuardRunStatus::Error,
+                        exit_code: None,
+                        duration_ms: 0,
+                        matched_files: job.target.matched_files,
+                        repo_id: job.target.repo_id,
+                        output_tail_redacted: "[CANCELLED]\nguard execution cancelled".to_string(),
+                        executed_at: guard_executed_at_now(),
+                        rule_fingerprint: Some(job.rule.spec_fingerprint()),
+                        skip_reason: None,
+                    };
+                    if let Ok(mut g) = progress_state.lock()
+                        && let Some(item) = g.get_mut(job.progress_idx)
+                    {
+                        item.status = ev.status.as_str().to_string();
+                        item.duration_ms = 0;
+                    }
+                    push_dedup_followers(
+                        dedup_followers,
+                        &job.rule.rule_id,
+                        &ev,
+                        &progress_state,
+                        &mut lane_out,
+                    );
+                    emit_guard_progress(&progress_state, progress_tx.as_ref());
+                    lane_out.push((job.order_idx, ev));
+                    lane_cancelled = true;
+                    break;
+                }
+                Err(false) => {
+                    let ev = GuardRunEvidence {
+                        rule_id: job.rule.rule_id.clone(),
+                        rule_name: job.rule.name.clone(),
+                        source_profile_slug: job.rule.source_profile_slug.clone(),
+                        enforcement: job.rule.enforcement,
+                        status: GuardRunStatus::TimedOut,
+                        exit_code: None,
+                        duration_ms: 0,
+                        matched_files: job.target.matched_files,
+                        repo_id: job.target.repo_id,
+                        output_tail_redacted: format!(
+                            "turn guard total budget ({}s) exhausted before starting",
+                            total_budget.as_secs()
+                        ),
+                        executed_at: guard_executed_at_now(),
+                        rule_fingerprint: Some(job.rule.spec_fingerprint()),
+                        skip_reason: None,
+                    };
+                    if let Ok(mut g) = progress_state.lock()
+                        && let Some(item) = g.get_mut(job.progress_idx)
+                    {
+                        item.status = ev.status.as_str().to_string();
+                        item.duration_ms = 0;
+                    }
+                    push_dedup_followers(
+                        dedup_followers,
+                        &job.rule.rule_id,
+                        &ev,
+                        &progress_state,
+                        &mut lane_out,
+                    );
+                    emit_guard_progress(&progress_state, progress_tx.as_ref());
+                    lane_out.push((job.order_idx, ev));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+
+        let elapsed_before_spawn = turn_started.elapsed();
+        if elapsed_before_spawn >= total_budget {
+            drop(heavy_permit);
+            let ev = GuardRunEvidence {
+                rule_id: job.rule.rule_id.clone(),
+                rule_name: job.rule.name.clone(),
+                source_profile_slug: job.rule.source_profile_slug.clone(),
+                enforcement: job.rule.enforcement,
+                status: GuardRunStatus::TimedOut,
+                exit_code: None,
+                duration_ms: 0,
+                matched_files: job.target.matched_files,
+                repo_id: job.target.repo_id,
+                output_tail_redacted: format!(
+                    "turn guard total budget ({}s) exhausted before starting",
+                    total_budget.as_secs()
+                ),
+                executed_at: guard_executed_at_now(),
+                rule_fingerprint: Some(job.rule.spec_fingerprint()),
+                skip_reason: None,
+            };
+            if let Ok(mut g) = progress_state.lock()
+                && let Some(item) = g.get_mut(job.progress_idx)
+            {
+                item.status = ev.status.as_str().to_string();
+                item.duration_ms = 0;
+            }
+            push_dedup_followers(
+                dedup_followers,
+                &job.rule.rule_id,
+                &ev,
+                &progress_state,
+                &mut lane_out,
+            );
+            emit_guard_progress(&progress_state, progress_tx.as_ref());
+            lane_out.push((job.order_idx, ev));
+            continue;
+        }
+        let rule_timeout = Duration::from_secs(rule_secs);
+        let remaining = total_budget.saturating_sub(elapsed_before_spawn);
+        let truncated_by_turn_budget = remaining < rule_timeout;
+        let effective_timeout = rule_timeout.min(remaining);
+
+        if let Ok(mut g) = progress_state.lock() {
+            if let Some(item) = g.get_mut(job.progress_idx) {
+                item.status = "RUNNING".to_string();
+                item.scope_note = job.scope_note.clone();
+            }
+            let dedup_note = format!("dedup:{}", job.rule.rule_id);
+            for f in &dedup_followers {
+                if let Some(item) = g.get_mut(f.progress_idx) {
+                    item.status = "RUNNING".to_string();
+                    item.scope_note = Some(dedup_note.clone());
+                }
+            }
         }
         emit_guard_progress(&progress_state, progress_tx.as_ref());
 
@@ -3746,11 +4688,21 @@ async fn execute_guard_lane(
             child_env.insert("TEMP".to_string(), td_str.clone());
             child_env.insert("TMP".to_string(), td_str);
         }
+        if !child_env.keys().any(|k| k.eq_ignore_ascii_case("NO_COLOR")) {
+            child_env.insert("NO_COLOR".to_string(), "1".to_string());
+        }
+        if !child_env
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("FORCE_COLOR"))
+        {
+            child_env.insert("FORCE_COLOR".to_string(), "0".to_string());
+        }
         let mut cmd = build_guard_shell_command(&job.command, &job.safe_cwd, &child_env);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
+                drop(heavy_permit);
                 let dur = run_started.elapsed().as_millis() as u64;
                 let ev = GuardRunEvidence {
                     rule_id: job.rule.rule_id.clone(),
@@ -3773,6 +4725,13 @@ async fn execute_guard_lane(
                     item.status = ev.status.as_str().to_string();
                     item.duration_ms = dur;
                 }
+                push_dedup_followers(
+                    dedup_followers,
+                    &job.rule.rule_id,
+                    &ev,
+                    &progress_state,
+                    &mut lane_out,
+                );
                 emit_guard_progress(&progress_state, progress_tx.as_ref());
                 lane_out.push((job.order_idx, ev));
                 continue;
@@ -3866,11 +4825,19 @@ async fn execute_guard_lane(
                 Err(_) => t.abort(),
             }
         }
+        drop(heavy_permit);
 
         let notice_str = match status {
+            GuardRunStatus::TimedOut if truncated_by_turn_budget => Some(format!(
+                "[TIMED_OUT after {}s (truncated by turn guard budget={}s; rule timeout={}s)]",
+                effective_timeout.as_secs().max(1),
+                total_budget.as_secs(),
+                rule_secs
+            )),
             GuardRunStatus::TimedOut => Some(format!(
-                "[TIMED_OUT after {}s]",
-                effective_timeout.as_secs().max(1)
+                "[TIMED_OUT after {}s (rule timeout={}s)]",
+                effective_timeout.as_secs().max(1),
+                rule_secs
             )),
             _ if cancelled => Some("[CANCELLED] guard execution cancelled".to_string()),
             GuardRunStatus::Failed => {
@@ -3943,6 +4910,13 @@ async fn execute_guard_lane(
             item.status = ev.status.as_str().to_string();
             item.duration_ms = dur;
         }
+        push_dedup_followers(
+            dedup_followers,
+            &job.rule.rule_id,
+            &ev,
+            &progress_state,
+            &mut lane_out,
+        );
         emit_guard_progress(&progress_state, progress_tx.as_ref());
         lane_out.push((job.order_idx, ev));
         if cancelled {
@@ -3953,18 +4927,35 @@ async fn execute_guard_lane(
     (lane_out, lane_cancelled)
 }
 
+#[cfg(test)]
 pub(crate) async fn run_governance_guards_with_limits(
     ctx: &GuardExecutionContext<'_>,
     total_budget_secs: u64,
     min_rule_timeout_secs: u64,
 ) -> Vec<GuardRunEvidence> {
+    run_governance_guards_inner(
+        ctx,
+        total_budget_secs,
+        min_rule_timeout_secs,
+        false,
+        effective_guard_max_heavy_concurrency(),
+    )
+    .await
+}
+
+async fn run_governance_guards_inner(
+    ctx: &GuardExecutionContext<'_>,
+    base_budget_secs: u64,
+    min_rule_timeout_secs: u64,
+    allow_elastic_budget: bool,
+    max_heavy_concurrency: usize,
+) -> Vec<GuardRunEvidence> {
     let turn_started = Instant::now();
-    let total_budget = Duration::from_secs(total_budget_secs.max(1));
     let current_os = crate::host_env::current_os_tag();
 
     let mut ordered_results: Vec<(usize, GuardRunEvidence)> = Vec::new();
     let mut progress_items: Vec<GuardRuleProgressItem> = Vec::new();
-    let mut schedules: BTreeMap<PathBuf, CwdGuardSchedule<'_>> = BTreeMap::new();
+    let mut prepared_jobs: Vec<PreparedGuardJob<'_>> = Vec::new();
     let mut next_order_idx = 0usize;
 
     for rule in &ctx.policy.guard_rules {
@@ -4213,53 +5204,160 @@ pub(crate) async fn run_governance_guards_with_limits(
                 repo_id: target.repo_id.clone(),
                 scope_note: scope_note.clone(),
             });
-            let lane_kind = classify_guard_lane_kind(&command);
-            let schedule = schedules.entry(safe_cwd.clone()).or_default();
-            let job = PreparedGuardJob {
+            let canonical_command = canonicalize_guard_command_for_dedup(&command, &safe_cwd);
+            prepared_jobs.push(PreparedGuardJob {
                 order_idx,
                 progress_idx,
                 rule,
                 target,
                 safe_cwd,
                 command,
+                canonical_command,
                 scope_note,
-            };
-            if lane_kind == GuardLaneKind::Serial {
-                schedule.serial_jobs.push(job);
-            } else {
-                schedule
-                    .parallel_lanes
-                    .entry(lane_kind.as_prefix())
-                    .or_default()
-                    .push(job);
-            }
+                dedup_followers: Vec::new(),
+            });
         }
     }
+
+    // Intra-turn runtime deduplication: collapse equivalent commands in the same (safe_cwd, repo_id)
+    // choosing REQUIRED > larger timeout > parallel-capable lane > order_idx as the primary runner.
+    let mut dedup_groups: BTreeMap<(PathBuf, Option<String>, String), Vec<PreparedGuardJob<'_>>> =
+        BTreeMap::new();
+    for job in prepared_jobs {
+        let key = (
+            job.safe_cwd.clone(),
+            job.target.repo_id.clone(),
+            job.canonical_command.clone(),
+        );
+        dedup_groups.entry(key).or_default().push(job);
+    }
+
+    let mut schedules: BTreeMap<PathBuf, CwdGuardSchedule<'_>> = BTreeMap::new();
+    for (_, mut group) in dedup_groups {
+        let primary_pos = group
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, j)| {
+                (
+                    j.rule.enforcement != GuardEnforcementMode::Required,
+                    std::cmp::Reverse(j.rule.timeout_secs),
+                    classify_guard_lane_kind(&j.command) == GuardLaneKind::Serial,
+                    j.order_idx,
+                )
+            })
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        let mut primary = group.swap_remove(primary_pos);
+        if !group.is_empty() {
+            let dedup_note = format!("dedup:{}", primary.rule.rule_id);
+            group.sort_by_key(|j| j.order_idx);
+            for follower in group {
+                if let Some(item) = progress_items.get_mut(follower.progress_idx) {
+                    item.scope_note = Some(dedup_note.clone());
+                }
+                primary.dedup_followers.push(DedupFollowerJob {
+                    order_idx: follower.order_idx,
+                    progress_idx: follower.progress_idx,
+                    rule: follower.rule,
+                    target: follower.target,
+                });
+            }
+        }
+        let lane_kind = classify_guard_lane_kind(&primary.command);
+        let is_required = primary.rule.enforcement == GuardEnforcementMode::Required;
+        let schedule = schedules.entry(primary.safe_cwd.clone()).or_default();
+        match (is_required, lane_kind) {
+            (true, GuardLaneKind::Serial) => schedule.required_serial_jobs.push(primary),
+            (true, _) => schedule
+                .required_parallel_lanes
+                .entry(lane_kind.as_prefix())
+                .or_default()
+                .push(primary),
+            (false, GuardLaneKind::Serial) => schedule.advisory_serial_jobs.push(primary),
+            (false, _) => schedule
+                .advisory_parallel_lanes
+                .entry(lane_kind.as_prefix())
+                .or_default()
+                .push(primary),
+        }
+    }
+
+    let mut ordered_schedules: Vec<(PathBuf, CwdGuardSchedule<'_>)> = schedules
+        .into_iter()
+        .map(|(cwd, mut sched)| {
+            sched.sort_lanes();
+            (cwd, sched)
+        })
+        .collect();
+    ordered_schedules.sort_by_key(|(_, sched)| (!sched.has_required_jobs(), sched.min_order_idx()));
+
+    let budget_env_override = std::env::var("TASKFLOW_GUARD_TOTAL_BUDGET_SECS").ok();
+    let total_budget = Duration::from_secs(compute_effective_turn_budget_secs(
+        base_budget_secs,
+        ordered_schedules.len(),
+        allow_elastic_budget,
+        budget_env_override.as_deref(),
+    ));
 
     let progress_state = Arc::new(Mutex::new(progress_items));
     emit_guard_progress(&progress_state, ctx.progress_tx.as_ref());
 
     // Execute per-cwd schedules concurrently across distinct directories with bounded parallelism,
-    // while strictly isolating serial fallback jobs from parallel lanes inside the same safe_cwd.
+    // prioritizing REQUIRED repos & phases ahead of ADVISORY while strictly isolating serial jobs.
     let cwd_semaphore = Arc::new(tokio::sync::Semaphore::new(
         effective_guard_max_concurrency(),
     ));
-    let cwd_futures = schedules.into_iter().map(|(cwd_key, schedule)| {
+    let heavy_semaphore = Arc::new(tokio::sync::Semaphore::new(max_heavy_concurrency.max(1)));
+    let cwd_futures = ordered_schedules.into_iter().map(|(cwd_key, schedule)| {
         let progress_state = Arc::clone(&progress_state);
         let progress_tx = ctx.progress_tx.clone();
         let cwd_semaphore = Arc::clone(&cwd_semaphore);
+        let heavy_semaphore = Arc::clone(&heavy_semaphore);
         async move {
             let _cwd_permit = cwd_semaphore.acquire_owned().await.ok();
-            let pre_fp = if !ctx.manual_run && !schedule.parallel_lanes.is_empty() {
-                compute_guard_tree_fingerprint(&cwd_key).await
-            } else {
-                None
-            };
             let mut cwd_out = Vec::new();
-            // Phase 1: run known safe parallel lanes (cargo-fmt-check, cargo, node) concurrently.
-            let parallel_futs = schedule.parallel_lanes.into_values().map(|jobs| {
-                execute_guard_lane(
-                    jobs,
+            let mut any_cancelled = false;
+
+            // Phase 1a: REQUIRED parallel lanes.
+            if !schedule.required_parallel_lanes.is_empty() {
+                let fp = if !ctx.manual_run {
+                    compute_guard_tree_fingerprint(&cwd_key).await
+                } else {
+                    None
+                };
+                let futs = schedule.required_parallel_lanes.into_values().map(|jobs| {
+                    execute_guard_lane(
+                        jobs,
+                        ctx,
+                        turn_started,
+                        total_budget,
+                        min_rule_timeout_secs,
+                        ctx.cancel_rx.clone(),
+                        Arc::clone(&progress_state),
+                        progress_tx.clone(),
+                        Arc::clone(&heavy_semaphore),
+                        fp.clone(),
+                        current_os,
+                    )
+                });
+                for (lane_res, lane_cancelled) in futures_util::future::join_all(futs).await {
+                    cwd_out.extend(lane_res);
+                    any_cancelled |= lane_cancelled;
+                }
+            }
+
+            // Phase 1b: REQUIRED serial jobs.
+            if !any_cancelled
+                && !ctx.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+                && !schedule.required_serial_jobs.is_empty()
+            {
+                let fp = if !ctx.manual_run {
+                    compute_guard_tree_fingerprint(&cwd_key).await
+                } else {
+                    None
+                };
+                let (serial_res, serial_cancelled) = execute_guard_lane(
+                    schedule.required_serial_jobs,
                     ctx,
                     turn_started,
                     total_budget,
@@ -4267,27 +5365,58 @@ pub(crate) async fn run_governance_guards_with_limits(
                     ctx.cancel_rx.clone(),
                     Arc::clone(&progress_state),
                     progress_tx.clone(),
-                    pre_fp.clone(),
+                    Arc::clone(&heavy_semaphore),
+                    fp,
                     current_os,
                 )
-            });
-            let mut any_cancelled = false;
-            for (lane_res, lane_cancelled) in futures_util::future::join_all(parallel_futs).await {
-                cwd_out.extend(lane_res);
-                any_cancelled |= lane_cancelled;
+                .await;
+                cwd_out.extend(serial_res);
+                any_cancelled |= serial_cancelled;
             }
-            // Phase 2: strictly after all parallel lanes in this safe_cwd finish, run serial jobs.
+
+            // Phase 2a: ADVISORY parallel lanes.
             if !any_cancelled
                 && !ctx.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
-                && !schedule.serial_jobs.is_empty()
+                && !schedule.advisory_parallel_lanes.is_empty()
             {
-                let serial_fp = if !ctx.manual_run {
+                let fp = if !ctx.manual_run {
+                    compute_guard_tree_fingerprint(&cwd_key).await
+                } else {
+                    None
+                };
+                let futs = schedule.advisory_parallel_lanes.into_values().map(|jobs| {
+                    execute_guard_lane(
+                        jobs,
+                        ctx,
+                        turn_started,
+                        total_budget,
+                        min_rule_timeout_secs,
+                        ctx.cancel_rx.clone(),
+                        Arc::clone(&progress_state),
+                        progress_tx.clone(),
+                        Arc::clone(&heavy_semaphore),
+                        fp.clone(),
+                        current_os,
+                    )
+                });
+                for (lane_res, lane_cancelled) in futures_util::future::join_all(futs).await {
+                    cwd_out.extend(lane_res);
+                    any_cancelled |= lane_cancelled;
+                }
+            }
+
+            // Phase 2b: ADVISORY serial jobs.
+            if !any_cancelled
+                && !ctx.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+                && !schedule.advisory_serial_jobs.is_empty()
+            {
+                let fp = if !ctx.manual_run {
                     compute_guard_tree_fingerprint(&cwd_key).await
                 } else {
                     None
                 };
                 let (serial_res, _) = execute_guard_lane(
-                    schedule.serial_jobs,
+                    schedule.advisory_serial_jobs,
                     ctx,
                     turn_started,
                     total_budget,
@@ -4295,7 +5424,8 @@ pub(crate) async fn run_governance_guards_with_limits(
                     ctx.cancel_rx.clone(),
                     progress_state,
                     progress_tx,
-                    serial_fp,
+                    heavy_semaphore,
+                    fp,
                     current_os,
                 )
                 .await;
@@ -7419,7 +8549,7 @@ members = [
             try_scope_go_module_test_with_pre_head(
                 &go_rule,
                 &repo_a,
-                &["pkg/a/a.go".into(), "README.md".into()],
+                &["pkg/a/a.go".into(), "config.yaml".into()],
                 false,
                 None
             )
@@ -8416,6 +9546,661 @@ members = [
         assert_eq!(
             lib_skip_runs[0].skip_reason,
             Some(GuardSkipReason::NoAffectedTarget)
+        );
+    }
+
+    #[tokio::test]
+    async fn strip_ansi_escape_sequences_and_default_no_color_env() {
+        let sample = "\x1b[33m344ms\x1b[2m\x1b[22m\x1b[39m 中文 \x1b]8;;https://example.com\x07link\x1b]8;;\x07 ok\x1b(B\nnext";
+        assert_eq!(
+            strip_ansi_escape_sequences(sample).as_ref(),
+            "344ms 中文 link ok\nnext"
+        );
+        // Secret spanning across ANSI SGR codes must be redacted after stripping.
+        let redactor = SecretRedactor::from_entries(&[ResolvedSecretEntry {
+            alias: "TEST_TOKEN".into(),
+            value: "sk-supersecretvalue123".into(),
+        }]);
+        let dirty_stdout = b"tok=\x1b[31msk-super\x1b[0msecretvalue123 \x1b[32mdone\x1b[39m";
+        let cleaned = format_guard_streams_tail_redacted(dirty_stdout, b"", &redactor, None);
+        assert!(
+            !cleaned.contains('\x1b'),
+            "ANSI ESC must be stripped: {cleaned:?}"
+        );
+        assert!(
+            !cleaned.contains("sk-supersecretvalue123"),
+            "secret must be redacted after ANSI strip: {cleaned:?}"
+        );
+        assert!(
+            cleaned.contains("done"),
+            "plain output preserved: {cleaned:?}"
+        );
+        // Unterminated OSC must not swallow the following newline or line.
+        assert_eq!(
+            strip_ansi_escape_sequences("\x1b]8;;unterminated\nkeep-me").as_ref(),
+            "\nkeep-me"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        #[cfg(windows)]
+        let cmd_str = "python -c \"import os; print('NC=' + os.environ.get('NO_COLOR','') + ',FC=' + os.environ.get('FORCE_COLOR',''))\"";
+        #[cfg(not(windows))]
+        let cmd_str = "python3 -c \"import os; print('NC=' + os.environ.get('NO_COLOR','') + ',FC=' + os.environ.get('FORCE_COLOR',''))\"";
+        let policy = mk_policy(vec![mk_rule(
+            "check-no-color",
+            vec![],
+            GuardCwdScope::Workspace,
+            cmd_str,
+            GuardEnforcementMode::Required,
+        )]);
+        let res = run_governance_guards(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: None,
+            process_data_store: None,
+            ws_changed_files: &["README.md".to_string()],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+            progress_tx: None,
+            repo_pre_heads: None,
+        })
+        .await;
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].status, GuardRunStatus::Passed);
+        assert!(
+            res[0].output_tail_redacted.contains("NC=1,FC=0"),
+            "expected NO_COLOR=1 and FORCE_COLOR=0 in child env, got {:?}",
+            res[0].output_tail_redacted
+        );
+    }
+
+    #[tokio::test]
+    async fn canonical_dedup_unwraps_make_go_and_node_and_reuses_primary_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let go_repo = dir.path().join("go_repo");
+        let node_repo = dir.path().join("node_repo");
+        let node_pnpm_repo = dir.path().join("node_pnpm_repo");
+        let node_placeholder = dir.path().join("node_placeholder");
+        std::fs::create_dir_all(&go_repo).unwrap();
+        std::fs::create_dir_all(&node_repo).unwrap();
+        std::fs::create_dir_all(&node_pnpm_repo).unwrap();
+        std::fs::create_dir_all(&node_placeholder).unwrap();
+
+        std::fs::write(
+            go_repo.join("Makefile"),
+            "export PATH := $(GOPATH)/bin:$(PATH)\nexport GO111MODULE=on\ntest:\n\t@echo \"Running tests...\"\n\tTMPDIR=/tmp go test -mod=vendor -count=1 ./...\n",
+        )
+        .unwrap();
+        let go_c1 = canonicalize_guard_command_for_dedup("make test", &go_repo);
+        let go_c2 =
+            canonicalize_guard_command_for_dedup("make --no-print-directory test", &go_repo);
+        assert_eq!(go_c1, go_c2);
+        if !cfg!(windows) {
+            assert_eq!(go_c1, "TMPDIR=/tmp go test -mod=vendor -count=1 ./...");
+        }
+
+        let builtin_node_test = "node -e \"const e=require('fs').existsSync,q=require('child_process').spawnSync,x=process.exit,f='./package.json',s=e(f)&&require(f).scripts||{},t=s.test&&!/no test specified/i.test(s.test),p=e('pnpm-lock.yaml')?'pnpm':e('yarn.lock')?'yarn':'npm',w=process.platform=='win32';if(t){if(p!='npm'&&q(p,['--version'],{shell:w}).status!==0){console.error('[MISSING_TOOL: '+p+']');x(1)}if(!e('node_modules'))throw'no node_modules';let r=q(p,['test'],{stdio:'inherit',shell:w});if(r.status!==0)x(r.status||1)}\"";
+        std::fs::write(
+            node_repo.join("package.json"),
+            r#"{"scripts":{"test":"vitest run","build":"vite build"}}"#,
+        )
+        .unwrap();
+        std::fs::write(node_repo.join("yarn.lock"), "").unwrap();
+        std::fs::write(
+            node_repo.join("Makefile"),
+            "PKG_RUN := $(shell command -v yarn >/dev/null 2>&1 && echo yarn || echo npm run)\nbuild: format\n\t$(PKG_RUN) build\ntest:\n\t$(PKG_RUN) test\n",
+        )
+        .unwrap();
+        assert_eq!(
+            canonicalize_guard_command_for_dedup("make test", &node_repo),
+            "__tf_node_pkg__:yarn:test"
+        );
+        assert_eq!(
+            canonicalize_guard_command_for_dedup(builtin_node_test, &node_repo),
+            "__tf_node_pkg__:yarn:test"
+        );
+        // Target with prerequisites must NOT unwrap.
+        assert_eq!(
+            canonicalize_guard_command_for_dedup("make build", &node_repo),
+            "make build"
+        );
+
+        // pnpm lockfile + command -v yarn Makefile must NOT falsely merge.
+        std::fs::write(
+            node_pnpm_repo.join("package.json"),
+            r#"{"scripts":{"test":"vitest run"}}"#,
+        )
+        .unwrap();
+        std::fs::write(node_pnpm_repo.join("pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(
+            node_pnpm_repo.join("Makefile"),
+            "PKG_RUN := $(shell command -v yarn >/dev/null 2>&1 && echo yarn || echo npm run)\ntest:\n\t$(PKG_RUN) test\n",
+        )
+        .unwrap();
+        assert_eq!(
+            canonicalize_guard_command_for_dedup(builtin_node_test, &node_pnpm_repo),
+            "__tf_node_pkg__:pnpm:test"
+        );
+        assert_eq!(
+            canonicalize_guard_command_for_dedup("make test", &node_pnpm_repo),
+            "make test"
+        );
+
+        // Placeholder "no test specified" must NOT canonicalize.
+        std::fs::write(
+            node_placeholder.join("package.json"),
+            r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
+        )
+        .unwrap();
+        assert_ne!(
+            canonicalize_guard_command_for_dedup(builtin_node_test, &node_placeholder),
+            "__tf_node_pkg__:npm:test"
+        );
+
+        // Runtime dedup: two equivalent rules (ADVISORY 120s listed first, REQUIRED 240s second)
+        // must execute once with REQUIRED as primary and ADVISORY reusing its outcome.
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let counter_path = ws.join("runs.txt");
+        let counter_str = counter_path.to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            ws.join("Makefile"),
+            format!(
+                "test:\n\t@python3 -c \"open('{counter_str}','a').write('x'+chr(10)); print('from-primary')\"\n"
+            ),
+        )
+        .unwrap();
+        let mut r_adv = mk_rule(
+            "adv-make-test",
+            vec![],
+            GuardCwdScope::Workspace,
+            "make test",
+            GuardEnforcementMode::Advisory,
+        );
+        r_adv.timeout_secs = 120;
+        let mut r_req = mk_rule(
+            "req-make-test",
+            vec![],
+            GuardCwdScope::Workspace,
+            "make --no-print-directory test",
+            GuardEnforcementMode::Required,
+        );
+        r_req.timeout_secs = 240;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let redactor = SecretRedactor::empty();
+        let res = run_governance_guards(GuardExecutionContext {
+            policy: &mk_policy(vec![r_adv, r_req]),
+            workspace_dir: &ws,
+            data_dir: None,
+            process_data_store: None,
+            ws_changed_files: &["a.txt".to_string()],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+            progress_tx: Some(tx),
+            repo_pre_heads: None,
+        })
+        .await;
+
+        assert_eq!(res.len(), 2);
+        let run_count = std::fs::read_to_string(&counter_path)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(run_count, 1, "equivalent commands must execute only once");
+        assert_eq!(res[0].rule_id, "adv-make-test");
+        assert_eq!(res[0].status, GuardRunStatus::Passed);
+        assert_eq!(res[0].duration_ms, 0);
+        assert!(
+            res[0]
+                .output_tail_redacted
+                .starts_with("[DEDUP_REUSED from=req-make-test]\n"),
+            "unexpected follower tail: {:?}",
+            res[0].output_tail_redacted
+        );
+        assert_eq!(res[1].rule_id, "req-make-test");
+        assert_eq!(res[1].status, GuardRunStatus::Passed);
+        assert!(!res[1].output_tail_redacted.contains("[DEDUP_REUSED"));
+
+        let mut last_snap = Vec::new();
+        while let Ok(snap) = rx.try_recv() {
+            last_snap = snap;
+        }
+        assert_eq!(last_snap.len(), 2);
+        assert!(
+            last_snap
+                .iter()
+                .all(|it| it.status != "PENDING" && it.status != "RUNNING")
+        );
+        assert_eq!(
+            last_snap[0].scope_note.as_deref(),
+            Some("dedup:req-make-test")
+        );
+    }
+
+    #[tokio::test]
+    async fn required_rules_schedule_before_advisory_and_timeout_distinguishes_rule_vs_budget() {
+        assert_eq!(compute_effective_turn_budget_secs(300, 1, true, None), 300);
+        assert_eq!(compute_effective_turn_budget_secs(300, 2, true, None), 390);
+        assert_eq!(compute_effective_turn_budget_secs(300, 3, true, None), 480);
+        assert_eq!(compute_effective_turn_budget_secs(300, 5, true, None), 600);
+        assert_eq!(
+            compute_effective_turn_budget_secs(300, 5, true, Some("420")),
+            420
+        );
+        assert_eq!(
+            compute_effective_turn_budget_secs(300, 5, true, Some("5")),
+            60
+        );
+        assert_eq!(
+            compute_effective_turn_budget_secs(300, 5, true, Some("9999")),
+            1800
+        );
+        assert_eq!(compute_effective_turn_budget_secs(10, 5, false, None), 10);
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let log_file = ws.join("order.log");
+        let log_str = log_file.to_string_lossy().replace('\\', "/");
+        #[cfg(windows)]
+        let py = "python";
+        #[cfg(not(windows))]
+        let py = "python3";
+        let adv_cmd = format!(
+            "{py} -c \"import time; f=open('{log_str}','a'); f.write('adv_start'+chr(10)); f.flush(); time.sleep(0.08); f.write('adv_end'+chr(10)); f.close()\""
+        );
+        let req_cmd = format!(
+            "{py} -c \"import time; f=open('{log_str}','a'); f.write('req_start'+chr(10)); f.flush(); time.sleep(0.08); f.write('req_end'+chr(10)); f.close()\""
+        );
+        let policy = mk_policy(vec![
+            mk_rule(
+                "adv-first-in-list",
+                vec![],
+                GuardCwdScope::Workspace,
+                &adv_cmd,
+                GuardEnforcementMode::Advisory,
+            ),
+            mk_rule(
+                "req-second-in-list",
+                vec![],
+                GuardCwdScope::Workspace,
+                &req_cmd,
+                GuardEnforcementMode::Required,
+            ),
+        ]);
+        let redactor = SecretRedactor::empty();
+        let res = run_governance_guards_with_limits(
+            &GuardExecutionContext {
+                policy: &policy,
+                workspace_dir: &ws,
+                data_dir: None,
+                process_data_store: None,
+                ws_changed_files: &["README.md".to_string()],
+                data_changed_files: &[],
+                changed_files_error: None,
+                secret_redactor: &redactor,
+                filter_rule_ids: None,
+                manual_run: false,
+                cancel_rx: None,
+                host_env: None,
+                progress_tx: None,
+                repo_pre_heads: None,
+            },
+            30,
+            1,
+        )
+        .await;
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].status, GuardRunStatus::Passed);
+        assert_eq!(res[1].status, GuardRunStatus::Passed);
+        let lines: Vec<String> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            lines,
+            vec!["req_start", "req_end", "adv_start", "adv_end"],
+            "REQUIRED rule must complete before ADVISORY starts"
+        );
+
+        // Rule timeout < remaining turn budget.
+        let mut r_rule_to = mk_rule(
+            "rule-timeout",
+            vec![],
+            GuardCwdScope::Workspace,
+            &format!("{py} -c \"import time; time.sleep(10)\""),
+            GuardEnforcementMode::Required,
+        );
+        r_rule_to.timeout_secs = 1;
+        let to_rule = run_governance_guards_with_limits(
+            &GuardExecutionContext {
+                policy: &mk_policy(vec![r_rule_to]),
+                workspace_dir: &ws,
+                data_dir: None,
+                process_data_store: None,
+                ws_changed_files: &["README.md".to_string()],
+                data_changed_files: &[],
+                changed_files_error: None,
+                secret_redactor: &redactor,
+                filter_rule_ids: None,
+                manual_run: false,
+                cancel_rx: None,
+                host_env: None,
+                progress_tx: None,
+                repo_pre_heads: None,
+            },
+            10,
+            1,
+        )
+        .await;
+        assert_eq!(to_rule[0].status, GuardRunStatus::TimedOut);
+        assert!(
+            to_rule[0]
+                .output_tail_redacted
+                .contains("[TIMED_OUT after 1s (rule timeout=1s)]"),
+            "unexpected rule timeout message: {:?}",
+            to_rule[0].output_tail_redacted
+        );
+
+        // Turn budget < rule timeout -> truncated by turn guard budget.
+        let mut r_budget_to = mk_rule(
+            "budget-timeout",
+            vec![],
+            GuardCwdScope::Workspace,
+            &format!("{py} -c \"import time; time.sleep(10)\""),
+            GuardEnforcementMode::Required,
+        );
+        r_budget_to.timeout_secs = 10;
+        let to_budget = run_governance_guards_with_limits(
+            &GuardExecutionContext {
+                policy: &mk_policy(vec![r_budget_to]),
+                workspace_dir: &ws,
+                data_dir: None,
+                process_data_store: None,
+                ws_changed_files: &["README.md".to_string()],
+                data_changed_files: &[],
+                changed_files_error: None,
+                secret_redactor: &redactor,
+                filter_rule_ids: None,
+                manual_run: false,
+                cancel_rx: None,
+                host_env: None,
+                progress_tx: None,
+                repo_pre_heads: None,
+            },
+            2,
+            1,
+        )
+        .await;
+        assert_eq!(to_budget[0].status, GuardRunStatus::TimedOut);
+        assert!(
+            to_budget[0]
+                .output_tail_redacted
+                .contains("truncated by turn guard budget=2s; rule timeout=10s)"),
+            "unexpected budget timeout message: {:?}",
+            to_budget[0].output_tail_redacted
+        );
+    }
+
+    #[tokio::test]
+    async fn go_scoping_ignores_non_embedded_docs_but_fails_closed_on_embed_and_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        std::fs::create_dir_all(repo.join("pkg/a")).unwrap();
+        std::fs::create_dir_all(repo.join("pkg/b")).unwrap();
+        std::fs::create_dir_all(repo.join("pkg/c")).unwrap();
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::write(repo.join("go.mod"), "module example.com/demo\n\ngo 1.22\n").unwrap();
+        std::fs::write(
+            repo.join("pkg/a/a.go"),
+            "package a\nfunc A() int { return 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("pkg/b/b.go"),
+            "package b\nfunc B() int { return 2 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("pkg/c/c.go"),
+            "package c\nfunc C() int { return 3 }\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("docs/design.md"), "# Design\n").unwrap();
+        std::fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+
+        assert!(is_safe_non_go_doc_file_for_go_scoping(
+            "docs/design.md",
+            repo
+        ));
+        assert!(is_safe_non_go_doc_file_for_go_scoping("README.md", repo));
+        assert!(!is_safe_non_go_doc_file_for_go_scoping("config.yaml", repo));
+
+        let go_available = std::process::Command::new("go")
+            .arg("version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let go_rule = EffectiveGuardRule {
+            rule_id: "go-unit".into(),
+            name: "Go unit".into(),
+            source_profile_id: "gov-go".into(),
+            source_profile_slug: "go-web".into(),
+            file_globs: vec![],
+            cwd_scope: GuardCwdScope::DataRepo,
+            repo_selector: None,
+            repo_marker_files: vec!["go.mod".into()],
+            command: "go test ./...".into(),
+            enforcement: GuardEnforcementMode::Required,
+            auto_run: true,
+            timeout_secs: 60,
+            platforms: vec![],
+            required_tools: vec![],
+        };
+        if go_available {
+            match try_scope_go_module_test_with_pre_head(
+                &go_rule,
+                repo,
+                &[
+                    "pkg/a/a.go".into(),
+                    "docs/design.md".into(),
+                    "README.md".into(),
+                ],
+                false,
+                None,
+            )
+            .await
+            {
+                CargoLibScopeDecision::Scoped { command, .. } => {
+                    assert_eq!(command, "go test ./pkg/a");
+                }
+                other => panic!("expected scoped ./pkg/a, got {other:?}"),
+            }
+            assert!(matches!(
+                try_scope_go_module_test_with_pre_head(
+                    &go_rule,
+                    repo,
+                    &["pkg/a/a.go".into(), "config.yaml".into()],
+                    false,
+                    None
+                )
+                .await,
+                CargoLibScopeDecision::FullWorkspace
+            ));
+        }
+
+        // Adding //go:embed in ancestor dir must fail closed for docs/design.md.
+        std::fs::write(
+            repo.join("embed.go"),
+            "package demo\nimport _ \"embed\"\n//go:embed docs/*.md\nvar docs string\n",
+        )
+        .unwrap();
+        assert!(!is_safe_non_go_doc_file_for_go_scoping(
+            "docs/design.md",
+            repo
+        ));
+        if go_available {
+            assert!(matches!(
+                try_scope_go_module_test_with_pre_head(
+                    &go_rule,
+                    repo,
+                    &["pkg/a/a.go".into(), "docs/design.md".into()],
+                    false,
+                    None
+                )
+                .await,
+                CargoLibScopeDecision::FullWorkspace
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn heavy_guard_classification_and_semaphore_bounds_concurrency() {
+        assert!(is_heavy_guard_command("go test ./...", "go test ./..."));
+        assert!(is_heavy_guard_command(
+            "TMPDIR=/tmp go test -mod=vendor ./...",
+            "TMPDIR=/tmp go test -mod=vendor ./..."
+        ));
+        assert!(is_heavy_guard_command(
+            "cargo test --workspace --lib",
+            "cargo test --workspace --lib"
+        ));
+        assert!(is_heavy_guard_command("make test", "make test"));
+        assert!(is_heavy_guard_command("vitest run", "vitest run"));
+        assert!(is_heavy_guard_command(
+            "node -e \"...\"",
+            "__tf_node_pkg__:yarn:test"
+        ));
+        assert!(!is_heavy_guard_command(
+            "node -e \"...\"",
+            "__tf_node_pkg__:yarn:lint"
+        ));
+        assert!(!is_heavy_guard_command("gofmt -l .", "gofmt -l ."));
+        assert!(!is_heavy_guard_command(
+            "cargo fmt --all -- --check",
+            "cargo fmt --all -- --check"
+        ));
+        assert!(!is_heavy_guard_command(
+            "node --check a.js",
+            "node --check a.js"
+        ));
+        assert!(!is_heavy_guard_command("bash -n a.sh", "bash -n a.sh"));
+
+        // Verify semaphore bounds heavy commands to 1 when max_heavy_concurrency = 1 across 2 cwds.
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let data = dir.path().join("data");
+        let r1 = data.join("r1");
+        let r2 = data.join("r2");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&r1).unwrap();
+        std::fs::create_dir_all(&r2).unwrap();
+        let log_file = dir.path().join("heavy.log");
+        let log_str = log_file.to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            r1.join("Makefile"),
+            format!(
+                "test:\n\t@python3 -c \"import time; f=open('{log_str}','a'); f.write('s1'+chr(10)); f.flush(); time.sleep(0.15); f.write('e1'+chr(10)); f.close()\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            r2.join("Makefile"),
+            format!(
+                "test:\n\t@python3 -c \"import time; f=open('{log_str}','a'); f.write('s2'+chr(10)); f.flush(); time.sleep(0.15); f.write('e2'+chr(10)); f.close()\"\n"
+            ),
+        )
+        .unwrap();
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "r1".into(),
+                    display_name: None,
+                    mount_path: "r1".into(),
+                    git_repo_url: "https://example.com/r1.git".into(),
+                    base_ref: "main".into(),
+                    work_branch: None,
+                    credential_ref: None,
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    clone_depth: None,
+                    role: DataRepoRole::Component,
+                    enabled: true,
+                },
+                DataRepoConfig {
+                    repo_id: "r2".into(),
+                    display_name: None,
+                    mount_path: "r2".into(),
+                    git_repo_url: "https://example.com/r2.git".into(),
+                    base_ref: "main".into(),
+                    work_branch: None,
+                    credential_ref: None,
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    clone_depth: None,
+                    role: DataRepoRole::Component,
+                    enabled: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let policy = mk_policy(vec![mk_rule(
+            "make-test",
+            vec![],
+            GuardCwdScope::DataRepo,
+            "make test",
+            GuardEnforcementMode::Required,
+        )]);
+        let redactor = SecretRedactor::empty();
+        let res = run_governance_guards_inner(
+            &GuardExecutionContext {
+                policy: &policy,
+                workspace_dir: &ws,
+                data_dir: Some(&data),
+                process_data_store: Some(&pds),
+                ws_changed_files: &[],
+                data_changed_files: &[
+                    (Some("r1".into()), "a.txt".into()),
+                    (Some("r2".into()), "b.txt".into()),
+                ],
+                changed_files_error: None,
+                secret_redactor: &redactor,
+                filter_rule_ids: None,
+                manual_run: false,
+                cancel_rx: None,
+                host_env: None,
+                progress_tx: None,
+                repo_pre_heads: None,
+            },
+            30,
+            1,
+            false,
+            1,
+        )
+        .await;
+        assert_eq!(res.len(), 2);
+        assert!(res.iter().all(|e| e.status == GuardRunStatus::Passed));
+        let lines: Vec<String> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(
+            lines == vec!["s1", "e1", "s2", "e2"] || lines == vec!["s2", "e2", "s1", "e1"],
+            "expected strictly non-overlapping heavy guard runs, got {lines:?}"
         );
     }
 }
