@@ -3737,6 +3737,8 @@ async fn f01_rcy_f417_migrate_quiesce_without_state_commit_and_clone_orphan_reco
         work_tmp.path(),
         &[
             "clone",
+            "-c",
+            "core.autocrlf=false",
             b.repos_dir
                 .join(format!("{ws_mig_id}.git"))
                 .to_str()
@@ -3924,6 +3926,8 @@ async fn f01_rcy_f417_migrate_quiesce_without_state_commit_and_clone_orphan_reco
         work_tmp.path(),
         &[
             "clone",
+            "-c",
+            "core.autocrlf=false",
             "-b",
             &cag_branch,
             cag_bare.to_str().unwrap(),

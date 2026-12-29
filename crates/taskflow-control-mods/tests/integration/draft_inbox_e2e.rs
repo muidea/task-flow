@@ -15958,6 +15958,8 @@ async fn e2e_formal_draft_dispatch_and_reattach_self_heal_orphan_node_quiesce_pu
                 dir.path(),
                 &[
                     "clone",
+                    "-c",
+                    "core.autocrlf=false",
                     "-b",
                     &branch,
                     bare.to_str().unwrap(),
@@ -16329,6 +16331,8 @@ async fn e2e_rcy_1792_f01_f02_f03_concurrent_age_gate_optimistic_base_and_cold_m
             dir.path(),
             &[
                 "clone",
+                "-c",
+                "core.autocrlf=false",
                 "-b",
                 clone_branch,
                 bare.to_str().unwrap(),

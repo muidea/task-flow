@@ -9255,7 +9255,7 @@ async fn get_workspace_harvest_audit(
                 base_sha: None,
                 ..Default::default()
             },
-            Duration::from_secs(3),
+            Duration::from_secs(10),
         )
         .await
         {
