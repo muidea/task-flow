@@ -15,15 +15,121 @@ permissions:
   contents: write
 
 jobs:
-  build-windows:
+  test-linux:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "taskflow-test"
+          cache-on-failure: true
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test workspace
+        run: cargo nextest run --workspace --locked --profile ci --test-threads=4
+
+      - name: Frontend JS syntax & regression tests
+        run: |
+          node --check frontend/src/api.js
+          node --check frontend/src/drafts.js
+          node --check frontend/src/app.js
+          node frontend/tests/run.mjs
+
+  test-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     runs-on: windows-latest
     env:
       CARGO_TERM_COLOR: always
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Exclude workspace and temp dirs from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP, $env:TMP, "$env:USERPROFILE\.cargo") |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            Select-Object -Unique
+          foreach ($p in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              Write-Host "Excluded from Defender: $p"
+            } catch {
+              Write-Warning "Skipping Defender exclusion for ${p}: $_"
+            }
+          }
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          fetch-depth: 0
+          components: rustfmt, clippy
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "taskflow-test"
+          cache-on-failure: true
+          save-if: ${{ matrix.shard == 1 }}
+
+      - name: Check formatting
+        if: matrix.shard == 1
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        if: matrix.shard == 1
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test workspace (shard ${{ matrix.shard }}/2)
+        run: cargo nextest run --workspace --locked --profile ci --test-threads=4 --partition hash:${{ matrix.shard }}/2
+
+      - name: Frontend JS syntax & regression tests
+        if: matrix.shard == 1
+        shell: pwsh
+        run: |
+          node --check frontend/src/api.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check frontend/src/drafts.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check frontend/src/app.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node frontend/tests/run.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  package-windows:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Exclude workspace and temp dirs from Windows Defender
         shell: pwsh
@@ -75,40 +181,12 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "taskflow-rust"
+          shared-key: "taskflow-release"
           cache-on-failure: true
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Test workspace
-        run: cargo nextest run --workspace --locked --profile ci --test-threads=3
-
-      - name: Frontend JS syntax & regression tests
-        shell: pwsh
-        run: |
-          node --check frontend/src/api.js
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check frontend/src/drafts.js
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --check frontend/src/app.js
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node frontend/tests/run.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build release binaries
         run: cargo build --workspace --release --bins --locked
@@ -135,47 +213,48 @@ jobs:
             dist/taskflow-control-windows-x86_64.exe
             dist/taskflow-agent-windows-x86_64.exe
 
-  build-linux:
+  package-linux:
     runs-on: ubuntu-latest
     env:
       CARGO_TERM_COLOR: always
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+
+      - name: Resolve and validate release metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          if [[ -z "${TAG}" ]]; then
+            echo "Release tag must not be empty." >&2
+            exit 1
+          fi
+          VERSION="$(python3 -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('Cargo.toml').read_text(encoding='utf-8'))['workspace']['package']['version'])")"
+          EXPECTED_TAG="v${VERSION}"
+          if [[ "${TAG}" != "${EXPECTED_TAG}" ]]; then
+            echo "Release tag '${TAG}' does not match Cargo.toml workspace version '${EXPECTED_TAG}'." >&2
+            exit 1
+          fi
+          NOTES_PATH="docs/releases/${TAG}.md"
+          if [[ ! -f "${NOTES_PATH}" ]]; then
+            echo "Missing release notes file '${NOTES_PATH}'." >&2
+            exit 1
+          fi
+          IS_PRERELEASE="false"
+          if [[ "${TAG}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+          echo "Validated release tag=${TAG} version=${VERSION} prerelease=${IS_PRERELEASE}"
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "taskflow-rust"
+          shared-key: "taskflow-release"
           cache-on-failure: true
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Test workspace
-        run: cargo nextest run --workspace --locked --profile ci --test-threads=4
-
-      - name: Frontend JS syntax & regression tests
-        run: |
-          node --check frontend/src/api.js
-          node --check frontend/src/drafts.js
-          node --check frontend/src/app.js
-          node frontend/tests/run.mjs
 
       - name: Build and verify Linux release bundle
         run: |
@@ -195,13 +274,11 @@ jobs:
             dist/taskflow-agent-linux-x86_64
 
   publish-release:
-    needs: [build-windows, build-linux]
+    needs: [test-linux, test-windows, package-linux, package-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Download release artifacts
         uses: actions/download-artifact@v4

@@ -6494,6 +6494,7 @@ pub(crate) async fn commit_and_maybe_dispatch_workspace_files(
                         &gl,
                         &ws,
                         Some(&branch),
+                        crate::state_ledger::ReconcileTrigger::ConcurrentWriteRetry,
                     )
                     .await
                     {
@@ -6538,6 +6539,7 @@ pub(crate) async fn commit_and_maybe_dispatch_workspace_files(
                         &gl,
                         &fresh_ws,
                         Some(&branch),
+                        crate::state_ledger::ReconcileTrigger::ConcurrentWriteRetry,
                     )
                     .await
                 {
@@ -6806,7 +6808,7 @@ pub(crate) async fn commit_context_refresh_files_and_patch_metadata(
         .git_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let mut effective_expected_base = base_commit_sha
+    let expected_base = base_commit_sha
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
@@ -6839,7 +6841,7 @@ pub(crate) async fn commit_context_refresh_files_and_patch_metadata(
             ))
             .into());
         }
-        if let Some(ref exp) = effective_expected_base
+        if let Some(ref exp) = expected_base
             && ws.head_commit_sha.as_deref() != Some(exp.as_str())
         {
             return Err(TaskFlowError::Conflict(format!(
@@ -6883,37 +6885,52 @@ pub(crate) async fn commit_context_refresh_files_and_patch_metadata(
             .await
         {
             Ok(v) => v,
-            Err(TaskFlowError::Conflict(msg))
-                if msg.contains("concurrent branch advance") && attempt + 1 < MAX_ATTEMPTS =>
-            {
-                if attempt < 2 {
+            Err(TaskFlowError::Conflict(msg)) if msg.contains("concurrent branch advance") => {
+                if attempt < 2 && attempt + 1 < MAX_ATTEMPTS {
                     tokio::time::sleep(Duration::from_millis((attempt as u64 + 1) * 50)).await;
                     continue;
                 }
-                if let Ok(Some(reconciled)) =
-                    crate::state_ledger::reconcile_orphan_builtin_git_head_if_needed(
-                        &lease,
-                        &gl,
-                        &ws,
-                        Some(&branch),
-                    )
-                    .await
+                match crate::state_ledger::reconcile_orphan_builtin_git_head_if_needed(
+                    &lease,
+                    &gl,
+                    &ws,
+                    Some(&branch),
+                    crate::state_ledger::ReconcileTrigger::ConcurrentWriteRetry,
+                )
+                .await
                 {
-                    if effective_expected_base.is_none()
-                        || effective_expected_base.as_deref() == ws.head_commit_sha.as_deref()
-                    {
-                        if effective_expected_base.is_some() {
-                            effective_expected_base = reconciled.head_commit_sha.clone();
+                    Ok(Some(reconciled)) => {
+                        if expected_base.is_some() {
+                            return Err(TaskFlowError::Conflict(format!(
+                                "workspace '{}' reconciled stale head {:?} -> {:?} from BuiltinGit; reload and retry",
+                                ws.workspace_id, ws.head_commit_sha, reconciled.head_commit_sha
+                            ))
+                            .into());
                         }
-                        continue;
+                        if attempt + 1 < MAX_ATTEMPTS {
+                            continue;
+                        }
+                        return Err(TaskFlowError::Conflict(msg).into());
                     }
-                    return Err(TaskFlowError::Conflict(format!(
-                        "workspace '{}' reconciled stale head {:?} -> {:?} from BuiltinGit; reload and retry",
-                        ws.workspace_id, ws.head_commit_sha, reconciled.head_commit_sha
-                    ))
-                    .into());
+                    Ok(None) => {
+                        if expected_base.is_none() && attempt + 1 < MAX_ATTEMPTS {
+                            tokio::time::sleep(Duration::from_millis(
+                                ((attempt as u64 + 1) * 50).min(300),
+                            ))
+                            .await;
+                            continue;
+                        }
+                        return Err(TaskFlowError::Conflict(msg).into());
+                    }
+                    Err(rec_err) => {
+                        tracing::warn!(
+                            workspace_id = %ws.workspace_id,
+                            error = %rec_err,
+                            "orphan BuiltinGit reconcile check failed during context refresh file commit"
+                        );
+                        return Err(TaskFlowError::Conflict(msg).into());
+                    }
                 }
-                return Err(TaskFlowError::Conflict(msg).into());
             }
             Err(err) => return Err(err.into()),
         };

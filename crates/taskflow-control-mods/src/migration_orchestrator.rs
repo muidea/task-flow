@@ -509,7 +509,7 @@ async fn run_migration_workflow(
     let Ok(lease) = repo_handle.acquire() else {
         return;
     };
-    let Ok(ws_before) = lease.get_workspace(&order.workspace_id).await else {
+    let Ok(mut ws_before) = lease.get_workspace(&order.workspace_id).await else {
         let _ = lease
             .update_migration_phase(
                 &order.order_id,
@@ -524,6 +524,56 @@ async fn run_migration_workflow(
     };
     let prev_status = ws_before.status;
     let is_cold = force_takeover || order.migration_mode == MigrationMode::ColdTakeover;
+
+    let skips_source_quiesce = match order.action_type {
+        MigrationActionType::Dispatch => true,
+        MigrationActionType::Migrate | MigrationActionType::Unbind => {
+            if is_cold {
+                true
+            } else if let Some(ref src_id) = order.source_node_id {
+                let has_runtime = !matches!(
+                    prev_status,
+                    WorkspaceStatus::Unbound | WorkspaceStatus::Completed | WorkspaceStatus::Paused
+                );
+                if !has_runtime {
+                    true
+                } else {
+                    match lease.get_node(src_id).await {
+                        Ok(src_node) => {
+                            let ep = src_node.node.endpoint.trim();
+                            taskflow_proto::is_sim_endpoint(ep)
+                                || src_node.node.health_status == NodeHealthStatus::Unreachable
+                        }
+                        Err(_) => true,
+                    }
+                }
+            } else {
+                true
+            }
+        }
+    };
+    if skips_source_quiesce && let Ok(gl) = git_handle.acquire() {
+        match crate::state_ledger::reconcile_orphan_builtin_git_head_if_needed(
+            &lease,
+            &gl,
+            &ws_before,
+            None,
+            crate::state_ledger::ReconcileTrigger::ReattachOrOffline,
+        )
+        .await
+        {
+            Ok(Some(reconciled)) => ws_before = reconciled,
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %ws_before.workspace_id,
+                    order_id = %order.order_id,
+                    error = %err,
+                    "orphan BuiltinGit head reconcile failed before migration; continuing with current ledger"
+                );
+            }
+        }
+    }
 
     // Phase 1: PRE_FETCHING (uninterrupted source)
     if order.action_type == MigrationActionType::Migrate && !is_cold {

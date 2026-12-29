@@ -734,6 +734,29 @@ impl PortabilityCoordinator {
             }
             ws = lease.get_workspace(ws_id).await?;
         }
+        if (!node_quiesced || agent_quiesce_unloaded)
+            && let Ok(gl) = self.git_handle.acquire()
+        {
+            match crate::state_ledger::reconcile_orphan_builtin_git_head_if_needed(
+                lease,
+                &gl,
+                &ws,
+                None,
+                crate::state_ledger::ReconcileTrigger::ReattachOrOffline,
+            )
+            .await
+            {
+                Ok(Some(reconciled)) => ws = reconciled,
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        workspace_id = %ws.workspace_id,
+                        error = %err,
+                        "orphan BuiltinGit head reconcile failed before portability export; continuing with current ledger"
+                    );
+                }
+            }
+        }
         self.enforce_migrate_pds_gate(lease, &ws, agent_quiesce_unloaded)
             .await?;
         ws = lease.get_workspace(ws_id).await?;

@@ -663,6 +663,7 @@ impl StateLedgerHandler {
                     &gl,
                     &ws,
                     Some(&target_branch),
+                    ReconcileTrigger::ReattachOrOffline,
                 )
                 .await
                 {
@@ -5714,12 +5715,21 @@ async fn persist_activate_workspace_response(
 /// Lazily re-attaches a hosted workspace onto its assigned online agent without starting or
 /// dispatching any task item, so live console SSE streams recover transparently after an agent
 /// restart discarded warm reattach (for example due to a git HEAD mismatch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReconcileTrigger {
+    ReattachOrOffline,
+    ConcurrentWriteRetry,
+}
+
+const CONCURRENT_RECONCILE_MIN_COMMIT_AGE_SECS: i64 = 10;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn reconcile_orphan_builtin_git_head_if_needed(
     lease: &TaskFlowRepo,
     git: &BuiltinGitService,
     ws: &taskflow_proto::Workspace,
     branch_override: Option<&str>,
+    trigger: ReconcileTrigger,
 ) -> TaskFlowResult<Option<taskflow_proto::Workspace>> {
     let GitRepoSource::BuiltinManaged { ref base_ref } = ws.git_source else {
         return Ok(None);
@@ -5753,6 +5763,32 @@ pub(crate) async fn reconcile_orphan_builtin_git_head_if_needed(
     else {
         return Ok(None);
     };
+    if trigger == ReconcileTrigger::ConcurrentWriteRetry {
+        let commit_age_secs = cand
+            .commit_timestamp_unix
+            .map(|ts| chrono::Utc::now().timestamp().saturating_sub(ts))
+            .unwrap_or(0);
+        if (matches!(
+            ws.status,
+            WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
+        ) || matches!(
+            cand.commit_reason,
+            CommitReason::TaskOutcome | CommitReason::IdleSuspend
+        )) && commit_age_secs < CONCURRENT_RECONCILE_MIN_COMMIT_AGE_SECS
+        {
+            tracing::debug!(
+                workspace_id = %ws.workspace_id,
+                branch = %cand.git_branch,
+                status = ?ws.status,
+                commit_sha = %cand.commit_sha,
+                commit_reason = %cand.commit_reason.as_str(),
+                commit_age_secs,
+                min_age_secs = CONCURRENT_RECONCILE_MIN_COMMIT_AGE_SECS,
+                "deferring orphan BuiltinGit reconcile while Agent POST /states may still be in flight"
+            );
+            return Ok(None);
+        }
+    }
     match lease
         .reconcile_orphan_builtin_git_head(
             &ws.workspace_id,
@@ -5867,7 +5903,15 @@ async fn reattach_workspace_idle_on_agent(
     if let Some(gh) = git_handle
         && let Ok(gl) = gh.acquire()
     {
-        match reconcile_orphan_builtin_git_head_if_needed(&lease, &gl, &ws, None).await {
+        match reconcile_orphan_builtin_git_head_if_needed(
+            &lease,
+            &gl,
+            &ws,
+            None,
+            ReconcileTrigger::ReattachOrOffline,
+        )
+        .await
+        {
             Ok(Some(reconciled)) => ws = reconciled,
             Ok(None) => {}
             Err(err) => {
@@ -6047,7 +6091,15 @@ async fn reactivate_fenced_workspace_with_rollback(
     if let Some(gh) = git_handle
         && let Ok(gl) = gh.acquire()
     {
-        match reconcile_orphan_builtin_git_head_if_needed(&lease, &gl, &ws, None).await {
+        match reconcile_orphan_builtin_git_head_if_needed(
+            &lease,
+            &gl,
+            &ws,
+            None,
+            ReconcileTrigger::ReattachOrOffline,
+        )
+        .await
+        {
             Ok(Some(reconciled)) => ws = reconciled,
             Ok(None) => {}
             Err(err) => {

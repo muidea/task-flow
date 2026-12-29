@@ -74,6 +74,7 @@ pub struct OrphanBranchHeadCandidate {
     pub context_digest_sha256: String,
     pub commit_reason: CommitReason,
     pub commits_ahead: u32,
+    pub commit_timestamp_unix: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -3361,6 +3362,28 @@ impl BuiltinGitService {
         false
     }
 
+    fn parse_commit_committer_timestamp(commit_raw: &[u8]) -> Option<i64> {
+        let text = String::from_utf8_lossy(commit_raw);
+        let mut committer_ts = None;
+        let mut author_ts = None;
+        let parse_line = |rest: &str| -> Option<i64> {
+            let mut parts = rest.split_whitespace().rev();
+            let _tz = parts.next()?;
+            parts.next()?.parse::<i64>().ok()
+        };
+        for line in text.lines() {
+            if line.is_empty() {
+                break;
+            }
+            if let Some(rest) = line.strip_prefix("committer ") {
+                committer_ts = parse_line(rest);
+            } else if let Some(rest) = line.strip_prefix("author ") {
+                author_ts = parse_line(rest);
+            }
+        }
+        committer_ts.or(author_ts)
+    }
+
     fn infer_commit_reason_from_message(commit_raw: &[u8]) -> CommitReason {
         let text = String::from_utf8_lossy(commit_raw);
         let body = text
@@ -3451,6 +3474,7 @@ impl BuiltinGitService {
             }
             let tree_oid = Self::commit_tree_oid(&repo, &cur_head)?;
             let commit_reason = Self::infer_commit_reason_from_message(&raw_commit);
+            let commit_timestamp_unix = Self::parse_commit_committer_timestamp(&raw_commit);
             let mut files = BTreeMap::new();
             let mut modes = BTreeMap::new();
             Self::collect_tree_entries(&repo, &tree_oid, "", &mut files, &mut modes)?;
@@ -3477,6 +3501,7 @@ impl BuiltinGitService {
                 context_digest_sha256,
                 commit_reason,
                 commits_ahead,
+                commit_timestamp_unix,
             }))
         })
         .await
@@ -8112,17 +8137,27 @@ mod tests {
                 .is_none()
         );
 
-        // Strict descendant with NODE_QUIESCE message -> Some(candidate) with matching digest.
+        // Strict descendant with NODE_QUIESCE message -> Some(candidate) with matching digest & timestamp.
+        let expected_ts: i64 = 1_767_012_345;
+        let expected_date = format!("{expected_ts} +0000");
         fs::write(work.join("notes.md"), "v2\n").unwrap();
         write_ctx(&work, "WS-ORPH", 1, 2);
         run(&work, &["add", "-A"]);
-        run(
-            &work,
-            &[
+        let out_commit = Command::new("git")
+            .args([
                 "commit",
                 "-m",
                 "checkpoint(NODE_QUIESCE): ws=WS-ORPH epoch=1 rev=2",
-            ],
+            ])
+            .env("GIT_AUTHOR_DATE", &expected_date)
+            .env("GIT_COMMITTER_DATE", &expected_date)
+            .current_dir(&work)
+            .output()
+            .unwrap();
+        assert!(
+            out_commit.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&out_commit.stderr)
         );
         let rev2_sha = run(&work, &["rev-parse", "HEAD"]);
         run(
@@ -8145,6 +8180,7 @@ mod tests {
         assert_eq!(cand.commit_reason, CommitReason::NodeQuiesce);
         assert_eq!(cand.commits_ahead, 1);
         assert_eq!(cand.context_digest_sha256.len(), 64);
+        assert_eq!(cand.commit_timestamp_unix, Some(expected_ts));
 
         // Epoch mismatch -> None.
         assert!(

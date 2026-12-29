@@ -555,6 +555,7 @@ async fn purge_ephemeral_session_offline_in_builtin_git(
                             gl,
                             &ws_cur,
                             Some(&target_branch),
+                            crate::state_ledger::ReconcileTrigger::ConcurrentWriteRetry,
                         )
                         .await,
                         Ok(Some(_))
@@ -1741,6 +1742,7 @@ pub(crate) async fn commit_and_sync_workspace_ops_best_effort(
                             &gl,
                             &ws,
                             Some(&branch),
+                            crate::state_ledger::ReconcileTrigger::ConcurrentWriteRetry,
                         )
                         .await,
                         Ok(Some(_))

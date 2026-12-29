@@ -12,7 +12,7 @@ SHA_FILE="${TARBALL}.sha256"
 
 echo "[1/5] Building release binaries (taskflow-control, taskflow-agent)..."
 cd "${REPO_ROOT}"
-cargo build --release --bins
+cargo build --workspace --release --bins --locked
 
 echo "[2/5] Preparing staging directory: ${PKG_DIR}"
 rm -rf "${PKG_DIR}" "${TARBALL}" "${SHA_FILE}"

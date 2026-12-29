@@ -10295,14 +10295,36 @@ impl TaskFlowRepo {
                 "workspace {workspace_id} instance_token mismatch at epoch {current_epoch}"
             )));
         }
-        if req.context_revision < current_rev {
+        let existing_reconciled_state_id: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT state_id
+            FROM authoritative_workspace_states
+            WHERE workspace_id = ?
+              AND epoch = ?
+              AND context_revision = ?
+              AND committed_by_node = 'control-reconcile'
+              AND LOWER(git_commit_sha) = LOWER(?)
+            LIMIT 1
+            "#,
+        )
+        .bind(workspace_id)
+        .bind(req.epoch)
+        .bind(req.context_revision)
+        .bind(&req.git_commit_sha)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        if existing_reconciled_state_id.is_none() && req.context_revision < current_rev {
             return Err(TaskFlowError::Conflict(format!(
                 "context_revision {} regresses behind current revision {}",
                 req.context_revision, current_rev
             )));
         }
 
-        let state_id = Uuid::new_v4().to_string();
+        let state_id = existing_reconciled_state_id
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
         let now = now_utc_str();
         let cursor_json =
             serde_json::to_string(&req.active_item_cursor).unwrap_or_else(|_| "{}".into());
@@ -10447,45 +10469,83 @@ impl TaskFlowRepo {
             .then(|| serde_json::to_string(&purged_paths_normalized).ok())
             .flatten();
 
-        let insert_res = sqlx::query(
-            r#"
-            INSERT INTO authoritative_workspace_states (
-                state_id, workspace_id, parent_state_id, epoch, context_revision,
-                git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
-                trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
-                purged_ephemeral_paths_json, committed_by_node, commit_reason,
-                data_repo_branch, data_repo_commit_sha,
-                data_repos_snapshot_json, committed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(&state_id)
-        .bind(workspace_id)
-        .bind(&head_state_id)
-        .bind(req.epoch)
-        .bind(req.context_revision)
-        .bind(&req.git_branch)
-        .bind(&req.git_commit_sha)
-        .bind(&req.context_digest_sha256)
-        .bind(&req.trigger_task_id)
-        .bind(&req.trigger_item_id)
-        .bind(&cursor_json)
-        .bind(req.purged_ephemeral_count)
-        .bind(&purged_paths_json)
-        .bind(&committed_by)
-        .bind(req.commit_reason.as_str())
-        .bind(&eff_data_branch)
-        .bind(&eff_data_sha)
-        .bind(&eff_snapshot_json)
-        .bind(&now)
-        .execute(&mut *tx)
-        .await;
+        if existing_reconciled_state_id.is_some() {
+            let upgraded_committed_by = committed_by
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "control-reconcile")
+                .unwrap_or("agent");
+            sqlx::query(
+                r#"
+                UPDATE authoritative_workspace_states
+                SET trigger_task_id = ?,
+                    trigger_item_id = ?,
+                    active_item_cursor_json = ?,
+                    purged_ephemeral_count = ?,
+                    purged_ephemeral_paths_json = ?,
+                    committed_by_node = ?,
+                    commit_reason = ?,
+                    data_repo_branch = COALESCE(?, data_repo_branch),
+                    data_repo_commit_sha = COALESCE(?, data_repo_commit_sha),
+                    data_repos_snapshot_json = COALESCE(?, data_repos_snapshot_json)
+                WHERE state_id = ?
+                "#,
+            )
+            .bind(&req.trigger_task_id)
+            .bind(&req.trigger_item_id)
+            .bind(&cursor_json)
+            .bind(req.purged_ephemeral_count)
+            .bind(&purged_paths_json)
+            .bind(upgraded_committed_by)
+            .bind(req.commit_reason.as_str())
+            .bind(&eff_data_branch)
+            .bind(&eff_data_sha)
+            .bind(&eff_snapshot_json)
+            .bind(&state_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        } else {
+            let insert_res = sqlx::query(
+                r#"
+                INSERT INTO authoritative_workspace_states (
+                    state_id, workspace_id, parent_state_id, epoch, context_revision,
+                    git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
+                    trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
+                    purged_ephemeral_paths_json, committed_by_node, commit_reason,
+                    data_repo_branch, data_repo_commit_sha,
+                    data_repos_snapshot_json, committed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&state_id)
+            .bind(workspace_id)
+            .bind(&head_state_id)
+            .bind(req.epoch)
+            .bind(req.context_revision)
+            .bind(&req.git_branch)
+            .bind(&req.git_commit_sha)
+            .bind(&req.context_digest_sha256)
+            .bind(&req.trigger_task_id)
+            .bind(&req.trigger_item_id)
+            .bind(&cursor_json)
+            .bind(req.purged_ephemeral_count)
+            .bind(&purged_paths_json)
+            .bind(&committed_by)
+            .bind(req.commit_reason.as_str())
+            .bind(&eff_data_branch)
+            .bind(&eff_data_sha)
+            .bind(&eff_snapshot_json)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await;
 
-        if let Err(e) = insert_res {
-            return Err(TaskFlowError::Conflict(format!(
-                "duplicate or invalid state commit for ({workspace_id}, epoch={}, rev={}): {e}",
-                req.epoch, req.context_revision
-            )));
+            if let Err(e) = insert_res {
+                return Err(TaskFlowError::Conflict(format!(
+                    "duplicate or invalid state commit for ({workspace_id}, epoch={}, rev={}): {e}",
+                    req.epoch, req.context_revision
+                )));
+            }
         }
 
         let mut trigger_item_cur_status: Option<TaskItemStatus> = None;
@@ -10834,48 +10894,85 @@ impl TaskFlowRepo {
             || req
                 .item_status
                 .is_some_and(|s| s.is_terminal() || s == TaskItemStatus::SessionIdle);
-        sqlx::query(
-            r#"
-            UPDATE workspaces
-            SET head_state_id = ?,
-                head_commit_sha = ?,
-                node_synced_commit_sha = ?,
-                context_digest_sha256 = ?,
-                context_revision = ?,
-                data_repo_branch = COALESCE(?, data_repo_branch),
-                data_repo_head_sha = COALESCE(?, data_repo_head_sha),
-                data_repo_dirty_count = COALESCE(?, data_repo_dirty_count),
-                data_repos_state_json = COALESCE(?, data_repos_state_json),
-                active_task_id = COALESCE(?, active_task_id),
-                active_item_id = COALESCE(?, active_item_id),
-                runtime_seq = CASE WHEN ? > runtime_seq THEN ? ELSE runtime_seq END,
-                last_harvest_audit_json = CASE WHEN ? THEN NULL ELSE last_harvest_audit_json END,
-                last_harvest_audited_at = CASE WHEN ? THEN NULL ELSE last_harvest_audited_at END,
-                updated_at = ?,
-                version = version + 1
-            WHERE workspace_id = ?
-            "#,
-        )
-        .bind(&state_id)
-        .bind(&req.git_commit_sha)
-        .bind(&req.git_commit_sha)
-        .bind(&req.context_digest_sha256)
-        .bind(req.context_revision)
-        .bind(&req.data_repo_branch)
-        .bind(&req.data_repo_commit_sha)
-        .bind(next_data_repo_dirty_count)
-        .bind(&next_data_repos_state_json)
-        .bind(active_task_bind)
-        .bind(active_item_bind)
-        .bind(commit_seq_bind)
-        .bind(commit_seq_bind)
-        .bind(invalidate_audit)
-        .bind(invalidate_audit)
-        .bind(&now)
-        .bind(workspace_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        if req.context_revision >= current_rev {
+            sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET head_state_id = ?,
+                    head_commit_sha = ?,
+                    node_synced_commit_sha = ?,
+                    context_digest_sha256 = ?,
+                    context_revision = ?,
+                    data_repo_branch = COALESCE(?, data_repo_branch),
+                    data_repo_head_sha = COALESCE(?, data_repo_head_sha),
+                    data_repo_dirty_count = COALESCE(?, data_repo_dirty_count),
+                    data_repos_state_json = COALESCE(?, data_repos_state_json),
+                    active_task_id = COALESCE(?, active_task_id),
+                    active_item_id = COALESCE(?, active_item_id),
+                    runtime_seq = CASE WHEN ? > runtime_seq THEN ? ELSE runtime_seq END,
+                    last_harvest_audit_json = CASE WHEN ? THEN NULL ELSE last_harvest_audit_json END,
+                    last_harvest_audited_at = CASE WHEN ? THEN NULL ELSE last_harvest_audited_at END,
+                    updated_at = ?,
+                    version = version + 1
+                WHERE workspace_id = ?
+                "#,
+            )
+            .bind(&state_id)
+            .bind(&req.git_commit_sha)
+            .bind(&req.git_commit_sha)
+            .bind(&req.context_digest_sha256)
+            .bind(req.context_revision)
+            .bind(&req.data_repo_branch)
+            .bind(&req.data_repo_commit_sha)
+            .bind(next_data_repo_dirty_count)
+            .bind(&next_data_repos_state_json)
+            .bind(active_task_bind)
+            .bind(active_item_bind)
+            .bind(commit_seq_bind)
+            .bind(commit_seq_bind)
+            .bind(invalidate_audit)
+            .bind(invalidate_audit)
+            .bind(&now)
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        } else {
+            // Upgrading a `control-reconcile` placeholder row after a newer Control commit landed:
+            // keep head pointers at the newer revision while still persisting telemetry/settlement.
+            sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET data_repo_branch = COALESCE(?, data_repo_branch),
+                    data_repo_head_sha = COALESCE(?, data_repo_head_sha),
+                    data_repo_dirty_count = COALESCE(?, data_repo_dirty_count),
+                    data_repos_state_json = COALESCE(?, data_repos_state_json),
+                    active_task_id = COALESCE(?, active_task_id),
+                    active_item_id = COALESCE(?, active_item_id),
+                    runtime_seq = CASE WHEN ? > runtime_seq THEN ? ELSE runtime_seq END,
+                    last_harvest_audit_json = CASE WHEN ? THEN NULL ELSE last_harvest_audit_json END,
+                    last_harvest_audited_at = CASE WHEN ? THEN NULL ELSE last_harvest_audited_at END,
+                    updated_at = ?,
+                    version = version + 1
+                WHERE workspace_id = ?
+                "#,
+            )
+            .bind(&req.data_repo_branch)
+            .bind(&req.data_repo_commit_sha)
+            .bind(next_data_repo_dirty_count)
+            .bind(&next_data_repos_state_json)
+            .bind(active_task_bind)
+            .bind(active_item_bind)
+            .bind(commit_seq_bind)
+            .bind(commit_seq_bind)
+            .bind(invalidate_audit)
+            .bind(invalidate_audit)
+            .bind(&now)
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
 
         let triggered_on_demand_pty = if let Some(ref item_id) = req.trigger_item_id {
             Self::is_item_on_demand_pty_tx(&mut tx, workspace_id, item_id).await?

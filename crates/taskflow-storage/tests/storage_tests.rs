@@ -32058,3 +32058,340 @@ async fn reconcile_orphan_builtin_git_head_advances_ledger_idempotently_and_enfo
         taskflow_proto::TaskFlowError::MigrationInProgress(_)
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_authoritative_state_upgrades_control_reconcile_placeholder_without_regressing_head()
+{
+    let tmp = TempDirGuard::new("taskflow_upgrade_reconcile_placeholder");
+    let db_path = tmp.path().join("upgrade_placeholder.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-rec".into()),
+        name: "Reconcile Node".into(),
+        endpoint: "http://127.0.0.1:9091".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                workspace_id: Some("WS-UPG-PH".into()),
+                name: "Upgrade Placeholder WS".into(),
+                owner_group: "default".into(),
+                common_goal: "Verify placeholder upgrade".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: Some("WS-UPG-PH".into()),
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                governance_bindings: vec![],
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-rec".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_act, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-rec"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    let tok = ws_act.instance_token.clone().unwrap();
+    let sha1 = "1".repeat(40);
+    let sha2 = "2".repeat(40);
+    let sha3 = "3".repeat(40);
+    let sha4 = "4".repeat(40);
+    let dig = "a".repeat(64);
+    let dig2 = "b".repeat(64);
+    let dig3 = "c".repeat(64);
+    let dig4 = "d".repeat(64);
+
+    // Seed rev=1 as baseline.
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws_act.current_epoch,
+            context_revision: 1,
+            instance_token: tok.clone(),
+            git_branch: "ws/WS-UPG-PH/epoch-1".into(),
+            git_commit_sha: sha1.clone(),
+            context_digest_sha256: dig.clone(),
+            trigger_task_id: None,
+            trigger_item_id: None,
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: Some("n-rec".into()),
+            commit_reason: CommitReason::Init,
+            item_status: None,
+            item_progress_pct: None,
+            structured_outcome: None,
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: 1,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: vec![],
+            turn_telemetry: None,
+            diagnostic_snapshot: None,
+            data_repo_export_snapshots: vec![],
+        },
+    )
+    .await
+    .unwrap();
+
+    // Case A: req.context_revision == current_rev upgrades control-reconcile placeholder in place
+    // and rejects a subsequent duplicate replay.
+    let (task_a, item_a, _) = repo
+        .ensure_session_turn_item(
+            &ws.workspace_id,
+            "chat-a",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "Task A",
+        )
+        .await
+        .unwrap();
+    repo.reconcile_orphan_builtin_git_head(
+        &ws.workspace_id,
+        ws_act.current_epoch,
+        Some(&sha1),
+        2,
+        "ws/WS-UPG-PH/epoch-1",
+        &sha2,
+        &dig2,
+        CommitReason::NodeQuiesce,
+    )
+    .await
+    .unwrap();
+
+    let (st_a, applied_a) = repo
+        .commit_authoritative_state_with_item_applied(
+            &ws.workspace_id,
+            CommitWorkspaceStateRequest {
+                epoch: ws_act.current_epoch,
+                context_revision: 2,
+                instance_token: tok.clone(),
+                git_branch: "ws/WS-UPG-PH/epoch-1".into(),
+                git_commit_sha: sha2.clone(),
+                context_digest_sha256: dig2.clone(),
+                trigger_task_id: Some(task_a.task_id.clone()),
+                trigger_item_id: Some(item_a.item_id.clone()),
+                active_item_cursor: json!({ "done": true }),
+                purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
+                committed_by_node: Some("n-rec".into()),
+                commit_reason: CommitReason::TaskOutcome,
+                item_status: Some(TaskItemStatus::Completed),
+                item_progress_pct: Some(100),
+                structured_outcome: Some(json!({ "summary": "case A settled" })),
+                guard_runs: vec![],
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                runtime_seq: 2,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: vec![],
+                turn_telemetry: None,
+                diagnostic_snapshot: None,
+                data_repo_export_snapshots: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(applied_a);
+    assert_eq!(st_a.committed_by_node.as_deref(), Some("n-rec"));
+    assert_eq!(st_a.commit_reason, "TASK_OUTCOME");
+    let item_a_after = repo.get_task_item(&item_a.item_id).await.unwrap();
+    assert_eq!(item_a_after.status, TaskItemStatus::Completed);
+    assert_eq!(
+        item_a_after.structured_outcome.unwrap()["summary"],
+        json!("case A settled")
+    );
+
+    let dup_err = repo
+        .commit_authoritative_state_with_item_applied(
+            &ws.workspace_id,
+            CommitWorkspaceStateRequest {
+                epoch: ws_act.current_epoch,
+                context_revision: 2,
+                instance_token: tok.clone(),
+                git_branch: "ws/WS-UPG-PH/epoch-1".into(),
+                git_commit_sha: sha2.clone(),
+                context_digest_sha256: dig2.clone(),
+                trigger_task_id: Some(task_a.task_id),
+                trigger_item_id: Some(item_a.item_id),
+                active_item_cursor: json!({}),
+                purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
+                committed_by_node: Some("n-rec".into()),
+                commit_reason: CommitReason::TaskOutcome,
+                item_status: Some(TaskItemStatus::Completed),
+                item_progress_pct: Some(100),
+                structured_outcome: None,
+                guard_runs: vec![],
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                runtime_seq: 2,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: vec![],
+                turn_telemetry: None,
+                diagnostic_snapshot: None,
+                data_repo_export_snapshots: vec![],
+            },
+        )
+        .await
+        .expect_err("duplicate replay after placeholder upgrade must fail with Conflict");
+    assert!(matches!(
+        dup_err,
+        taskflow_proto::TaskFlowError::Conflict(_)
+    ));
+
+    // Case B: req.context_revision < current_rev (newer Control handover commit rev=4 landed on
+    // top of reconciled rev=3) settles item outcome without regressing workspace head pointers.
+    let (task_b, item_b, _) = repo
+        .ensure_session_turn_item(
+            &ws.workspace_id,
+            "chat-b",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "Task B",
+        )
+        .await
+        .unwrap();
+    repo.reconcile_orphan_builtin_git_head(
+        &ws.workspace_id,
+        ws_act.current_epoch,
+        Some(&sha2),
+        3,
+        "ws/WS-UPG-PH/epoch-1",
+        &sha3,
+        &dig3,
+        CommitReason::NodeQuiesce,
+    )
+    .await
+    .unwrap();
+    let ws_rev4 = repo
+        .record_workspace_file_commit(
+            &ws.workspace_id,
+            ws_act.current_epoch,
+            Some(&sha3),
+            4,
+            "ws/WS-UPG-PH/epoch-1",
+            &sha4,
+            &dig4,
+            CommitReason::ManualEdit,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_rev4.context_revision, 4);
+
+    let (st_b, applied_b) = repo
+        .commit_authoritative_state_with_item_applied(
+            &ws.workspace_id,
+            CommitWorkspaceStateRequest {
+                epoch: ws_act.current_epoch,
+                context_revision: 3,
+                instance_token: tok,
+                git_branch: "ws/WS-UPG-PH/epoch-1".into(),
+                git_commit_sha: sha3.clone(),
+                context_digest_sha256: dig3.clone(),
+                trigger_task_id: Some(task_b.task_id),
+                trigger_item_id: Some(item_b.item_id.clone()),
+                active_item_cursor: json!({ "late": true }),
+                purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
+                committed_by_node: Some("n-rec".into()),
+                commit_reason: CommitReason::TaskOutcome,
+                item_status: Some(TaskItemStatus::Completed),
+                item_progress_pct: Some(100),
+                structured_outcome: Some(json!({ "summary": "case B late settled" })),
+                guard_runs: vec![],
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                runtime_seq: 3,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: vec![],
+                turn_telemetry: None,
+                diagnostic_snapshot: None,
+                data_repo_export_snapshots: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(applied_b);
+    assert_eq!(st_b.committed_by_node.as_deref(), Some("n-rec"));
+    assert_eq!(st_b.commit_reason, "TASK_OUTCOME");
+    let item_b_after = repo.get_task_item(&item_b.item_id).await.unwrap();
+    assert_eq!(item_b_after.status, TaskItemStatus::Completed);
+    assert_eq!(
+        item_b_after.structured_outcome.unwrap()["summary"],
+        json!("case B late settled")
+    );
+    let ws_final = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(
+        ws_final.head_state_id, ws_rev4.head_state_id,
+        "late rev=3 placeholder upgrade must never regress head_state_id from rev=4"
+    );
+    assert_eq!(ws_final.head_commit_sha.as_deref(), Some(sha4.as_str()));
+    assert_eq!(ws_final.context_revision, 4);
+}
