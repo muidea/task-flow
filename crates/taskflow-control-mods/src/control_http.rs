@@ -18714,7 +18714,9 @@ async fn post_run_workspace_guards(
             node_id,
             &url_path,
             &agent_req,
-            Some(Duration::from_secs(330)),
+            Some(Duration::from_secs(
+                taskflow_proto::GUARD_MANUAL_RUN_RPC_TIMEOUT_SECS,
+            )),
         )
         .await
         .map_err(|e| e.into_taskflow_error("agent guards/run request failed"))?;

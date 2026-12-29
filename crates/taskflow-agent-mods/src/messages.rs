@@ -44,7 +44,10 @@ pub struct WorkspaceSyncDataRepoConfigMsg(pub SyncDataRepoConfigRequest);
 pub struct WorkspaceSyncMetadataMsg(pub SyncWorkspaceMetadataRequest);
 
 #[derive(Debug, Clone)]
-pub struct WorkspaceRunGuardsMsg(pub RunWorkspaceGuardsRequest);
+pub struct WorkspaceRunGuardsMsg {
+    pub req: RunWorkspaceGuardsRequest,
+    pub cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+}
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceGitStatusObservedMsg {

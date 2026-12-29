@@ -2063,7 +2063,8 @@ impl SerialHandler for SessionSupervisorHandler {
                     Some(&self.activating_workspaces),
                     &git_lease,
                     &self.config,
-                    &msg.0,
+                    &msg.req,
+                    msg.cancel_rx.clone(),
                 )
                 .await;
                 reply_result(res)
@@ -3897,6 +3898,7 @@ async fn handle_run_workspace_guards(
     git_lease: &GitWorkspaceService,
     config: &SessionSupervisorConfig,
     req: &RunWorkspaceGuardsRequest,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> TaskFlowResult<RunWorkspaceGuardsResponse> {
     let rt = resolve_hosted_workspace_or_activating(
         workspaces,
@@ -4005,6 +4007,35 @@ async fn handle_run_workspace_guards(
     let changed_files: Vec<String> = changed_set.into_iter().collect();
 
     let filter_ids = (!req.rule_ids.is_empty()).then_some(req.rule_ids.as_slice());
+    let (local_cancel_tx, local_cancel_rx) = tokio::sync::watch::channel(false);
+    struct LocalCancelGuard(Option<tokio::sync::watch::Sender<bool>>);
+    impl Drop for LocalCancelGuard {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(true);
+            }
+        }
+    }
+    struct AbortOnDropGuard(Option<tokio::task::JoinHandle<()>>);
+    impl Drop for AbortOnDropGuard {
+        fn drop(&mut self) {
+            if let Some(jh) = self.0.take() {
+                jh.abort();
+            }
+        }
+    }
+    let forward_tx = local_cancel_tx.clone();
+    let mut local_cancel_guard = LocalCancelGuard(Some(local_cancel_tx));
+    let _forward_guard = AbortOnDropGuard(cancel_rx.map(|mut up_rx| {
+        tokio::spawn(async move {
+            while !*up_rx.borrow() {
+                if up_rx.changed().await.is_err() {
+                    return;
+                }
+            }
+            let _ = forward_tx.send(true);
+        })
+    }));
     let guard_runs = run_governance_guards(GuardExecutionContext {
         policy: gov_policy,
         workspace_dir: &ws_dir,
@@ -4016,12 +4047,13 @@ async fn handle_run_workspace_guards(
         secret_redactor: &redactor,
         filter_rule_ids: filter_ids,
         manual_run: true,
-        cancel_rx: None,
+        cancel_rx: Some(local_cancel_rx),
         host_env: None,
         progress_tx: None,
         repo_pre_heads: None,
     })
     .await;
+    local_cancel_guard.0 = None;
 
     let total_duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
@@ -34630,6 +34662,7 @@ while True:
                 instance_token: "tok-unit-1".into(),
                 ..Default::default()
             },
+            None,
         )
         .await
         .unwrap_err();
@@ -34650,6 +34683,7 @@ while True:
                 }),
                 ..Default::default()
             },
+            None,
         )
         .await
         .unwrap_err();
@@ -34667,6 +34701,7 @@ while True:
                 instance_token: "tok-unit-1".into(),
                 ..Default::default()
             },
+            None,
         )
         .await
         .unwrap_err();
@@ -38289,6 +38324,7 @@ for raw in sys.stdin:
                 &git_svc,
                 &cfg,
                 &guards_req,
+                None,
             )
             .await
             .unwrap_err();

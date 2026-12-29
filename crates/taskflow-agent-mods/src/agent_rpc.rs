@@ -2659,12 +2659,25 @@ async fn post_run_workspace_guards(
     reject_if_upgrading(&s.upgrade_in_progress)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
     req.workspace_id = ws_id.clone();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    struct CancelGuard(Option<tokio::sync::watch::Sender<bool>>);
+    impl Drop for CancelGuard {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(true);
+            }
+        }
+    }
+    let mut cancel_guard = CancelGuard(Some(cancel_tx));
     let handle = s
         .external
         .request::<_, Value>(
             AGENT_WORKSPACE_RUN_GUARDS,
             Destination::Component(ComponentRef::module("session-supervisor")),
-            WorkspaceRunGuardsMsg(req),
+            WorkspaceRunGuardsMsg {
+                req,
+                cancel_rx: Some(cancel_rx),
+            },
             MessageOptions {
                 lane_key: Some(format!("guards:{ws_id}")),
                 ..Default::default()
@@ -2672,9 +2685,12 @@ async fn post_run_workspace_guards(
         )
         .map_err(map_err)?;
     let reply = handle
-        .wait(Duration::from_secs(330))
+        .wait(Duration::from_secs(
+            taskflow_proto::GUARD_MANUAL_RUN_RPC_TIMEOUT_SECS,
+        ))
         .await
         .map_err(map_err)?;
+    cancel_guard.0 = None;
     Ok(Json(decode_reply(reply)?))
 }
 
