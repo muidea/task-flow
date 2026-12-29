@@ -2947,14 +2947,17 @@ async fn prepare_review_item_for_dispatch(
             cycle.status.as_str()
         )));
     }
-    if lease
+    if let Some(blocking_it) = lease
         .list_workspace_items(workspace_id)
         .await?
         .into_iter()
-        .any(|it| it.is_blocking_serial_dispatch())
+        .find(|it| it.is_blocking_serial_dispatch())
     {
         return Err(TaskFlowError::Conflict(format!(
-            "workspace '{workspace_id}' has active running/awaiting_input item; cannot dispatch review item"
+            "workspace '{workspace_id}' has active running/awaiting_input item '{}' ({}, status={}); cannot dispatch review item",
+            blocking_it.item_id,
+            blocking_it.name,
+            blocking_it.status.as_str()
         )));
     }
     if let Some(ref rem_id) = cycle.current_remediate_item_id
@@ -3447,14 +3450,17 @@ async fn prepare_review_remediation_plan(
                 ws.status.as_str()
             )));
         }
-        if lease
+        if let Some(blocking_it) = lease
             .list_workspace_items(workspace_id)
             .await?
             .into_iter()
-            .any(|it| it.is_blocking_serial_dispatch())
+            .find(|it| it.is_blocking_serial_dispatch())
         {
             return Err(TaskFlowError::Conflict(format!(
-                "workspace '{workspace_id}' has active running/awaiting_input item; retry when idle"
+                "workspace '{workspace_id}' has active running/awaiting_input item '{}' ({}, status={}); retry when idle",
+                blocking_it.item_id,
+                blocking_it.name,
+                blocking_it.status.as_str()
             )));
         }
         let cycle = lease.get_review_cycle(workspace_id, cycle_id).await?;
@@ -6515,9 +6521,12 @@ pub async fn manual_remediate_review_cycle(
             )));
         }
         let items = lease.list_workspace_items(workspace_id).await?;
-        if items.iter().any(|it| it.is_blocking_serial_dispatch()) {
+        if let Some(blocking_it) = items.iter().find(|it| it.is_blocking_serial_dispatch()) {
             return Err(TaskFlowError::Conflict(format!(
-                "workspace '{workspace_id}' has active running/awaiting_input item; retry when idle"
+                "workspace '{workspace_id}' has active running/awaiting_input item '{}' ({}, status={}); retry when idle",
+                blocking_it.item_id,
+                blocking_it.name,
+                blocking_it.status.as_str()
             )));
         }
         let cycle = lease.get_review_cycle(workspace_id, cycle_id).await?;
@@ -6700,9 +6709,12 @@ pub async fn manual_retry_review_cycle(
             )));
         }
         let items = lease.list_workspace_items(workspace_id).await?;
-        if items.iter().any(|it| it.is_blocking_serial_dispatch()) {
+        if let Some(blocking_it) = items.iter().find(|it| it.is_blocking_serial_dispatch()) {
             return Err(TaskFlowError::Conflict(format!(
-                "workspace '{workspace_id}' has active running/awaiting_input item; retry when idle"
+                "workspace '{workspace_id}' has active running/awaiting_input item '{}' ({}, status={}); retry when idle",
+                blocking_it.item_id,
+                blocking_it.name,
+                blocking_it.status.as_str()
             )));
         }
         let cycle = lease.get_review_cycle(workspace_id, cycle_id).await?;
@@ -7059,6 +7071,22 @@ async fn escalate_stalled_review_cycle(
         };
         transport.notify_review_stall(reason_class);
         clear_reconnect_defer_tracking(cycle_id);
+        if !matches!(
+            ws.status,
+            WorkspaceStatus::Paused | WorkspaceStatus::Blocked
+        ) && matches!(
+            expected_status,
+            WorkspaceReviewCycleStatus::Reviewing
+                | WorkspaceReviewCycleStatus::Reverifying
+                | WorkspaceReviewCycleStatus::Remediating
+        ) && let Some(active_it) = active_item_opt
+            && matches!(
+                active_it.status,
+                TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+            )
+        {
+            interrupt_agent_item_best_effort(transport, ws, &active_it.item_id).await;
+        }
         if let Some(sk) = purge_session_key {
             purge_review_subsession_best_effort(transport, ws, sk).await;
         }

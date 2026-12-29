@@ -5878,3 +5878,106 @@ test('main SINGLE_TURN allows mid-turn append while isolated SINGLE_TURN, guard_
   assert.equal(/<button[^>]*data-action="wc-send-queued-now"[^>]*\sdisabled(?=[\s=>])/.test(qBar.innerHTML), false);
   assert.equal(/<button[^>]*data-action="wc-send-queued-now"[^>]*\sdisabled(?=[\s=>])/.test(qBubbles.innerHTML), false);
 });
+
+test('v2.12 review barrier busy guard disables remediate/retry while blocking item is active and re-enables on MULTI_TURN SESSION_IDLE', async () => {
+  const wsId = 'WS-BUSY-GUARD';
+  const remCalls = [];
+  const retryCalls = [];
+  const harness = createV212Harness({
+    apiOverrides: {
+      remediateWorkspaceReviewCycle: async (w, c, p) => {
+        remCalls.push({ w, c, p });
+        return { cycle: { cycle_id: c, status: 'REMEDIATING' } };
+      },
+      retryWorkspaceReviewCycle: async (w, c, p) => {
+        retryCalls.push({ w, c, p });
+        return { cycle: { cycle_id: c, status: 'REVIEWING' } };
+      },
+    },
+  });
+  const { hooks, domById, createEl, dispatchDocEvent, toasts } = harness;
+  const { state } = hooks;
+  const bar = domById.get('wc-review-barrier-bar');
+  const ahCycle = {
+    cycle_id: 'RCY-BUSY-1',
+    workspace_id: wsId,
+    status: 'AWAITING_HUMAN',
+    barrier_released: false,
+    last_verdict: 'NEEDS_FIX',
+    findings: [{ id: 'F-01', severity: 'P1', title: 'fix me' }],
+    supplemental_notes: [],
+  };
+  const runningItem = {
+    item_id: 'ITM-MAIN-1',
+    name: 'ACP 会话 (main)',
+    status: 'RUNNING',
+    driver_mode: 'ACP_AGENT',
+    driver_config: { session_mode: 'MULTI_TURN', session_key: 'main' },
+  };
+  Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    interactive: true,
+    wsStatus: 'ACTIVE',
+    _openReviewCycles: {},
+    _reviewCycleActionInFlight: new Set(),
+    detail: {
+      workspace: { workspace_id: wsId, status: 'ACTIVE' },
+      items: [runningItem],
+      active_review_cycle: ahCycle,
+      review_cycles: [ahCycle],
+    },
+  });
+
+  // 1. Blocking AWAITING_HUMAN + RUNNING item -> remediate & retry disabled, skip enabled, busy pill shown.
+  hooks.renderConsoleReviewBarrierBar();
+  assert.ok(bar.innerHTML.includes('当前有运行中任务（ACP 会话 (main)），空闲后可收口/重评'));
+  assert.ok(bar.innerHTML.includes('data-action="wc-remediate-review-cycle" data-cycle-id="RCY-BUSY-1" disabled'));
+  assert.ok(bar.innerHTML.includes('data-action="wc-retry-review-cycle" data-cycle-id="RCY-BUSY-1" disabled'));
+  assert.ok(bar.innerHTML.includes('请等待空闲或先中断后再操作'));
+  const skipBtnMatch = bar.innerHTML.match(/<button[^>]*data-action="wc-skip-review-cycle"[^>]*>/);
+  assert.ok(skipBtnMatch && !/\sdisabled(?=[\s>])/.test(skipBtnMatch[0]));
+
+  // Click guard blocks API call and shows error toast.
+  const remBtn = createEl('button');
+  remBtn.setAttribute('data-action', 'wc-remediate-review-cycle');
+  remBtn.setAttribute('data-cycle-id', 'RCY-BUSY-1');
+  await dispatchDocEvent({ type: 'click', target: remBtn });
+  assert.equal(remCalls.length, 0);
+  assert.ok(toasts.some(t => t.isError && t.msg.includes('ACP 会话 (main)')));
+
+  // 2. Released-barrier AWAITING_HUMAN + RUNNING item also disables remediate & retry with busy pill.
+  state.liveConsole.detail.active_review_cycle = null;
+  state.liveConsole.detail.review_cycles = [{ ...ahCycle, barrier_released: true }];
+  hooks.renderConsoleReviewBarrierBar();
+  assert.ok(bar.innerHTML.includes('当前有运行中任务（ACP 会话 (main)），空闲后可收口/重评'));
+  assert.ok(bar.innerHTML.includes('data-action="wc-remediate-review-cycle" data-cycle-id="RCY-BUSY-1" disabled'));
+  assert.ok(bar.innerHTML.includes('data-action="wc-retry-review-cycle" data-cycle-id="RCY-BUSY-1" disabled'));
+
+  // 3. Non-MULTI_TURN SESSION_IDLE still blocks both buttons.
+  state.liveConsole.detail.active_review_cycle = ahCycle;
+  state.liveConsole.detail.review_cycles = [ahCycle];
+  state.liveConsole.detail.items = [
+    {
+      item_id: 'ITM-SINGLE-1',
+      name: '单轮修复任务',
+      status: 'SESSION_IDLE',
+      driver_mode: 'ACP_AGENT',
+      driver_config: { session_mode: 'SINGLE_TURN' },
+    },
+  ];
+  hooks.renderConsoleReviewBarrierBar();
+  assert.ok(bar.innerHTML.includes('data-action="wc-remediate-review-cycle" data-cycle-id="RCY-BUSY-1" disabled'));
+  assert.ok(bar.innerHTML.includes('data-action="wc-retry-review-cycle" data-cycle-id="RCY-BUSY-1" disabled'));
+
+  // 4. MULTI_TURN ACP_AGENT in SESSION_IDLE re-enables both buttons and clears busy pill.
+  state.liveConsole.detail.items = [{ ...runningItem, status: 'SESSION_IDLE' }];
+  hooks.renderConsoleReviewBarrierBar();
+  assert.equal(bar.innerHTML.includes('当前有运行中任务'), false);
+  const remBtnIdle = bar.innerHTML.match(/<button[^>]*data-action="wc-remediate-review-cycle"[^>]*>/);
+  const retryBtnIdle = bar.innerHTML.match(/<button[^>]*data-action="wc-retry-review-cycle"[^>]*>/);
+  assert.ok(remBtnIdle && !/\sdisabled(?=[\s>])/.test(remBtnIdle[0]));
+  assert.ok(retryBtnIdle && !/\sdisabled(?=[\s>])/.test(retryBtnIdle[0]));
+});

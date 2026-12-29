@@ -9234,3 +9234,167 @@ async fn v212_e2e_retry_review_f01_toctou_pause_and_f02_snapshot_failure_guards_
     tunnel_guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v212_e2e_stalled_remediation_escalation_interrupts_running_item_and_conflict_reports_item()
+{
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, db_url) = start_control(tmp.path(), 1).await;
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let client = no_proxy_client();
+    let (st, tunnel_guard) =
+        spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-stall-int").await;
+
+    let ws = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "v212-stall-int-ws",
+        AutoReviewMode::Off,
+        vec![],
+    )
+    .await;
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "start main running".into(),
+            target_node_id: Some("node-v212-stall-int".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (ws_bound, main_item) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    let aged_rfc = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+    let cycle_id = "RCY-STALL-INT-1";
+    repo.create_review_cycle_if_clear(&WorkspaceReviewCycle {
+        cycle_id: cycle_id.into(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: main_item.task_id.clone(),
+        source_item_id: main_item.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::Remediating,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["stalled remediation interrupt test".into()],
+        review_base_commits: BTreeMap::from([("workspace".to_string(), "a".repeat(40))]),
+        review_target_commits: BTreeMap::from([("workspace".to_string(), "b".repeat(40))]),
+        dirty_fingerprint_before: Some("fp-stall-int".into()),
+        current_review_item_id: None,
+        current_review_session_key: None,
+        current_remediate_item_id: Some(main_item.item_id.clone()),
+        remediate_round: 1,
+        max_remediate_rounds: 2,
+        total_auto_rounds_used: 1,
+        max_total_auto_rounds: 3,
+        last_verdict: Some(ReviewVerdict::NeedsFix),
+        last_p0_count: 0,
+        last_p1_count: 1,
+        last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 1,
+        initial_p2_count: 0,
+        round_metrics: Vec::new(),
+        findings: vec![taskflow_proto::ReviewFinding {
+            id: "F-01".into(),
+            severity: taskflow_proto::ReviewFindingSeverity::P1,
+            category: "CORRECTNESS".into(),
+            file: "crates/x.rs".into(),
+            line_start: Some(1),
+            line_end: Some(5),
+            title: "needs fix".into(),
+            evidence: "ev".into(),
+            fix_hint: "fix".into(),
+            needs_human_decision: false,
+            blocks_auto_remediate_reason: None,
+        }],
+        escalation_reason: None,
+        last_summary: Some("needs fix".into()),
+        supplemental_notes: vec![],
+        barrier_released: false,
+        expected_epoch: ws_bound.workspace.current_epoch,
+        context_revision: ws_bound.workspace.context_revision,
+        created_at: aged_rfc.clone(),
+        updated_at: aged_rfc,
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+
+    let ah = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert_eq!(ah.cycle_id, cycle_id);
+
+    let mut saw_interrupt = false;
+    for _ in 0..40 {
+        if st
+            .interrupts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id.as_deref() == Some(main_item.item_id.as_str()))
+        {
+            saw_interrupt = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_interrupt,
+        "escalate_stalled_review_cycle must interrupt RUNNING ConsoleMultiturn item {}, got {:?}",
+        main_item.item_id,
+        *st.interrupts.lock().unwrap()
+    );
+    assert!(
+        !st.close_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(sk, _)| sk == "main"),
+        "main persistent session must NOT be purged on stalled escalation"
+    );
+
+    // Calling manual remediate while main_item is still RUNNING returns 409 naming the blocking item & status.
+    let rem_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{cycle_id}/remediate",
+            ws.workspace_id
+        ))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rem_resp.status(), StatusCode::CONFLICT);
+    let rem_body = rem_resp.text().await.unwrap();
+    assert!(
+        rem_body.contains("has active running/awaiting_input item"),
+        "expected conflict substring, got: {rem_body}"
+    );
+    assert!(
+        rem_body.contains(&main_item.item_id),
+        "expected blocking item id {} in conflict message, got: {rem_body}",
+        main_item.item_id
+    );
+    assert!(
+        rem_body.contains("RUNNING"),
+        "expected blocking item status RUNNING in conflict message, got: {rem_body}"
+    );
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}

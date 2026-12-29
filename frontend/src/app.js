@@ -20123,6 +20123,22 @@ function renderInlineReviewCycleCard(cycle, lc) {
     </div>`;
 }
 
+function findConsoleBlockingActiveItem(detail) {
+  const items = Array.isArray(detail?.items) ? detail.items : [];
+  return (
+    items.find(it => {
+      const st = String(it?.status || '').toUpperCase();
+      if (st === 'RUNNING' || st === 'AWAITING_INPUT') return true;
+      if (st === 'SESSION_IDLE') {
+        const driver = String(it?.driver_mode || '').toUpperCase();
+        const mode = String(it?.driver_config?.session_mode || '').toUpperCase();
+        return !(driver === 'ACP_AGENT' && mode === 'MULTI_TURN');
+      }
+      return false;
+    }) || null
+  );
+}
+
 function renderConsoleReviewBarrierBar() {
   const bar = document.getElementById('wc-review-barrier-bar');
   if (!bar) return;
@@ -20138,6 +20154,17 @@ function renderConsoleReviewBarrierBar() {
   });
   const blocking = unresolvedOrActive.find(c => isReviewCycleBlocking(c)) || null;
   const visibleInlineCycles = getVisibleInlineReviewCycles(lc);
+  const blockingActiveItem = findConsoleBlockingActiveItem(lc.detail);
+  const hasActiveBusyItem = Boolean(blockingActiveItem);
+  const activeBusyLabel = hasActiveBusyItem
+    ? String(blockingActiveItem.name || blockingActiveItem.item_id || '运行中任务')
+    : '';
+  const activeBusyTitle = hasActiveBusyItem
+    ? `当前存在运行中任务（${activeBusyLabel}），请等待空闲或先中断后再操作`
+    : '';
+  const activeBusyPillHtml = hasActiveBusyItem
+    ? `<span class="px-2 py-0.5 rounded-full bg-white/90 border border-amber-300 text-amber-900 font-medium">⏳ 当前有运行中任务（${esc(activeBusyLabel)}），空闲后可收口/重评</span>`
+    : '';
 
   const syncHeaderIfReviewBarrierChanged = sig => {
     if (lc._lastHeaderReviewBarrierSig === sig) return;
@@ -20187,12 +20214,13 @@ function renderConsoleReviewBarrierBar() {
            <div class="flex flex-wrap items-center gap-2 min-w-0">
              <span class="px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 font-semibold">⚠ 自动评审已暂缓（队列已释放，待人工处理）</span>
              <span class="badge-mono text-[10px] text-amber-900">${esc(diagId)}</span>
+             ${activeBusyPillHtml}
              ${reasonText ? `<span class="text-amber-900 truncate max-w-[300px]" title="${esc(reasonText)}">${esc(reasonText)}</span>` : ''}
            </div>
            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
              ${jumpBtn}
-             <button type="button" data-action="wc-retry-review-cycle" data-cycle-id="${esc(diagId)}" ${inFlight ? 'disabled' : ''} title="${diagUnconcluded ? '当前评审周期尚未产出有效只读评审结论，点击重新发起独立只读评审' : '重新发起独立只读评审核验最新改动'}" class="${diagRetryBtnCls}">${inFlight ? '处理中...' : '🔁 重新执行只读评审'}</button>
-             <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(diagId)}" ${inFlight || !diagCanRemediate ? 'disabled' : ''}${!diagCanRemediate ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="${diagRemBtnCls}">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
+             <button type="button" data-action="wc-retry-review-cycle" data-cycle-id="${esc(diagId)}" ${inFlight || hasActiveBusyItem ? 'disabled' : ''} title="${esc(hasActiveBusyItem ? activeBusyTitle : (diagUnconcluded ? '当前评审周期尚未产出有效只读评审结论，点击重新发起独立只读评审' : '重新发起独立只读评审核验最新改动'))}" class="${diagRetryBtnCls}">${inFlight ? '处理中...' : '🔁 重新执行只读评审'}</button>
+             <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(diagId)}" ${inFlight || !diagCanRemediate || hasActiveBusyItem ? 'disabled' : ''}${!diagCanRemediate ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : hasActiveBusyItem ? ` title="${esc(activeBusyTitle)}"` : ''} class="${diagRemBtnCls}">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
              <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(diagId)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
              <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(diagId)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
            </div>
@@ -20278,12 +20306,13 @@ function renderConsoleReviewBarrierBar() {
           <span class="px-2 py-0.5 rounded-full bg-rose-100 border border-rose-300 font-semibold">⚠ 自动评审发现待人工决策项，队列已暂停保护工作树</span>
           <span class="badge-mono text-[10px] text-rose-900">${esc(cycleId)}</span>
           ${queuedPillHtml}
+          ${activeBusyPillHtml}
           ${reasonText ? `<span class="text-rose-800 truncate max-w-[300px]" title="${esc(reasonText)}">${esc(reasonText)}</span>` : ''}
         </div>
         <div class="flex flex-wrap items-center gap-1.5 shrink-0">
           ${jumpBtn}
-          <button type="button" data-action="wc-retry-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight ? 'disabled' : ''} title="${blockingUnconcluded ? '当前评审周期尚未产出有效只读评审结论，点击重新发起独立只读评审' : '重新发起独立只读评审核验最新改动'}" class="${blockingRetryBtnCls}">${inFlight ? '处理中...' : '🔁 重新执行只读评审'}</button>
-          <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight || !blockingCanRemediate ? 'disabled' : ''}${!blockingCanRemediate ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : ''} class="${blockingRemBtnCls}">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
+          <button type="button" data-action="wc-retry-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight || hasActiveBusyItem ? 'disabled' : ''} title="${esc(hasActiveBusyItem ? activeBusyTitle : (blockingUnconcluded ? '当前评审周期尚未产出有效只读评审结论，点击重新发起独立只读评审' : '重新发起独立只读评审核验最新改动'))}" class="${blockingRetryBtnCls}">${inFlight ? '处理中...' : '🔁 重新执行只读评审'}</button>
+          <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight || !blockingCanRemediate || hasActiveBusyItem ? 'disabled' : ''}${!blockingCanRemediate ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : hasActiveBusyItem ? ` title="${esc(activeBusyTitle)}"` : ''} class="${blockingRemBtnCls}">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
           <button type="button" data-action="wc-release-review-queue" data-cycle-id="${esc(cycleId)}" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-amber-300 bg-white hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '⏭ 暂缓并释放队列'}</button>
           <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
           <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
@@ -27911,6 +27940,16 @@ document.addEventListener('click', async e => {
       const globalInFlight = getReviewCycleActionInFlightSet();
       const flightKey = `${wsId}:${cycleId}`;
       if (globalInFlight.has(flightKey)) return;
+      if (action === 'wc-remediate-review-cycle' || action === 'wc-retry-review-cycle') {
+        const busyIt = findConsoleBlockingActiveItem(lc.detail);
+        if (busyIt) {
+          toast(
+            `当前存在运行中任务（${busyIt.name || busyIt.item_id}），请等待空闲或先中断后再试`,
+            true
+          );
+          return;
+        }
+      }
       const prevReviewSk = String(
         (lc.detail?.active_review_cycle?.cycle_id === cycleId
           ? lc.detail.active_review_cycle.current_review_session_key

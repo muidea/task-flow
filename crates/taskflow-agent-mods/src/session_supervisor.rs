@@ -100,6 +100,16 @@ pub const AGENT_SELF_INSPECTION_YIELD_ALL: &str = "agent/self_inspection/yield_a
 
 const DEFAULT_RING_CAPACITY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DEDUP_KEYS: usize = 512;
+const ACP_SILENT_ALIVE_HEARTBEAT_INTERVAL_SECS: u64 = 60;
+const ACP_SILENT_ALIVE_HEARTBEAT_MAX_SECS: u64 = 1500;
+
+fn should_refresh_silent_acp_heartbeat(
+    silent_elapsed: Duration,
+    max_silent: Duration,
+    child_alive: bool,
+) -> bool {
+    child_alive && silent_elapsed < max_silent
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionSupervisorConfig {
@@ -19131,6 +19141,13 @@ async fn launch_acp_turn(
 
             let mut jsonl_batcher = SessionJsonlBatcher::new(jsonl_path.clone());
             let mut last_activity_touch: Option<tokio::time::Instant> = None;
+            let mut last_real_output_at = tokio::time::Instant::now();
+            let mut alive_heartbeat_tick = tokio::time::interval_at(
+                tokio::time::Instant::now()
+                    + Duration::from_secs(ACP_SILENT_ALIVE_HEARTBEAT_INTERVAL_SECS),
+                Duration::from_secs(ACP_SILENT_ALIVE_HEARTBEAT_INTERVAL_SECS),
+            );
+            alive_heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut stopped_reason: Option<StopReason> = None;
             let mut cancel_requested = false;
             let mut cancel_deadline: Option<tokio::time::Instant> = None;
@@ -19389,6 +19406,7 @@ async fn launch_acp_turn(
                                         ack.append_id.as_deref(),
                                     )
                                     .await;
+                                    last_real_output_at = tokio::time::Instant::now();
                                     let _ = ack.reply_tx.send(Ok(()));
                                 }
                             }
@@ -19417,6 +19435,7 @@ async fn launch_acp_turn(
                         break;
                     }
                     Some(mut ev) = event_rx.recv() => {
+                        last_real_output_at = tokio::time::Instant::now();
                         if matches!(
                             ev.kind,
                             SessionUpdateKind::ToolCall | SessionUpdateKind::ToolCallUpdate
@@ -19461,6 +19480,7 @@ async fn launch_acp_turn(
                     maybe_line = stderr_rx.recv(), if stderr_open => {
                         match maybe_line {
                             Some(line) => {
+                                last_real_output_at = tokio::time::Instant::now();
                                 ring.lock().unwrap().push_raw_bytes(
                                     OutputStreamChannel::Stderr,
                                     &task.task_id,
@@ -19482,6 +19502,7 @@ async fn launch_acp_turn(
                         }
                     }
                     Some((perm_prompt, options_map, reply_tx)) = perm_rx.recv() => {
+                        last_real_output_at = tokio::time::Instant::now();
                         let now = Utc::now();
                         let policy = default_timeout.clone();
                         let deadline_at = compute_deadline_at(now, &policy);
@@ -19599,6 +19620,7 @@ async fn launch_acp_turn(
                                         append_id.as_deref(),
                                     )
                                     .await;
+                                    last_real_output_at = tokio::time::Instant::now();
                                     let _ = reply_tx.send(Ok(()));
                                 }
                             }
@@ -19634,6 +19656,27 @@ async fn launch_acp_turn(
                         }
                         if in_flight_prompts.is_empty() && steering_tasks.is_empty() {
                             break;
+                        }
+                    }
+                    _ = alive_heartbeat_tick.tick(), if !in_flight_prompts.is_empty() && !cancel_requested && stopped_reason.is_none() => {
+                        let silent_elapsed = last_real_output_at.elapsed();
+                        let max_silent = Duration::from_secs(ACP_SILENT_ALIVE_HEARTBEAT_MAX_SECS);
+                        if silent_elapsed < max_silent
+                            && should_refresh_silent_acp_heartbeat(
+                                silent_elapsed,
+                                max_silent,
+                                client.is_alive().await,
+                            )
+                        {
+                            let mut g = rt.lock().await;
+                            if !g.fenced
+                                && !g.quiescing
+                                && g.active_acp_turn
+                                    .as_ref()
+                                    .is_some_and(|t| t.session_key == session_key)
+                            {
+                                touch_active_session_activity(&mut g, &session_key, Utc::now());
+                            }
                         }
                     }
                     Some(join_res) = in_flight_prompts.join_next(), if !in_flight_prompts.is_empty() => {
@@ -41832,6 +41875,27 @@ time.sleep(8)
             );
             assert_eq!(g.session_summaries["main"].last_activity_at, t_old);
         }
+    }
+
+    #[test]
+    fn silent_acp_heartbeat_refreshes_while_child_alive_within_budget_and_stops_when_wedged_or_dead()
+     {
+        let max_silent = Duration::from_secs(super::ACP_SILENT_ALIVE_HEARTBEAT_MAX_SECS);
+        assert!(super::should_refresh_silent_acp_heartbeat(
+            Duration::from_secs(536),
+            max_silent,
+            true,
+        ));
+        assert!(!super::should_refresh_silent_acp_heartbeat(
+            Duration::from_secs(super::ACP_SILENT_ALIVE_HEARTBEAT_MAX_SECS),
+            max_silent,
+            true,
+        ));
+        assert!(!super::should_refresh_silent_acp_heartbeat(
+            Duration::from_secs(60),
+            max_silent,
+            false,
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
