@@ -1940,9 +1940,13 @@ pub async fn ensure_workspace_freshness_before_turn(
     }
     let _ = tokio::time::timeout(FRESHNESS_BARRIER_TIMEOUT, async {
         if gov_drifted {
-            match crate::control_http::resolve_governance_sync_update(repo, &ws).await {
+            match Box::pin(crate::control_http::resolve_governance_sync_update(
+                repo, &ws,
+            ))
+            .await
+            {
                 Ok(gov_update) => {
-                    let (resp, synced_rev) =
+                    let (resp, synced_rev) = Box::pin(
                         crate::control_http::send_workspace_metadata_sync_to_endpoint_with_gov(
                             transport,
                             node_id,
@@ -1951,8 +1955,9 @@ pub async fn ensure_workspace_freshness_before_turn(
                             false,
                             Vec::new(),
                             gov_update,
-                        )
-                        .await;
+                        ),
+                    )
+                    .await;
                     if resp.is_some() {
                         if let Some(rev) = synced_rev {
                             let _ = repo.mark_workspace_governance_synced(workspace_id, rev).await;

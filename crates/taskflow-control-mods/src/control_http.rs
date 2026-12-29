@@ -2879,13 +2879,13 @@ async fn create_workspace(
         .map_err(map_hub_err)?;
     let ws: Workspace = decode_reply(reply)?;
     if let Ok(lease) = s.repo_handle.acquire()
-        && let Err(err) = crate::auto_attach::trigger_workspace_auto_attach_by_policy(
+        && let Err(err) = Box::pin(crate::auto_attach::trigger_workspace_auto_attach_by_policy(
             &lease,
             Some(&s.git_handle),
             &s.transport,
             &ws.workspace_id,
             &seed_markers,
-        )
+        ))
         .await
     {
         tracing::warn!(
@@ -3343,13 +3343,13 @@ async fn patch_workspace(
         }
     }
     if pds_patched
-        && let Err(err) = crate::auto_attach::trigger_workspace_auto_attach_by_policy(
+        && let Err(err) = Box::pin(crate::auto_attach::trigger_workspace_auto_attach_by_policy(
             &lease,
             Some(&s.git_handle),
             &s.transport,
             &updated.workspace_id,
             &[],
-        )
+        ))
         .await
     {
         tracing::warn!(
@@ -15404,10 +15404,12 @@ async fn submit_workspace_turn_inner(
     };
 
     let mut main_system_context = if preflight.session_key == "main" {
-        crate::subsession_lifecycle::build_workspace_subsession_status_context(&lease, &ws_id)
-            .await
-            .ok()
-            .flatten()
+        Box::pin(
+            crate::subsession_lifecycle::build_workspace_subsession_status_context(&lease, &ws_id),
+        )
+        .await
+        .ok()
+        .flatten()
     } else {
         None
     };
@@ -15422,11 +15424,13 @@ async fn submit_workspace_turn_inner(
         || preflight.target_change;
 
     if !needs_start_or_resume {
-        let freshness = crate::shared_context_sync::ensure_workspace_freshness_before_turn(
-            &lease,
-            Some(&s.git_handle),
-            &s.transport,
-            &ws_id,
+        let freshness = Box::pin(
+            crate::shared_context_sync::ensure_workspace_freshness_before_turn(
+                &lease,
+                Some(&s.git_handle),
+                &s.transport,
+                &ws_id,
+            ),
         )
         .await;
         if let Some(ref blocked) = freshness.blocked_reason {
@@ -15448,8 +15452,8 @@ async fn submit_workspace_turn_inner(
         }
     }
 
-    let (task, item, reused_idle, created_new, prev_state) = lease
-        .ensure_session_turn_item_for_queued_turn(
+    let (task, item, reused_idle, created_new, prev_state) =
+        Box::pin(lease.ensure_session_turn_item_for_queued_turn(
             &ws_id,
             &preflight.session_key,
             &preflight.agent_profile,
@@ -15460,7 +15464,7 @@ async fn submit_workspace_turn_inner(
             &preflight.attachments,
             main_system_context.as_deref(),
             None,
-        )
+        ))
         .await?;
 
     let prev_idle_patch = if reused_idle {
@@ -15623,7 +15627,7 @@ async fn submit_workspace_turn_inner(
                         .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
                         .unwrap_or(true));
             let _ = dispatch_guard.take();
-            enqueue_turn_and_respond(
+            Box::pin(enqueue_turn_and_respond(
                 s,
                 &lease,
                 ws_id,
@@ -15642,7 +15646,7 @@ async fn submit_workspace_turn_inner(
                 req.urgent,
                 None,
                 submit_guard.take(),
-            )
+            ))
             .await
         }
         Err(err) => {

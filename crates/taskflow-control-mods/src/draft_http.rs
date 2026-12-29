@@ -2150,7 +2150,7 @@ async fn dispatch_draft_inner(
     let acp_preflight = if req.mode == DraftDispatchMode::AcpTurn {
         let placeholder_prompt = build_dispatched_prompt(&draft, &[], &[]);
         Some(
-            prepare_workspace_turn_preflight(
+            Box::pin(prepare_workspace_turn_preflight(
                 &lease,
                 &s.transport,
                 &ws.workspace_id,
@@ -2166,7 +2166,7 @@ async fn dispatch_draft_inner(
                     attachments: Vec::new(),
                     ..Default::default()
                 },
-            )
+            ))
             .await?,
         )
     } else {
@@ -2282,14 +2282,14 @@ async fn dispatch_draft_inner(
                 });
             }
             let msg = format!("handover draft {}", draft.draft_id);
-            let mut_res = commit_and_maybe_dispatch_workspace_files(
+            let mut_res = Box::pin(commit_and_maybe_dispatch_workspace_files(
                 s,
                 &ws.workspace_id,
                 ops,
                 None,
                 &msg,
                 true,
-            )
+            ))
             .await?;
 
             handover_commit_sha = Some(mut_res.commit_sha.clone());
@@ -2385,9 +2385,11 @@ async fn dispatch_draft_inner(
                 .await;
 
             let main_system_context = if preflight.session_key == "main" {
-                crate::subsession_lifecycle::build_workspace_subsession_status_context(
-                    &lease,
-                    &ws.workspace_id,
+                Box::pin(
+                    crate::subsession_lifecycle::build_workspace_subsession_status_context(
+                        &lease,
+                        &ws.workspace_id,
+                    ),
                 )
                 .await
                 .ok()

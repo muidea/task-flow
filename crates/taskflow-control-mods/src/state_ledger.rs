@@ -747,11 +747,13 @@ impl StateLedgerHandler {
                     )
                     .await;
                 }
-                let freshness = crate::shared_context_sync::ensure_workspace_freshness_before_turn(
-                    lease,
-                    self.git_handle.as_ref(),
-                    &self.transport,
-                    &ws_id,
+                let freshness = Box::pin(
+                    crate::shared_context_sync::ensure_workspace_freshness_before_turn(
+                        lease,
+                        self.git_handle.as_ref(),
+                        &self.transport,
+                        &ws_id,
+                    ),
                 )
                 .await;
                 if let Some(ref blocked) = freshness.blocked_reason {
@@ -3656,7 +3658,7 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
     preferred_item_id: Option<&str>,
     only_preferred: bool,
 ) -> Result<DispatchAttempt, TaskFlowError> {
-    dispatch_next_runnable_item_unlocked_with_freshness(
+    Box::pin(dispatch_next_runnable_item_unlocked_with_freshness(
         repo_handle,
         git_handle,
         transport,
@@ -3665,7 +3667,7 @@ pub(crate) async fn dispatch_next_runnable_item_unlocked(
         preferred_item_id,
         only_preferred,
         None,
-    )
+    ))
     .await
 }
 
@@ -3922,11 +3924,13 @@ async fn dispatch_next_runnable_item_unlocked_with_freshness(
         let freshness = match precomputed_freshness {
             Some(f) => f,
             None => {
-                crate::shared_context_sync::ensure_workspace_freshness_before_turn(
-                    &lease,
-                    git_handle,
-                    transport,
-                    workspace_id,
+                Box::pin(
+                    crate::shared_context_sync::ensure_workspace_freshness_before_turn(
+                        &lease,
+                        git_handle,
+                        transport,
+                        workspace_id,
+                    ),
                 )
                 .await
             }
@@ -5052,11 +5056,13 @@ async fn dispatch_next_queued_turn_unlocked(
 
         if !freshness_checked {
             freshness_checked = true;
-            let freshness = crate::shared_context_sync::ensure_workspace_freshness_before_turn(
-                lease,
-                git_handle,
-                transport,
-                workspace_id,
+            let freshness = Box::pin(
+                crate::shared_context_sync::ensure_workspace_freshness_before_turn(
+                    lease,
+                    git_handle,
+                    transport,
+                    workspace_id,
+                ),
             )
             .await;
             if let Some(ref blocked) = freshness.blocked_reason {
