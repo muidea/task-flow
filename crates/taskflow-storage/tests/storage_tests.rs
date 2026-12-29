@@ -31679,3 +31679,136 @@ async fn federation_config_role_transition_auto_enables_and_preserves_member_rec
     assert_eq!(member_opt_out.role, taskflow_proto::FederationRole::Member);
     assert!(!member_opt_out.member_enabled);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn federation_config_concurrent_update_and_token_issue_serialize_atomically() {
+    let tmp = TempDirGuard::new("taskflow_fed_cfg_race");
+    let db_path = tmp.path().join("fed_cfg_race.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    // A) Zero lost updates across 10 concurrent rename + disable rounds on file-backed WAL DB.
+    for i in 0..10usize {
+        repo.update_federation_config(taskflow_proto::UpdateFederationConfigRequest {
+            cluster_name: Some("Edge-Base".into()),
+            role: Some(taskflow_proto::FederationRole::Member),
+            member_enabled: Some(true),
+            default_channel_idle_secs: Some(900),
+        })
+        .await
+        .unwrap();
+
+        let expected_name = format!("Edge-Renamed-{i}");
+        let rename_req = taskflow_proto::UpdateFederationConfigRequest {
+            cluster_name: Some(expected_name.clone()),
+            role: Some(taskflow_proto::FederationRole::Member),
+            member_enabled: None,
+            default_channel_idle_secs: None,
+        };
+        let disable_req = taskflow_proto::UpdateFederationConfigRequest {
+            cluster_name: None,
+            role: None,
+            member_enabled: Some(false),
+            default_channel_idle_secs: None,
+        };
+        let (r1, r2) = tokio::join!(
+            repo.update_federation_config(rename_req),
+            repo.update_federation_config(disable_req)
+        );
+        r1.expect("concurrent rename must succeed");
+        r2.expect("concurrent disable must succeed");
+
+        let after = repo.get_or_init_federation_config().await.unwrap();
+        assert_eq!(after.role, taskflow_proto::FederationRole::Member);
+        assert_eq!(
+            after.cluster_name, expected_name,
+            "round {i}: concurrent disable must not lose rename"
+        );
+        assert!(
+            !after.member_enabled,
+            "round {i}: concurrent rename must not lose member_enabled=false"
+        );
+    }
+
+    // B) Storage-layer atomic role guard on create_federation_member_token.
+    for non_member_role in [
+        taskflow_proto::FederationRole::Standalone,
+        taskflow_proto::FederationRole::Hub,
+    ] {
+        repo.update_federation_config(taskflow_proto::UpdateFederationConfigRequest {
+            role: Some(non_member_role),
+            member_enabled: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let err = repo
+            .create_federation_member_token(taskflow_proto::CreateFederationMemberTokenRequest {
+                label: "bad-role".into(),
+                scope: taskflow_proto::FederationTokenScope::AssetsSync,
+                allowed_cidrs: vec![],
+                window_expires_at: None,
+                window_ttl_secs: Some(3600),
+            })
+            .await
+            .expect_err("non-MEMBER must reject token creation inside storage transaction");
+        assert!(
+            matches!(err, taskflow_proto::TaskFlowError::Conflict(_)),
+            "expected Conflict for {non_member_role:?}, got {err:?}"
+        );
+    }
+    assert!(
+        repo.list_federation_member_tokens()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Race MEMBER -> HUB against token issuance on WAL pool.
+    repo.update_federation_config(taskflow_proto::UpdateFederationConfigRequest {
+        role: Some(taskflow_proto::FederationRole::Member),
+        member_enabled: Some(true),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let (hub_res, tok_res) = tokio::join!(
+        repo.update_federation_config(taskflow_proto::UpdateFederationConfigRequest {
+            role: Some(taskflow_proto::FederationRole::Hub),
+            member_enabled: None,
+            ..Default::default()
+        }),
+        repo.create_federation_member_token(taskflow_proto::CreateFederationMemberTokenRequest {
+            label: "race-tok".into(),
+            scope: taskflow_proto::FederationTokenScope::AssetsSync,
+            allowed_cidrs: vec![],
+            window_expires_at: None,
+            window_ttl_secs: Some(3600),
+        })
+    );
+    let hub_cfg = hub_res.expect("role transition to HUB must succeed");
+    assert_eq!(hub_cfg.role, taskflow_proto::FederationRole::Hub);
+    assert!(!hub_cfg.member_enabled);
+    let tokens_after = repo.list_federation_member_tokens().await.unwrap();
+    match tok_res {
+        Ok(_) => assert_eq!(tokens_after.len(), 1),
+        Err(taskflow_proto::TaskFlowError::Conflict(_)) => assert!(tokens_after.is_empty()),
+        Err(other) => panic!("unexpected error during concurrent token race: {other:?}"),
+    }
+
+    // Subsequent token issuance after HUB commit must always fail with Conflict.
+    let err_after = repo
+        .create_federation_member_token(taskflow_proto::CreateFederationMemberTokenRequest {
+            label: "after-hub".into(),
+            scope: taskflow_proto::FederationTokenScope::AssetsSync,
+            allowed_cidrs: vec![],
+            window_expires_at: None,
+            window_ttl_secs: Some(3600),
+        })
+        .await
+        .expect_err("token creation after HUB must return Conflict");
+    assert!(matches!(
+        err_after,
+        taskflow_proto::TaskFlowError::Conflict(_)
+    ));
+}

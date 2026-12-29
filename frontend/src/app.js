@@ -52362,7 +52362,7 @@ function renderFederationView({ force = false } = {}) {
         </div>
         <div class="flex items-center gap-2">
           <label class="inline-flex items-center gap-2 font-semibold text-slate-700">
-            <input id="fed-member-enabled-toggle" type="checkbox" ${cfg?.member_enabled ? 'checked' : ''} class="rounded border-slate-300" />
+            <input id="fed-member-enabled-toggle" type="checkbox" ${cfg?.member_enabled ? 'checked' : ''} ${state.federation?.saving ? 'disabled' : ''} class="rounded border-slate-300 disabled:opacity-50" />
             <span>${cfg?.member_enabled ? '已允许主控按需接入' : '已关闭接入（将拒绝主控通道）'}</span>
           </label>
           <button type="button" id="fed-open-create-token-btn" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">+ 签发令牌</button>
@@ -52702,6 +52702,7 @@ document.getElementById('topology-federation-view')?.addEventListener('click', h
 
 document.getElementById('topology-federation-view')?.addEventListener('click', async e => {
   if (e.target?.closest?.('#fed-cfg-save-btn')) {
+    if (state.federation.saving) return;
     const name = document.getElementById('fed-cfg-name')?.value.trim() || '';
     const role = document.getElementById('fed-cfg-role')?.value || 'STANDALONE';
     const idleSecs = Number(document.getElementById('fed-cfg-idle-secs')?.value || 900);
@@ -52837,8 +52838,11 @@ document.getElementById('topology-federation-view')?.addEventListener('change', 
     return;
   }
   if (id === 'fed-member-enabled-toggle') {
+    if (state.federation.saving) return;
     const enabled = Boolean(e.target.checked);
     state.federation.reqSeq = (state.federation.reqSeq || 0) + 1;
+    state.federation.saving = true;
+    renderFederationView({ force: true });
     try {
       const updated = await api.updateFederationConfig({ member_enabled: enabled });
       state.federation.config = updated;
@@ -52846,6 +52850,8 @@ document.getElementById('topology-federation-view')?.addEventListener('change', 
       await refreshFederationView();
     } catch (err) {
       toast(`切换失败: ${err.message}`, true);
+    } finally {
+      state.federation.saving = false;
       renderFederationView({ force: true });
     }
   }

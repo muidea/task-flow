@@ -551,12 +551,13 @@ impl TaskFlowRepo {
     // Local Federation Config
     // -------------------------------------------------------------------------
 
-    pub async fn get_or_init_federation_config(&self) -> TaskFlowResult<FederationLocalConfig> {
-        let mut tx = self.begin_write().await?;
+    async fn get_or_init_federation_config_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+    ) -> TaskFlowResult<FederationLocalConfig> {
         let existing: Option<FedConfigRow> = sqlx::query_as(
             "SELECT cluster_id, cluster_name, role, member_enabled, default_channel_idle_secs, updated_at FROM federation_local_config WHERE singleton_id = 1",
         )
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(db_err)?;
         let row = if let Some(row) = existing {
@@ -577,7 +578,7 @@ impl TaskFlowRepo {
             .bind(&cluster_name)
             .bind(FEDERATION_DEFAULT_CHANNEL_IDLE_SECS as i64)
             .bind(&now)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(db_err)?;
             FedConfigRow {
@@ -589,7 +590,6 @@ impl TaskFlowRepo {
                 updated_at: now,
             }
         };
-        tx.commit().await.map_err(db_err)?;
         Ok(FederationLocalConfig {
             cluster_id: row.cluster_id,
             cluster_name: row.cluster_name,
@@ -600,12 +600,18 @@ impl TaskFlowRepo {
         })
     }
 
+    pub async fn get_or_init_federation_config(&self) -> TaskFlowResult<FederationLocalConfig> {
+        let mut tx = self.begin_write().await?;
+        let cfg = Self::get_or_init_federation_config_tx(&mut tx).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(cfg)
+    }
+
     pub async fn update_federation_config(
         &self,
         req: UpdateFederationConfigRequest,
     ) -> TaskFlowResult<FederationLocalConfig> {
-        let cur = self.get_or_init_federation_config().await?;
-        let cluster_name = match req.cluster_name {
+        let validated_name = match req.cluster_name {
             Some(n) => {
                 let t = n.trim().to_string();
                 if t.is_empty() || t.chars().count() > 100 || t.chars().any(char::is_control) {
@@ -613,10 +619,14 @@ impl TaskFlowRepo {
                         "cluster_name must be 1..=100 printable chars".into(),
                     ));
                 }
-                t
+                Some(t)
             }
-            None => cur.cluster_name,
+            None => None,
         };
+
+        let mut tx = self.begin_write().await?;
+        let cur = Self::get_or_init_federation_config_tx(&mut tx).await?;
+        let cluster_name = validated_name.unwrap_or(cur.cluster_name);
         let role = req.role.unwrap_or(cur.role);
         let member_enabled = if role != FederationRole::Member {
             if req.member_enabled == Some(true) && req.role.is_none() {
@@ -639,7 +649,6 @@ impl TaskFlowRepo {
             .unwrap_or(cur.default_channel_idle_secs);
         let now = now_utc_str();
 
-        let mut tx = self.begin_write().await?;
         sqlx::query(
             r#"
             UPDATE federation_local_config
@@ -1254,6 +1263,13 @@ impl TaskFlowRepo {
         let now = now_utc_str();
 
         let mut tx = self.begin_write().await?;
+        let cfg = Self::get_or_init_federation_config_tx(&mut tx).await?;
+        if cfg.role != FederationRole::Member {
+            return Err(TaskFlowError::Conflict(format!(
+                "local cluster role must be MEMBER to issue federation peer tokens (current role: {})",
+                cfg.role.as_str()
+            )));
+        }
         sqlx::query(
             r#"
             INSERT INTO federation_member_tokens (

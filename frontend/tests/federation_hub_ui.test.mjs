@@ -952,4 +952,21 @@ test('v2.14 DRF-9D2590 member_enabled disabled warning in MEMBER view, token mod
   // Role-save handler distinguishes auto-enable and paused MEMBER toasts
   assert.ok(appSrc.includes('已切换为 MEMBER 从属角色并自动开启被动受管接入开关'));
   assert.ok(appSrc.includes('联邦角色配置已保存（注意：被动受管接入开关当前为关闭状态）'));
+
+  // Saving state disables both #fed-cfg-save-btn and #fed-member-enabled-toggle
+  sandbox.state.federation.saving = true;
+  sandbox.renderFederationView({ force: true });
+  const savingHtml = els['topology-federation-view'].innerHTML;
+  assert.ok(
+    /id="fed-cfg-save-btn"\s+disabled/.test(savingHtml),
+    'fed-cfg-save-btn must be disabled while saving'
+  );
+  assert.ok(
+    /id="fed-member-enabled-toggle"[^>]*\bdisabled\b/.test(savingHtml),
+    'fed-member-enabled-toggle must be disabled while saving'
+  );
+  assert.ok(
+    appSrc.includes("if (id === 'fed-member-enabled-toggle') {\n    if (state.federation.saving) return;"),
+    'toggle handler must guard against concurrent saving'
+  );
 });

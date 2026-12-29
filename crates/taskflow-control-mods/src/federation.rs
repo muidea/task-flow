@@ -2633,14 +2633,6 @@ pub(crate) async fn create_federation_member_token(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let cfg = lease.get_or_init_federation_config().await?;
-    if cfg.role != FederationRole::Member {
-        return Err(TaskFlowError::Conflict(format!(
-            "local cluster role must be MEMBER to issue federation peer tokens (current role: {})",
-            cfg.role.as_str()
-        ))
-        .into());
-    }
     Ok((
         StatusCode::CREATED,
         Json(lease.create_federation_member_token(req).await?),
