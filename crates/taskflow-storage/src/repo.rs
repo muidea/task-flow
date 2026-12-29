@@ -11197,6 +11197,199 @@ impl TaskFlowRepo {
         self.get_workspace(workspace_id).await
     }
 
+    /// Atomically reconciles an orphaned BuiltinGit branch head (e.g. a pushed `NODE_QUIESCE`
+    /// commit whose `POST /states` was lost during Agent restart) into `authoritative_workspace_states`
+    /// and `workspaces` under strict CAS without touching `node_synced_commit_sha` or `metadata_version`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reconcile_orphan_builtin_git_head(
+        &self,
+        workspace_id: &str,
+        expected_epoch: i64,
+        expected_head_commit_sha: Option<&str>,
+        new_rev: i64,
+        git_branch: &str,
+        git_commit_sha: &str,
+        context_digest_sha256: &str,
+        commit_reason: CommitReason,
+    ) -> TaskFlowResult<Workspace> {
+        if git_commit_sha.len() != 40 {
+            return Err(TaskFlowError::InvalidRequest(
+                "git_commit_sha must be a 40-char hex hash".into(),
+            ));
+        }
+        if context_digest_sha256.len() != 64 {
+            return Err(TaskFlowError::InvalidRequest(
+                "context_digest_sha256 must be a 64-char hex hash".into(),
+            ));
+        }
+
+        let mut tx = self.begin_write().await?;
+        type WsGuardRow = (
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let ws_row: Option<WsGuardRow> = sqlx::query_as(
+            r#"
+            SELECT status, current_epoch, head_state_id, head_commit_sha, context_revision,
+                   data_repo_branch, data_repo_head_sha, process_data_store_json, data_repos_state_json
+            FROM workspaces
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let (
+            status,
+            current_epoch,
+            head_state_id,
+            head_commit_sha,
+            current_rev,
+            data_repo_branch,
+            data_repo_head_sha,
+            process_data_store_json,
+            data_repos_state_json,
+        ) = ws_row.ok_or_else(|| {
+            TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
+        })?;
+
+        if status == WorkspaceStatus::Migrating.as_str() {
+            return Err(TaskFlowError::MigrationInProgress(format!(
+                "workspace {workspace_id} is migrating; orphan git head reconcile deferred"
+            )));
+        }
+        if current_epoch != expected_epoch {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} is at epoch {current_epoch}, expected {expected_epoch}"
+            )));
+        }
+
+        if head_commit_sha
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(git_commit_sha))
+            && current_rev >= new_rev
+        {
+            drop(tx);
+            return self.get_workspace(workspace_id).await;
+        }
+
+        let expected_norm = expected_head_commit_sha
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let actual_norm = head_commit_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if actual_norm != expected_norm {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} head_commit_sha changed concurrently (expected {expected_norm:?}, got {actual_norm:?})"
+            )));
+        }
+        if new_rev <= current_rev {
+            return Err(TaskFlowError::Conflict(format!(
+                "reconciled context_revision {new_rev} must exceed current revision {current_rev}"
+            )));
+        }
+
+        let state_id = Uuid::new_v4().to_string();
+        let now = now_utc_str();
+        let snapshot_vec: Vec<DataRepoAnchor> = {
+            let pds_cfg: Option<ProcessDataStoreConfig> = process_data_store_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+            let cur_states: Vec<DataRepoRuntimeState> = data_repos_state_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            cur_states
+                .into_iter()
+                .map(|st| {
+                    let url = pds_cfg
+                        .as_ref()
+                        .and_then(|p| {
+                            p.repos
+                                .iter()
+                                .find(|r| r.repo_id.eq_ignore_ascii_case(&st.repo_id))
+                                .map(|r| sanitize_git_url_for_display(&r.git_repo_url))
+                        })
+                        .unwrap_or_default();
+                    DataRepoAnchor {
+                        repo_id: st.repo_id,
+                        mount_path: st.mount_path,
+                        git_repo_url: url,
+                        branch: st.branch.unwrap_or_else(|| "main".to_string()),
+                        head_sha: st.head_sha,
+                    }
+                })
+                .collect()
+        };
+        let snapshot_json = (!snapshot_vec.is_empty())
+            .then(|| serde_json::to_string(&snapshot_vec).ok())
+            .flatten();
+
+        sqlx::query(
+            r#"
+            INSERT INTO authoritative_workspace_states (
+                state_id, workspace_id, parent_state_id, epoch, context_revision,
+                git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
+                trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
+                committed_by_node, commit_reason, data_repo_branch, data_repo_commit_sha,
+                data_repos_snapshot_json, committed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '{}', 0, 'control-reconcile', ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&state_id)
+        .bind(workspace_id)
+        .bind(&head_state_id)
+        .bind(expected_epoch)
+        .bind(new_rev)
+        .bind(git_branch)
+        .bind(git_commit_sha)
+        .bind(context_digest_sha256)
+        .bind(commit_reason.as_str())
+        .bind(&data_repo_branch)
+        .bind(&data_repo_head_sha)
+        .bind(&snapshot_json)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET head_state_id = ?,
+                head_commit_sha = ?,
+                context_digest_sha256 = ?,
+                context_revision = ?,
+                updated_at = ?,
+                version = version + 1
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(&state_id)
+        .bind(git_commit_sha)
+        .bind(context_digest_sha256)
+        .bind(new_rev)
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        tx.commit().await.map_err(db_err)?;
+        self.get_workspace(workspace_id).await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn record_workspace_file_commit_and_patch_metadata(
         &self,

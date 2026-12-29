@@ -26,11 +26,11 @@ use std::{
     time::{Duration, Instant},
 };
 use taskflow_proto::{
-    ContextFileEntry, ExportGitRefs, TaskFlowError, TaskFlowResult, WorkspaceContextFile,
-    WorkspaceFileEntry, WorkspaceFileZone, WorkspaceGitHistoryMode, WorkspaceRetentionPolicy,
-    WorkspaceSeedFile, classify_workspace_file_zone, normalize_and_validate_dir_path,
-    normalize_and_validate_editable_workspace_path, normalize_and_validate_seed_path,
-    reject_reserved_dir_as_file_path, validate_seed_files_batch,
+    CommitReason, ContextFileEntry, ExportGitRefs, TaskFlowError, TaskFlowResult,
+    WorkspaceContextFile, WorkspaceFileEntry, WorkspaceFileZone, WorkspaceGitHistoryMode,
+    WorkspaceRetentionPolicy, WorkspaceSeedFile, classify_workspace_file_zone,
+    normalize_and_validate_dir_path, normalize_and_validate_editable_workspace_path,
+    normalize_and_validate_seed_path, reject_reserved_dir_as_file_path, validate_seed_files_batch,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock};
@@ -64,6 +64,16 @@ impl BuiltinGitTreeBlobEntry {
     pub fn is_regular_file(&self) -> bool {
         matches!(self.mode.as_str(), "100644" | "100755")
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct OrphanBranchHeadCandidate {
+    pub git_branch: String,
+    pub commit_sha: String,
+    pub context_revision: i64,
+    pub context_digest_sha256: String,
+    pub commit_reason: CommitReason,
+    pub commits_ahead: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -3306,6 +3316,173 @@ impl BuiltinGitService {
     ) -> Option<u32> {
         let repo = self.repo_path(workspace_id).ok()?;
         Self::count_commits_ahead_in_repo(&repo, base_oid, tip_oid)
+    }
+
+    fn is_strict_ancestor_in_repo(repo: &Path, ancestor_oid: &str, descendant_oid: &str) -> bool {
+        const MAX_SCAN: usize = 1024;
+        let ancestor = ancestor_oid.trim();
+        let descendant = descendant_oid.trim();
+        if ancestor.is_empty() || descendant.is_empty() || ancestor.eq_ignore_ascii_case(descendant)
+        {
+            return false;
+        }
+        let target = ancestor.to_ascii_lowercase();
+        let mut seen = HashSet::new();
+        let mut q = VecDeque::new();
+        q.push_back(descendant.to_ascii_lowercase());
+        while let Some(oid) = q.pop_front() {
+            if !seen.insert(oid.clone()) {
+                continue;
+            }
+            if seen.len() > MAX_SCAN {
+                break;
+            }
+            let Ok((kind, data)) = Self::read_loose_object(repo, &oid) else {
+                continue;
+            };
+            if kind != GitObjKind::Commit {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&data);
+            for line in text.lines() {
+                if let Some(p) = line.strip_prefix("parent ") {
+                    let parent = p.trim().to_ascii_lowercase();
+                    if parent == target {
+                        return true;
+                    }
+                    if !parent.is_empty() && !seen.contains(&parent) {
+                        q.push_back(parent);
+                    }
+                } else if line.is_empty() {
+                    break;
+                }
+            }
+        }
+        false
+    }
+
+    fn infer_commit_reason_from_message(commit_raw: &[u8]) -> CommitReason {
+        let text = String::from_utf8_lossy(commit_raw);
+        let body = text
+            .split_once("\n\n")
+            .map(|(_, b)| b)
+            .or_else(|| text.split_once("\r\n\r\n").map(|(_, b)| b))
+            .unwrap_or("");
+        let first_line = body
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        if first_line.starts_with("checkpoint(NODE_QUIESCE):") {
+            CommitReason::NodeQuiesce
+        } else if first_line.starts_with("checkpoint(IDLE_SUSPEND):") {
+            CommitReason::IdleSuspend
+        } else if first_line.starts_with("checkpoint(TASK_OUTCOME):") {
+            CommitReason::TaskOutcome
+        } else if first_line.starts_with("checkpoint(PRE_MIGRATE_FINAL):") {
+            CommitReason::PreMigrateFinal
+        } else if first_line.starts_with("checkpoint(INTERACTION_TIMEOUT):") {
+            CommitReason::InteractionTimeout
+        } else if first_line.starts_with("checkpoint(MANUAL_EDIT):") {
+            CommitReason::ManualEdit
+        } else {
+            CommitReason::PeriodicSafepoint
+        }
+    }
+
+    /// Inspects whether BuiltinGit's `refs/heads/{branch}` has advanced strictly ahead of
+    /// `expected_parent_oid` (e.g. an orphaned `NODE_QUIESCE` push whose `POST /states` was lost
+    /// during an Agent upgrade). Never weakens strict CAS on write paths; callers explicitly
+    /// reconcile the DB ledger only when ancestry, workspace_id, epoch, and context_revision all
+    /// validate strictly.
+    pub async fn inspect_orphan_branch_advance(
+        &self,
+        workspace_id: &str,
+        branch: &str,
+        expected_epoch: i64,
+        expected_parent_oid: Option<&str>,
+        expected_current_revision: i64,
+    ) -> TaskFlowResult<Option<OrphanBranchHeadCandidate>> {
+        let clean_ws = Self::validate_workspace_id(workspace_id)?.to_string();
+        let clean_branch = Self::validate_target_branch(branch)?.to_string();
+        let expected_parent = expected_parent_oid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let guard = ws_lock.read_owned().await;
+        let repo = self.repo_path(&clean_ws)?;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let refname = format!("refs/heads/{clean_branch}");
+            let ref_path = repo.join(&refname);
+            let raw_head = if ref_path.is_file() {
+                fs::read_to_string(&ref_path).ok()
+            } else {
+                Self::collect_all_refs_including_packed(&repo)?
+                    .get(&refname)
+                    .cloned()
+            };
+            let Some(cur_head) = raw_head
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(None);
+            };
+            let commits_ahead = if let Some(ref exp) = expected_parent {
+                if cur_head.eq_ignore_ascii_case(exp) {
+                    return Ok(None);
+                }
+                if !Self::is_strict_ancestor_in_repo(&repo, exp, &cur_head) {
+                    return Ok(None);
+                }
+                Self::count_commits_ahead_in_repo(&repo, exp, &cur_head)
+                    .unwrap_or(1)
+                    .max(1)
+            } else if expected_current_revision == 0 {
+                1
+            } else {
+                return Ok(None);
+            };
+
+            let (kind, raw_commit) = Self::read_loose_object(&repo, &cur_head)?;
+            if kind != GitObjKind::Commit {
+                return Ok(None);
+            }
+            let tree_oid = Self::commit_tree_oid(&repo, &cur_head)?;
+            let commit_reason = Self::infer_commit_reason_from_message(&raw_commit);
+            let mut files = BTreeMap::new();
+            let mut modes = BTreeMap::new();
+            Self::collect_tree_entries(&repo, &tree_oid, "", &mut files, &mut modes)?;
+            let Some(ctx_entry) = files.get(".taskflow/context.json") else {
+                return Ok(None);
+            };
+            let Ok(ctx_bytes) = Self::read_commit_entry_bytes(&repo, ctx_entry) else {
+                return Ok(None);
+            };
+            let Ok(ctx) = serde_json::from_slice::<WorkspaceContextFile>(&ctx_bytes) else {
+                return Ok(None);
+            };
+            if ctx.workspace_id != clean_ws
+                || ctx.epoch != expected_epoch
+                || ctx.context_revision <= expected_current_revision
+            {
+                return Ok(None);
+            }
+            let context_digest_sha256 = Self::compute_context_digest_from_entries(&repo, &files)?;
+            Ok(Some(OrphanBranchHeadCandidate {
+                git_branch: clean_branch,
+                commit_sha: cur_head,
+                context_revision: ctx.context_revision,
+                context_digest_sha256,
+                commit_reason,
+                commits_ahead,
+            }))
+        })
+        .await
+        .map_err(|e| {
+            TaskFlowError::Internal(format!("inspect_orphan_branch_advance task failed: {e}"))
+        })?
     }
 
     fn count_commits_ahead_in_repo(repo: &Path, base_oid: &str, tip_oid: &str) -> Option<u32> {
@@ -7844,6 +8021,177 @@ mod tests {
         assert_eq!(
             run(&bare, &["rev-parse", "ws/WS-PAR/epoch-1"]),
             out.commit_sha
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_orphan_branch_advance_validates_strict_ancestry_context_and_rejects_diverged()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = BuiltinGitService::new(BuiltinGitConfig {
+            repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+            keep_recent_epochs: 1,
+            default_token_ttl_secs: 600,
+            ..Default::default()
+        })
+        .unwrap();
+        svc.ensure_repo("WS-ORPH").await.unwrap();
+        let bare = svc.repo_path("WS-ORPH").unwrap();
+        let branch = "ws/WS-ORPH/epoch-1";
+
+        let run = |dir: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let work = tmp.path().join("work");
+        fs::create_dir_all(work.join(".taskflow")).unwrap();
+        let write_ctx = |dir: &Path, ws_id: &str, epoch: i64, rev: i64| {
+            let ctx = WorkspaceContextFile {
+                schema_version: "2.0".to_string(),
+                workspace_id: ws_id.to_string(),
+                epoch,
+                context_revision: rev,
+                common_goal: "goal".to_string(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                shared_facts: serde_json::json!({}),
+                completed_task_refs: BTreeMap::new(),
+                active_execution: None,
+                retained_files_hashes: BTreeMap::new(),
+                process_data_anchor: None,
+                process_data_anchors: Vec::new(),
+                updated_at: "2026-12-29T13:00:00Z".to_string(),
+            };
+            fs::write(
+                dir.join(".taskflow/context.json"),
+                serde_json::to_vec_pretty(&ctx).unwrap(),
+            )
+            .unwrap();
+        };
+
+        run(&work, &["init"]);
+        run(&work, &["config", "user.name", "TaskFlow Test"]);
+        run(&work, &["config", "user.email", "test@localhost"]);
+        run(&work, &["checkout", "-b", branch]);
+        fs::write(work.join("notes.md"), "v1\n").unwrap();
+        write_ctx(&work, "WS-ORPH", 1, 1);
+        run(&work, &["add", "-A"]);
+        run(
+            &work,
+            &[
+                "commit",
+                "-m",
+                "checkpoint(TASK_OUTCOME): ws=WS-ORPH epoch=1 rev=1",
+            ],
+        );
+        let rev1_sha = run(&work, &["rev-parse", "HEAD"]);
+        run(
+            &work,
+            &[
+                "push",
+                bare.to_str().unwrap(),
+                &format!("HEAD:refs/heads/{branch}"),
+            ],
+        );
+
+        // Same SHA -> None.
+        assert!(
+            svc.inspect_orphan_branch_advance("WS-ORPH", branch, 1, Some(&rev1_sha), 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Strict descendant with NODE_QUIESCE message -> Some(candidate) with matching digest.
+        fs::write(work.join("notes.md"), "v2\n").unwrap();
+        write_ctx(&work, "WS-ORPH", 1, 2);
+        run(&work, &["add", "-A"]);
+        run(
+            &work,
+            &[
+                "commit",
+                "-m",
+                "checkpoint(NODE_QUIESCE): ws=WS-ORPH epoch=1 rev=2",
+            ],
+        );
+        let rev2_sha = run(&work, &["rev-parse", "HEAD"]);
+        run(
+            &work,
+            &[
+                "push",
+                bare.to_str().unwrap(),
+                &format!("HEAD:refs/heads/{branch}"),
+            ],
+        );
+
+        let cand = svc
+            .inspect_orphan_branch_advance("WS-ORPH", branch, 1, Some(&rev1_sha), 1)
+            .await
+            .unwrap()
+            .expect("strict descendant NODE_QUIESCE commit must be detected");
+        assert_eq!(cand.git_branch, branch);
+        assert_eq!(cand.commit_sha, rev2_sha);
+        assert_eq!(cand.context_revision, 2);
+        assert_eq!(cand.commit_reason, CommitReason::NodeQuiesce);
+        assert_eq!(cand.commits_ahead, 1);
+        assert_eq!(cand.context_digest_sha256.len(), 64);
+
+        // Epoch mismatch -> None.
+        assert!(
+            svc.inspect_orphan_branch_advance("WS-ORPH", branch, 2, Some(&rev1_sha), 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Non-increasing context_revision -> None.
+        assert!(
+            svc.inspect_orphan_branch_advance("WS-ORPH", branch, 1, Some(&rev1_sha), 2)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Diverged branch (rev1 is NOT an ancestor of sibling) -> None.
+        let sibling_branch = "ws/WS-ORPH/epoch-1-div";
+        let div = tmp.path().join("div");
+        fs::create_dir_all(div.join(".taskflow")).unwrap();
+        run(&div, &["init"]);
+        run(&div, &["config", "user.name", "TaskFlow Test"]);
+        run(&div, &["config", "user.email", "test@localhost"]);
+        run(&div, &["checkout", "-b", sibling_branch]);
+        write_ctx(&div, "WS-ORPH", 1, 3);
+        run(&div, &["add", "-A"]);
+        run(
+            &div,
+            &[
+                "commit",
+                "-m",
+                "checkpoint(NODE_QUIESCE): ws=WS-ORPH epoch=1 rev=3",
+            ],
+        );
+        run(
+            &div,
+            &[
+                "push",
+                bare.to_str().unwrap(),
+                &format!("HEAD:refs/heads/{sibling_branch}"),
+            ],
+        );
+        assert!(
+            svc.inspect_orphan_branch_advance("WS-ORPH", sibling_branch, 1, Some(&rev1_sha), 1)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 

@@ -6507,21 +6507,69 @@ async fn prepare_upgrade_quiesce(
         }
     }
 
-    // Pass 2: quiesce all idle/blocked/paused workspaces (terminating idle ACP subprocesses
-    // and writing checkpoint / runtime_state.json while preserving quiescent status).
+    // Pass 2: partition clean vs dirty workspaces without holding any runtime mutex across .await,
+    // then quiesce clean workspaces first so they do not starve dirty workspaces' remote-sync budget.
     // Bound total remote-sync budget at 20s so multi-workspace nodes stay well within
-    // agent_rpc's 30s upgrade quiesce wait budget.
+    // agent_rpc's 30s upgrade quiesce wait budget (leaving headroom for the dedicated 6s state commit).
+    let mut clean_entries = Vec::new();
+    let mut dirty_entries = Vec::new();
+    for (ws_id, rt) in entries {
+        let (ws_dir, has_local_head) = {
+            let g = rt.lock().await;
+            (
+                g.workspace_dir.clone(),
+                g.local_head_sha.as_deref().is_some_and(|s| !s.is_empty()),
+            )
+        };
+        if has_local_head && git_lease.is_working_tree_clean(&ws_dir).await {
+            clean_entries.push((ws_id, rt));
+        } else {
+            dirty_entries.push((ws_id, rt));
+        }
+    }
+
     let upgrade_deadline = std::time::Instant::now() + Duration::from_secs(20);
-    let mut quiesced = Vec::with_capacity(entries.len());
-    for (idx, (ws_id, _)) in entries.iter().enumerate() {
-        let remaining_ws = (entries.len() - idx) as u64;
+    let mut quiesced = Vec::with_capacity(clean_entries.len() + dirty_entries.len());
+    for (ws_id, _) in &clean_entries {
         let remaining_secs = upgrade_deadline
             .saturating_duration_since(std::time::Instant::now())
             .as_secs();
         let per_ws_timeout_sec = if remaining_secs == 0 {
             0
         } else {
-            (remaining_secs / remaining_ws).clamp(1, 8)
+            remaining_secs.min(4)
+        };
+        quiesce_workspace_inner(
+            workspaces,
+            git_lease,
+            http,
+            config,
+            ws_id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            per_ws_timeout_sec,
+            CommitReason::NodeQuiesce,
+            true,
+            false,
+            None,
+        )
+        .await?;
+        quiesced.push(ws_id.clone());
+    }
+    for (idx, (ws_id, _)) in dirty_entries.iter().enumerate() {
+        let remaining_dirty_ws = (dirty_entries.len() - idx) as u64;
+        let remaining_secs = upgrade_deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs();
+        let per_ws_timeout_sec = if remaining_secs == 0 {
+            0
+        } else {
+            (remaining_secs / remaining_dirty_ws).clamp(4.min(remaining_secs), 12)
         };
         quiesce_workspace_inner(
             workspaces,
@@ -7228,9 +7276,10 @@ async fn quiesce_workspace_inner_impl(
 
         let ckpt_res = if let Some(deadline) = quiescent_deadline {
             let rem = deadline.saturating_duration_since(std::time::Instant::now());
-            if rem.is_zero() {
+            if rem < Duration::from_secs(2) {
                 Err(TaskFlowError::GitSyncFailed(
-                    "quiescent checkpoint push skipped because upgrade budget exhausted".into(),
+                    "quiescent checkpoint push skipped because remaining upgrade budget is <2s"
+                        .into(),
                 ))
             } else {
                 match tokio::time::timeout(
@@ -7465,7 +7514,7 @@ async fn quiesce_workspace_inner_impl(
         } else {
             Vec::new()
         };
-        match post_workspace_state_commit(
+        let state_commit_fut = post_workspace_state_commit(
             http,
             config,
             workspace_id,
@@ -7491,9 +7540,18 @@ async fn quiesce_workspace_inner_impl(
             None,
             None,
             quiesce_export_snaps,
-        )
-        .await
-        {
+        );
+        let state_commit_res = if preserved_quiescent_status.is_some() {
+            match tokio::time::timeout(Duration::from_secs(6), state_commit_fut).await {
+                Ok(res) => res,
+                Err(_) => Err(TaskFlowError::Internal(
+                    "quiesce post_workspace_state_commit timed out after 6s".into(),
+                )),
+            }
+        } else {
+            state_commit_fut.await
+        };
+        match state_commit_res {
             Ok(sid) => {
                 if keep_workspace_active && reason != CommitReason::PreMigrateFinal {
                     broadcast_workspace_state_committed(
@@ -32258,6 +32316,136 @@ while True:
         );
         drop(act_guard);
 
+        drop(git_lease);
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn prepare_upgrade_quiesce_clean_workspaces_do_not_starve_dirty_workspace_budget() {
+        use axum::http::StatusCode;
+        use std::sync::atomic::Ordering;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let init_repo_with_bare_origin = |dir: &Path, bare: &Path, branch: &str| -> String {
+            std::fs::create_dir_all(dir.join(".taskflow")).unwrap();
+            std::fs::create_dir_all(bare).unwrap();
+            run_git(bare, &["init", "--bare"]);
+            run_git(dir, &["init"]);
+            run_git(dir, &["config", "user.email", "test@taskflow.local"]);
+            run_git(dir, &["config", "user.name", "TaskFlow Test"]);
+            run_git(dir, &["checkout", "-B", branch]);
+            std::fs::write(dir.join("seed.txt"), "seed\n").unwrap();
+            run_git(dir, &["add", "-A"]);
+            run_git(dir, &["commit", "-m", "init"]);
+            let sha = run_git(dir, &["rev-parse", "HEAD"]);
+            run_git(dir, &["remote", "add", "origin", bare.to_str().unwrap()]);
+            run_git(
+                dir,
+                &["push", "origin", &format!("HEAD:refs/heads/{branch}")],
+            );
+            sha
+        };
+
+        let (ctrl_url, hits, mock_h) = spawn_state_commit_mock(
+            "WS-DIRTY-UPG",
+            vec![(StatusCode::CREATED, r#"{"state_id":"ST-UPG-1"}"#)],
+        )
+        .await;
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let git_lease = deps.git_handle.acquire().unwrap();
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-quiesce-budget".into(),
+            control_url: ctrl_url,
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        let workspaces: WorkspaceMap = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        // 8 clean quiescent workspaces must be handled first without starving the 1 dirty workspace.
+        for i in 0..8usize {
+            let ws_id = format!("WS-CLEAN-{i}");
+            let ws_dir = ws_root.join("workspaces").join(&ws_id);
+            let bare = tmp.path().join(format!("clean-{i}.git"));
+            let branch = format!("ws/{ws_id}/epoch-1");
+            let sha = init_repo_with_bare_origin(&ws_dir, &bare, &branch);
+            let (rt, _) = make_test_runtime(&ws_id, &ws_dir, None, None, WorkspaceStatus::Idle);
+            {
+                let mut g = rt.lock().await;
+                g.git_repo_url = bare.to_string_lossy().to_string();
+                g.local_head_sha = Some(sha.clone());
+                g.synced_commit_sha = Some(sha);
+            }
+            workspaces.write().await.insert(ws_id, rt);
+        }
+
+        let dirty_dir = ws_root.join("workspaces/WS-DIRTY-UPG");
+        let dirty_bare = tmp.path().join("dirty.git");
+        let dirty_branch = "ws/WS-DIRTY-UPG/epoch-1";
+        let dirty_sha = init_repo_with_bare_origin(&dirty_dir, &dirty_bare, dirty_branch);
+        std::fs::create_dir_all(dirty_dir.join(".taskflow/sessions")).unwrap();
+        std::fs::write(
+            dirty_dir.join(".taskflow/sessions/main.jsonl"),
+            "{\"kind\":\"SESSION_CLOSED\"}\n",
+        )
+        .unwrap();
+        let (rt_dirty, _) = make_test_runtime(
+            "WS-DIRTY-UPG",
+            &dirty_dir,
+            None,
+            None,
+            WorkspaceStatus::Idle,
+        );
+        {
+            let mut g = rt_dirty.lock().await;
+            g.git_repo_url = dirty_bare.to_string_lossy().to_string();
+            g.local_head_sha = Some(dirty_sha.clone());
+            g.synced_commit_sha = Some(dirty_sha.clone());
+        }
+        workspaces
+            .write()
+            .await
+            .insert("WS-DIRTY-UPG".to_string(), rt_dirty);
+
+        let quiesced = prepare_upgrade_quiesce(&workspaces, &git_lease, &http, &cfg)
+            .await
+            .expect("upgrade quiesce with 8 clean + 1 dirty workspace must succeed");
+        assert_eq!(quiesced.len(), 9);
+        assert!(workspaces.read().await.is_empty());
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "dirty workspace must push and post state commit without being starved"
+        );
+        let remote_after = run_git(
+            &dirty_bare,
+            &["rev-parse", &format!("refs/heads/{dirty_branch}")],
+        );
+        assert_ne!(
+            remote_after, dirty_sha,
+            "dirty workspace checkpoint must advance remote branch"
+        );
+
+        mock_h.abort();
         drop(git_lease);
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }

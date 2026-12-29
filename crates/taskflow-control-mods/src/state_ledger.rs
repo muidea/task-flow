@@ -636,6 +636,7 @@ impl StateLedgerHandler {
             .map(|s| s.git_branch)
             .filter(|b| !b.is_empty())
             .unwrap_or(base_ref);
+        let mut ws = ws;
         let new_rev = ws.context_revision + 1;
         let prev_oid = ws.head_commit_sha.clone();
         let out = match gl
@@ -654,6 +655,48 @@ impl StateLedgerHandler {
             .await
         {
             Ok(o) => o,
+            Err(TaskFlowError::Conflict(ref err_msg))
+                if err_msg.contains("concurrent branch advance") =>
+            {
+                match reconcile_orphan_builtin_git_head_if_needed(
+                    &lease,
+                    &gl,
+                    &ws,
+                    Some(&target_branch),
+                )
+                .await
+                {
+                    Ok(Some(reconciled_ws)) => {
+                        ws = reconciled_ws;
+                        let retry_rev = ws.context_revision + 1;
+                        let retry_prev = ws.head_commit_sha.clone();
+                        match gl
+                            .commit_workspace_files(
+                                &ws.workspace_id,
+                                &target_branch,
+                                retry_prev.as_deref(),
+                                ws.current_epoch,
+                                retry_rev,
+                                &ws.common_goal,
+                                &ws.retention_policy,
+                                &msg.upserts,
+                                &msg.deletes,
+                                &msg.message,
+                            )
+                            .await
+                        {
+                            Ok(o) => o,
+                            Err(e) => return reply_result::<serde_json::Value>(Err(e)),
+                        }
+                    }
+                    Ok(None) => {
+                        return reply_result::<serde_json::Value>(Err(TaskFlowError::Conflict(
+                            err_msg.clone(),
+                        )));
+                    }
+                    Err(e) => return reply_result::<serde_json::Value>(Err(e)),
+                }
+            }
             Err(e) => return reply_result::<serde_json::Value>(Err(e)),
         };
         let reason = if ws.head_commit_sha.is_none() {
@@ -5672,6 +5715,76 @@ async fn persist_activate_workspace_response(
 /// dispatching any task item, so live console SSE streams recover transparently after an agent
 /// restart discarded warm reattach (for example due to a git HEAD mismatch).
 #[allow(clippy::too_many_arguments)]
+pub(crate) async fn reconcile_orphan_builtin_git_head_if_needed(
+    lease: &TaskFlowRepo,
+    git: &BuiltinGitService,
+    ws: &taskflow_proto::Workspace,
+    branch_override: Option<&str>,
+) -> TaskFlowResult<Option<taskflow_proto::Workspace>> {
+    let GitRepoSource::BuiltinManaged { ref base_ref } = ws.git_source else {
+        return Ok(None);
+    };
+    if ws.status == WorkspaceStatus::Migrating {
+        return Ok(None);
+    }
+    let branch = match branch_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => b.to_string(),
+        None if ws.current_epoch > 0 => {
+            format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch)
+        }
+        None => lease
+            .list_workspace_states(&ws.workspace_id)
+            .await
+            .ok()
+            .and_then(|states| states.into_iter().next())
+            .map(|st| st.git_branch)
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| base_ref.clone()),
+    };
+    let Some(cand) = git
+        .inspect_orphan_branch_advance(
+            &ws.workspace_id,
+            &branch,
+            ws.current_epoch,
+            ws.head_commit_sha.as_deref(),
+            ws.context_revision,
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    match lease
+        .reconcile_orphan_builtin_git_head(
+            &ws.workspace_id,
+            ws.current_epoch,
+            ws.head_commit_sha.as_deref(),
+            cand.context_revision,
+            &cand.git_branch,
+            &cand.commit_sha,
+            &cand.context_digest_sha256,
+            cand.commit_reason,
+        )
+        .await
+    {
+        Ok(updated) => {
+            tracing::warn!(
+                workspace_id = %ws.workspace_id,
+                branch = %cand.git_branch,
+                prev_commit = ?ws.head_commit_sha,
+                prev_rev = ws.context_revision,
+                reconciled_commit = %cand.commit_sha,
+                reconciled_rev = cand.context_revision,
+                commits_ahead = cand.commits_ahead,
+                commit_reason = %cand.commit_reason.as_str(),
+                "reconciled orphaned BuiltinGit branch advance into authoritative state ledger"
+            );
+            Ok(Some(updated))
+        }
+        Err(TaskFlowError::Conflict(_)) => Ok(Some(lease.get_workspace(&ws.workspace_id).await?)),
+        Err(e) => Err(e),
+    }
+}
+
 async fn reattach_workspace_idle_on_agent(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
@@ -5704,7 +5817,7 @@ async fn reattach_workspace_idle_on_agent(
     }
 
     let _ws_guard = lease.acquire_workspace_dispatch_lock(workspace_id).await;
-    let ws = lease.get_workspace(workspace_id).await?;
+    let mut ws = lease.get_workspace(workspace_id).await?;
     if !matches!(
         ws.status,
         WorkspaceStatus::Idle
@@ -5715,9 +5828,10 @@ async fn reattach_workspace_idle_on_agent(
     {
         return Ok(false);
     }
-    let Some(ref node_id) = ws.assigned_node_id else {
+    let Some(node_id_owned) = ws.assigned_node_id.clone() else {
         return Ok(false);
     };
+    let node_id = node_id_owned.as_str();
     if lease.is_workspace_activating_on_node(workspace_id, Some(node_id))
         || lease.has_inflight_migration(workspace_id).await?
     {
@@ -5750,6 +5864,21 @@ async fn reattach_workspace_idle_on_agent(
         effective_adv.as_deref(),
     )
     .await;
+    if let Some(gh) = git_handle
+        && let Ok(gl) = gh.acquire()
+    {
+        match reconcile_orphan_builtin_git_head_if_needed(&lease, &gl, &ws, None).await {
+            Ok(Some(reconciled)) => ws = reconciled,
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %ws.workspace_id,
+                    error = %err,
+                    "orphan BuiltinGit head check failed before idle reattach; continuing with current ledger"
+                );
+            }
+        }
+    }
     let act_req = Box::pin(build_activate_workspace_request(
         &lease,
         git_handle,
@@ -5905,7 +6034,7 @@ async fn reactivate_fenced_workspace_with_rollback(
             "storage repo handle unavailable".into(),
         ));
     };
-    let ws = lease.get_workspace(workspace_id).await?;
+    let mut ws = lease.get_workspace(workspace_id).await?;
     if !matches!(
         ws.status,
         WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::Blocked
@@ -5914,6 +6043,21 @@ async fn reactivate_fenced_workspace_with_rollback(
         || expected_instance_token.is_some_and(|tok| ws.instance_token.as_deref() != Some(tok))
     {
         return Ok(false);
+    }
+    if let Some(gh) = git_handle
+        && let Ok(gl) = gh.acquire()
+    {
+        match reconcile_orphan_builtin_git_head_if_needed(&lease, &gl, &ws, None).await {
+            Ok(Some(reconciled)) => ws = reconciled,
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %ws.workspace_id,
+                    error = %err,
+                    "orphan BuiltinGit head check failed before fenced reactivation; continuing with current ledger"
+                );
+            }
+        }
     }
     let (active_task, active_item) =
         resolve_activation_runnable_item(&lease, workspace_id, preferred_item_id).await;

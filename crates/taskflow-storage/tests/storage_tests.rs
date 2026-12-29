@@ -31880,3 +31880,181 @@ async fn federation_config_concurrent_update_and_token_issue_serialize_atomicall
         taskflow_proto::TaskFlowError::Conflict(_)
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconcile_orphan_builtin_git_head_advances_ledger_idempotently_and_enforces_cas() {
+    let tmp = TempDirGuard::new("taskflow_reconcile_orphan_head");
+    let db_path = tmp.path().join("reconcile_orphan.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                workspace_id: Some("WS-ORPH-LEDGER".into()),
+                name: "Orphan Reconcile WS".into(),
+                owner_group: "default".into(),
+                common_goal: "Verify orphan git head reconciliation".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: Some("WS-ORPH-LEDGER".into()),
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                governance_bindings: vec![],
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let sha1 = "1".repeat(40);
+    let sha2 = "2".repeat(40);
+    let sha3 = "3".repeat(40);
+    let dig1 = "a".repeat(64);
+    let dig2 = "b".repeat(64);
+    let dig3 = "c".repeat(64);
+
+    let ws_rev1 = repo
+        .record_workspace_file_commit(
+            &ws.workspace_id,
+            0,
+            None,
+            1,
+            "main",
+            &sha1,
+            &dig1,
+            CommitReason::Init,
+        )
+        .await
+        .unwrap();
+    repo.mark_workspace_node_synced(&ws.workspace_id, &sha1)
+        .await
+        .unwrap();
+    let ws_before = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    let orig_meta_ver = ws_before.metadata_version;
+    assert_eq!(ws_rev1.context_revision, 1);
+    assert_eq!(
+        ws_before.node_synced_commit_sha.as_deref(),
+        Some(sha1.as_str())
+    );
+
+    // 1. Wrong expected head -> Conflict.
+    let bad_cas = repo
+        .reconcile_orphan_builtin_git_head(
+            &ws.workspace_id,
+            0,
+            Some(&sha3),
+            2,
+            "main",
+            &sha2,
+            &dig2,
+            CommitReason::NodeQuiesce,
+        )
+        .await
+        .expect_err("wrong expected_head_commit_sha must fail CAS");
+    assert!(matches!(
+        bad_cas,
+        taskflow_proto::TaskFlowError::Conflict(_)
+    ));
+
+    // 2. Valid orphan head reconciliation advances head_commit_sha & rev while preserving node_synced_commit_sha & metadata_version.
+    let ws_rev2 = repo
+        .reconcile_orphan_builtin_git_head(
+            &ws.workspace_id,
+            0,
+            Some(&sha1),
+            2,
+            "main",
+            &sha2,
+            &dig2,
+            CommitReason::NodeQuiesce,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_rev2.context_revision, 2);
+    assert_eq!(ws_rev2.head_commit_sha.as_deref(), Some(sha2.as_str()));
+    assert_eq!(
+        ws_rev2.context_digest_sha256.as_deref(),
+        Some(dig2.as_str())
+    );
+    assert_eq!(
+        ws_rev2.node_synced_commit_sha.as_deref(),
+        Some(sha1.as_str()),
+        "reconcile must preserve node_synced_commit_sha"
+    );
+    assert_eq!(
+        ws_rev2.metadata_version, orig_meta_ver,
+        "reconcile must preserve metadata_version"
+    );
+    let states = repo.list_workspace_states(&ws.workspace_id).await.unwrap();
+    assert_eq!(states[0].context_revision, 2);
+    assert_eq!(states[0].git_commit_sha, sha2);
+    assert_eq!(
+        states[0].committed_by_node.as_deref(),
+        Some("control-reconcile")
+    );
+    assert_eq!(states[0].commit_reason, "NODE_QUIESCE");
+
+    // 3. Idempotent repeat call returns current workspace without creating duplicate state row.
+    let ws_idem = repo
+        .reconcile_orphan_builtin_git_head(
+            &ws.workspace_id,
+            0,
+            Some(&sha1),
+            2,
+            "main",
+            &sha2,
+            &dig2,
+            CommitReason::NodeQuiesce,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_idem.head_state_id, ws_rev2.head_state_id);
+    assert_eq!(
+        repo.list_workspace_states(&ws.workspace_id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 4. Migrating status rejects reconciliation.
+    repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Migrating, None)
+        .await
+        .unwrap();
+    let mig_err = repo
+        .reconcile_orphan_builtin_git_head(
+            &ws.workspace_id,
+            0,
+            Some(&sha2),
+            3,
+            "main",
+            &sha3,
+            &dig3,
+            CommitReason::NodeQuiesce,
+        )
+        .await
+        .expect_err("Migrating workspace must reject orphan reconcile");
+    assert!(matches!(
+        mig_err,
+        taskflow_proto::TaskFlowError::MigrationInProgress(_)
+    ));
+}

@@ -546,7 +546,22 @@ async fn purge_ephemeral_session_offline_in_builtin_git(
             .await
         {
             Ok(v) => v,
-            Err(TaskFlowError::Conflict(_)) if attempt + 1 < MAX_PURGE_ATTEMPTS => {
+            Err(TaskFlowError::Conflict(msg)) if attempt + 1 < MAX_PURGE_ATTEMPTS => {
+                if msg.contains("concurrent branch advance")
+                    && attempt >= 2
+                    && matches!(
+                        crate::state_ledger::reconcile_orphan_builtin_git_head_if_needed(
+                            lease,
+                            gl,
+                            &ws_cur,
+                            Some(&target_branch),
+                        )
+                        .await,
+                        Ok(Some(_))
+                    )
+                {
+                    continue;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(
                     ((attempt + 1) * 50).min(300),
                 ))
@@ -1717,7 +1732,22 @@ pub(crate) async fn commit_and_sync_workspace_ops_best_effort(
             .await
         {
             Ok(v) => v,
-            Err(TaskFlowError::Conflict(_)) if attempt + 1 < MAX_ATTEMPTS => {
+            Err(TaskFlowError::Conflict(msg)) if attempt + 1 < MAX_ATTEMPTS => {
+                if msg.contains("concurrent branch advance")
+                    && attempt >= 2
+                    && matches!(
+                        crate::state_ledger::reconcile_orphan_builtin_git_head_if_needed(
+                            &lease,
+                            &gl,
+                            &ws,
+                            Some(&branch),
+                        )
+                        .await,
+                        Ok(Some(_))
+                    )
+                {
+                    continue;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(
                     ((attempt + 1) * 50).min(300),
                 ))

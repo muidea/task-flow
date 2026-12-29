@@ -15835,3 +15835,341 @@ async fn e2e_v25_v210_multiturn_idle_suspend_triggers_turn_completed_and_close_p
     shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;
 }
+
+#[tokio::test]
+async fn e2e_formal_draft_dispatch_and_reattach_self_heal_orphan_node_quiesce_push() {
+    use taskflow_proto::{AuthoritativeWorkspaceState, WorkspaceContextFile};
+
+    let dir = TempDir::new().unwrap();
+    let ctrl_root = dir.path().join("ctrl");
+    let node_ws = dir.path().join("agent-ws");
+    let node_scratch = dir.path().join("agent-scratch");
+    let adm = "adm-orphan-1";
+    let cls = "cls-orphan-1";
+
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let (agent_h, _) =
+        start_agent("node-a", &node_ws, &node_scratch, &ctrl_url, Some(cls), "").await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-a").await;
+
+    let run_git = |cwd: &Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let create_and_bind = |ws_id: &str| {
+        let client = client.clone();
+        let ctrl_url = ctrl_url.clone();
+        let ws_id = ws_id.to_string();
+        async move {
+            let _: Value = client
+                .post(format!("{ctrl_url}/api/v1/workspaces"))
+                .bearer_auth(adm)
+                .json(&CreateWorkspaceRequest {
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
+                    workspace_id: Some(ws_id.clone()),
+                    name: ws_id.clone(),
+                    owner_group: "platform".into(),
+                    common_goal: "Self-heal orphaned NODE_QUIESCE commits".into(),
+                    retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "main".into(),
+                    },
+                    default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 512,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    work_dir: Some(ws_id.clone()),
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    governance_bindings: vec![],
+                    auto_review_override: None,
+                })
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+
+            let ord: MigrationOrder = client
+                .post(format!("{ctrl_url}/api/v1/workspaces/{ws_id}/migrate"))
+                .bearer_auth(adm)
+                .json(&MigrateWorkspaceRequest {
+                    target_node_id: Some("node-a".into()),
+                    mode: MigrationMode::ColdTakeover,
+                    operator: "e2e".into(),
+                    reason: "bind for orphan self-heal test".into(),
+                    force_takeover: false,
+                })
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+            let det: WorkspaceDetailResponse = client
+                .get(format!("{ctrl_url}/api/v1/workspaces/{ws_id}"))
+                .bearer_auth(adm)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            det.workspace
+        }
+    };
+
+    let push_orphan_node_quiesce =
+        |ws_id: &str, epoch: i64, old_rev: i64, label: &str| -> (i64, String) {
+            let bare = ctrl_root.join("git-repos").join(format!("{ws_id}.git"));
+            let branch = format!("ws/{ws_id}/epoch-{epoch}");
+            let clone_dir = dir.path().join(format!("orphan-clone-{label}"));
+            run_git(
+                dir.path(),
+                &[
+                    "clone",
+                    "-b",
+                    &branch,
+                    bare.to_str().unwrap(),
+                    clone_dir.to_str().unwrap(),
+                ],
+            );
+            run_git(&clone_dir, &["config", "user.name", "TaskFlow Agent"]);
+            run_git(&clone_dir, &["config", "user.email", "agent@localhost"]);
+            let ctx_path = clone_dir.join(".taskflow/context.json");
+            let mut ctx: WorkspaceContextFile =
+                serde_json::from_slice(&std::fs::read(&ctx_path).unwrap()).unwrap();
+            assert_eq!(ctx.context_revision, old_rev);
+            let orphan_rev = old_rev + 1;
+            ctx.context_revision = orphan_rev;
+            ctx.updated_at = "2026-12-29T13:03:04Z".to_string();
+            std::fs::write(&ctx_path, serde_json::to_vec_pretty(&ctx).unwrap()).unwrap();
+            let sess_dir = clone_dir.join(".taskflow/sessions");
+            std::fs::create_dir_all(&sess_dir).unwrap();
+            std::fs::write(
+                sess_dir.join("main.jsonl"),
+                "{\"kind\":\"SESSION_CLOSED\",\"reason\":\"idle_ttl_reclaimed\"}\n",
+            )
+            .unwrap();
+            run_git(&clone_dir, &["add", "-A"]);
+            run_git(
+                &clone_dir,
+                &[
+                    "commit",
+                    "-m",
+                    &format!("checkpoint(NODE_QUIESCE): ws={ws_id} epoch={epoch} rev={orphan_rev}"),
+                ],
+            );
+            let orphan_sha = run_git(&clone_dir, &["rev-parse", "HEAD"]);
+            run_git(
+                &clone_dir,
+                &["push", "origin", &format!("HEAD:refs/heads/{branch}")],
+            );
+            (orphan_rev, orphan_sha)
+        };
+
+    // Case 1: Formal draft dispatch self-heals orphaned NODE_QUIESCE branch advance.
+    let ws_disp = create_and_bind("ws-orphan-disp").await;
+    let (orphan_rev, orphan_sha) = push_orphan_node_quiesce(
+        &ws_disp.workspace_id,
+        ws_disp.current_epoch,
+        ws_disp.context_revision,
+        "disp",
+    );
+    let draft: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&serde_json::json!({
+            "raw_content": "正式分派自愈测试草案"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let disp: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws_disp.workspace_id.clone(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: Some("自愈分派任务".into()),
+            agent_profile: None,
+            session_target: None,
+            trigger_immediately: Some(false),
+            handover_attachments: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let handover_sha = disp
+        .handover_commit_sha
+        .expect("formal dispatch must produce handover commit after orphan self-heal");
+    let states_disp: Vec<AuthoritativeWorkspaceState> = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/states",
+            ws_disp.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rec_state = states_disp
+        .iter()
+        .find(|s| s.context_revision == orphan_rev)
+        .expect("reconciled orphan rev must exist in authoritative_workspace_states");
+    assert_eq!(rec_state.git_commit_sha, orphan_sha);
+    assert_eq!(
+        rec_state.committed_by_node.as_deref(),
+        Some("control-reconcile")
+    );
+    assert_eq!(rec_state.commit_reason, "NODE_QUIESCE");
+    let disp_bare = ctrl_root
+        .join("git-repos")
+        .join(format!("{}.git", ws_disp.workspace_id));
+    let handover_parent = run_git(&disp_bare, &["rev-parse", &format!("{handover_sha}^")]);
+    assert_eq!(
+        handover_parent, orphan_sha,
+        "handover commit must descend directly from reconciled orphan NODE_QUIESCE commit"
+    );
+
+    // Case 2: Reattach after Agent restart reconciles orphaned NODE_QUIESCE commit before activation.
+    let ws_re = create_and_bind("ws-orphan-reattach").await;
+    let (re_orphan_rev, re_orphan_sha) = push_orphan_node_quiesce(
+        &ws_re.workspace_id,
+        ws_re.current_epoch,
+        ws_re.context_revision,
+        "reattach",
+    );
+    shutdown_app(agent_h).await;
+    // Remove runtime_state.json so agent_h2 starts without hosting ws_re, exercising
+    // Control's 404 -> CONTROL_WORKSPACES_REATTACH_IDLE -> orphan reconcile path.
+    let _ = std::fs::remove_file(
+        node_ws
+            .join("workspaces")
+            .join(&ws_re.workspace_id)
+            .join(".taskflow/runtime_state.json"),
+    );
+    let (agent_h2, _) =
+        start_agent("node-a", &node_ws, &node_scratch, &ctrl_url, Some(cls), "").await;
+    wait_for_node(&client, &ctrl_url, adm, "node-a").await;
+
+    // Trigger `/stream` on unhosted workspace -> CONTROL_WORKSPACES_REATTACH_IDLE -> reconcile before activate.
+    let stream_resp = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/stream",
+            ws_re.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        stream_resp.status().is_success(),
+        "stream reattach must succeed, got {}",
+        stream_resp.status()
+    );
+    drop(stream_resp);
+
+    let ws_re_after: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_re.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_re_after.workspace.context_revision, re_orphan_rev);
+    assert_eq!(
+        ws_re_after.workspace.head_commit_sha.as_deref(),
+        Some(re_orphan_sha.as_str()),
+        "reattach must advance DB head_commit_sha to orphan commit instead of rewinding Agent HEAD"
+    );
+    let states_re: Vec<AuthoritativeWorkspaceState> = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/states",
+            ws_re.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let re_state = states_re
+        .iter()
+        .find(|s| s.context_revision == re_orphan_rev)
+        .expect("reattach must persist reconciled orphan state");
+    assert_eq!(re_state.git_commit_sha, re_orphan_sha);
+    assert_eq!(
+        re_state.committed_by_node.as_deref(),
+        Some("control-reconcile")
+    );
+    let agent_local_head = run_git(
+        &node_ws.join("workspaces").join(&ws_re.workspace_id),
+        &["rev-parse", "HEAD"],
+    );
+    assert_eq!(
+        agent_local_head, re_orphan_sha,
+        "Agent local HEAD after reattach must stay at reconciled orphan commit"
+    );
+
+    shutdown_app(agent_h2).await;
+    shutdown_app(ctrl_h).await;
+}

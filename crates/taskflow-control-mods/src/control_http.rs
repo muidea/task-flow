@@ -6485,7 +6485,29 @@ pub(crate) async fn commit_and_maybe_dispatch_workspace_files(
             .await
         {
             Ok(v) => v,
-            Err(TaskFlowError::Conflict(msg)) if attempt + 1 < max_attempts => {
+            Err(TaskFlowError::Conflict(msg))
+                if expected_base.is_none() && attempt + 1 < max_attempts =>
+            {
+                if msg.contains("concurrent branch advance") && attempt >= 2 {
+                    match crate::state_ledger::reconcile_orphan_builtin_git_head_if_needed(
+                        &lease,
+                        &gl,
+                        &ws,
+                        Some(&branch),
+                    )
+                    .await
+                    {
+                        Ok(Some(_)) => continue,
+                        Ok(None) => {}
+                        Err(rec_err) => {
+                            tracing::warn!(
+                                workspace_id = %ws.workspace_id,
+                                error = %rec_err,
+                                "orphan BuiltinGit reconcile check failed during file mutation retry"
+                            );
+                        }
+                    }
+                }
                 tracing::debug!(
                     workspace_id = %ws.workspace_id,
                     attempt = attempt + 1,
@@ -6495,6 +6517,37 @@ pub(crate) async fn commit_and_maybe_dispatch_workspace_files(
                 tokio::time::sleep(Duration::from_millis(((attempt as u64 + 1) * 50).min(300)))
                     .await;
                 continue;
+            }
+            Err(TaskFlowError::Conflict(msg))
+                if expected_base.is_some() && msg.contains("concurrent branch advance") =>
+            {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let fresh_ws = lease.get_workspace(ws_id).await?;
+                if fresh_ws.head_commit_sha != ws.head_commit_sha {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "workspace '{}' changed concurrently on control plane (expected commit {}, current {:?})",
+                        fresh_ws.workspace_id,
+                        expected_base.as_deref().unwrap_or(""),
+                        fresh_ws.head_commit_sha
+                    ))
+                    .into());
+                }
+                if let Ok(Some(reconciled)) =
+                    crate::state_ledger::reconcile_orphan_builtin_git_head_if_needed(
+                        &lease,
+                        &gl,
+                        &fresh_ws,
+                        Some(&branch),
+                    )
+                    .await
+                {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "workspace '{}' reconciled stale head {:?} -> {:?} from BuiltinGit; reload and retry",
+                        fresh_ws.workspace_id, fresh_ws.head_commit_sha, reconciled.head_commit_sha
+                    ))
+                    .into());
+                }
+                return Err(TaskFlowError::Conflict(msg).into());
             }
             Err(err) => return Err(err.into()),
         };
@@ -6753,123 +6806,171 @@ pub(crate) async fn commit_context_refresh_files_and_patch_metadata(
         .git_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let ws = lease.get_workspace(ws_id).await?;
-    let base_ref = match &ws.git_source {
-        GitRepoSource::BuiltinManaged { base_ref } => base_ref.clone(),
-        GitRepoSource::External { .. } => {
-            return Err(TaskFlowError::InvalidRequest(
-                "online file editing is only supported for BUILTIN_MANAGED workspaces".into(),
-            )
-            .into());
-        }
-    };
-    if ws.status == WorkspaceStatus::Migrating {
-        return Err(TaskFlowError::Conflict(format!(
-            "workspace '{}' is currently migrating; try again after migration finishes",
-            ws.workspace_id
-        ))
-        .into());
-    }
-    if let Some(exp_ver) = expected_metadata_version
-        && ws.metadata_version != exp_ver
-    {
-        return Err(TaskFlowError::Conflict(format!(
-            "workspace '{}' metadata_version changed concurrently (expected v{exp_ver}, current v{})",
-            ws.workspace_id, ws.metadata_version
-        ))
-        .into());
-    }
-    let expected_base = base_commit_sha
+    let mut effective_expected_base = base_commit_sha
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    if let Some(ref exp) = expected_base
-        && ws.head_commit_sha.as_deref() != Some(exp.as_str())
-    {
-        return Err(TaskFlowError::Conflict(format!(
-            "workspace '{}' changed concurrently on control plane (expected commit {}, current {:?})",
-            ws.workspace_id, exp, ws.head_commit_sha
-        ))
-        .into());
-    }
-
-    let branch = if ws.current_epoch > 0 {
-        format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch)
-    } else {
-        lease
-            .list_workspace_states(&ws.workspace_id)
-            .await
-            .ok()
-            .and_then(|states| states.into_iter().next())
-            .map(|st| st.git_branch)
-            .filter(|b| !b.is_empty())
-            .unwrap_or(base_ref)
-    };
-    let effective_goal = new_common_goal
-        .as_deref()
-        .map(str::trim)
-        .filter(|g| !g.is_empty())
-        .unwrap_or(ws.common_goal.as_str());
-    let new_rev = ws.context_revision + 1;
-    let prev_oid = ws.head_commit_sha.clone();
-    let (out, changed_paths) = gl
-        .mutate_workspace_files_extended(
-            &ws.workspace_id,
-            &branch,
-            prev_oid.as_deref(),
-            ws.current_epoch,
-            new_rev,
-            effective_goal,
-            &ws.retention_policy,
-            &ops,
-            commit_message,
-        )
-        .await?;
-
-    if out.no_op {
-        let patched = lease
-            .patch_workspace_with_expected_metadata_version(
-                ws_id,
-                expected_metadata_version,
-                PatchWorkspaceRequest {
-                    common_goal: new_common_goal,
-                    context_manifest: new_context_manifest,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        return Ok((patched, None));
-    }
-
-    let mut updated_ws = match lease
-        .record_workspace_file_commit_and_patch_metadata(
-            &ws.workspace_id,
-            ws.current_epoch,
-            prev_oid.as_deref(),
-            out.context_revision,
-            &out.git_branch,
-            &out.commit_sha,
-            &out.context_digest_sha256,
-            CommitReason::ManualEdit,
-            expected_metadata_version,
-            new_common_goal,
-            new_context_manifest,
-        )
-        .await
-    {
-        Ok(w) => w,
-        Err(db_err) => {
-            let _ = gl
-                .rollback_branch_ref_if_matches(
-                    &ws.workspace_id,
-                    &out.git_branch,
-                    &out.commit_sha,
-                    out.parent_commit_sha.as_deref(),
+    const MAX_ATTEMPTS: usize = 4;
+    let mut commit_res = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        let ws = lease.get_workspace(ws_id).await?;
+        let base_ref = match &ws.git_source {
+            GitRepoSource::BuiltinManaged { base_ref } => base_ref.clone(),
+            GitRepoSource::External { .. } => {
+                return Err(TaskFlowError::InvalidRequest(
+                    "online file editing is only supported for BUILTIN_MANAGED workspaces".into(),
                 )
-                .await;
-            return Err(db_err.into());
+                .into());
+            }
+        };
+        if ws.status == WorkspaceStatus::Migrating {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{}' is currently migrating; try again after migration finishes",
+                ws.workspace_id
+            ))
+            .into());
         }
-    };
+        if let Some(exp_ver) = expected_metadata_version
+            && ws.metadata_version != exp_ver
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{}' metadata_version changed concurrently (expected v{exp_ver}, current v{})",
+                ws.workspace_id, ws.metadata_version
+            ))
+            .into());
+        }
+        if let Some(ref exp) = effective_expected_base
+            && ws.head_commit_sha.as_deref() != Some(exp.as_str())
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{}' changed concurrently on control plane (expected commit {}, current {:?})",
+                ws.workspace_id, exp, ws.head_commit_sha
+            ))
+            .into());
+        }
+
+        let branch = if ws.current_epoch > 0 {
+            format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch)
+        } else {
+            lease
+                .list_workspace_states(&ws.workspace_id)
+                .await
+                .ok()
+                .and_then(|states| states.into_iter().next())
+                .map(|st| st.git_branch)
+                .filter(|b| !b.is_empty())
+                .unwrap_or(base_ref)
+        };
+        let effective_goal = new_common_goal
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .unwrap_or(ws.common_goal.as_str());
+        let new_rev = ws.context_revision + 1;
+        let prev_oid = ws.head_commit_sha.clone();
+        let (out, changed_paths) = match gl
+            .mutate_workspace_files_extended(
+                &ws.workspace_id,
+                &branch,
+                prev_oid.as_deref(),
+                ws.current_epoch,
+                new_rev,
+                effective_goal,
+                &ws.retention_policy,
+                &ops,
+                commit_message,
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(TaskFlowError::Conflict(msg))
+                if msg.contains("concurrent branch advance") && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis((attempt as u64 + 1) * 50)).await;
+                    continue;
+                }
+                if let Ok(Some(reconciled)) =
+                    crate::state_ledger::reconcile_orphan_builtin_git_head_if_needed(
+                        &lease,
+                        &gl,
+                        &ws,
+                        Some(&branch),
+                    )
+                    .await
+                {
+                    if effective_expected_base.is_none()
+                        || effective_expected_base.as_deref() == ws.head_commit_sha.as_deref()
+                    {
+                        if effective_expected_base.is_some() {
+                            effective_expected_base = reconciled.head_commit_sha.clone();
+                        }
+                        continue;
+                    }
+                    return Err(TaskFlowError::Conflict(format!(
+                        "workspace '{}' reconciled stale head {:?} -> {:?} from BuiltinGit; reload and retry",
+                        ws.workspace_id, ws.head_commit_sha, reconciled.head_commit_sha
+                    ))
+                    .into());
+                }
+                return Err(TaskFlowError::Conflict(msg).into());
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        if out.no_op {
+            let patched = lease
+                .patch_workspace_with_expected_metadata_version(
+                    ws_id,
+                    expected_metadata_version,
+                    PatchWorkspaceRequest {
+                        common_goal: new_common_goal.clone(),
+                        context_manifest: new_context_manifest.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            return Ok((patched, None));
+        }
+
+        let updated_ws = match lease
+            .record_workspace_file_commit_and_patch_metadata(
+                &ws.workspace_id,
+                ws.current_epoch,
+                prev_oid.as_deref(),
+                out.context_revision,
+                &out.git_branch,
+                &out.commit_sha,
+                &out.context_digest_sha256,
+                CommitReason::ManualEdit,
+                expected_metadata_version,
+                new_common_goal.clone(),
+                new_context_manifest.clone(),
+            )
+            .await
+        {
+            Ok(w) => w,
+            Err(db_err) => {
+                let _ = gl
+                    .rollback_branch_ref_if_matches(
+                        &ws.workspace_id,
+                        &out.git_branch,
+                        &out.commit_sha,
+                        out.parent_commit_sha.as_deref(),
+                    )
+                    .await;
+                return Err(db_err.into());
+            }
+        };
+        commit_res = Some((updated_ws, out, changed_paths));
+        break;
+    }
+    let (mut updated_ws, out, changed_paths) = commit_res.ok_or_else(|| {
+        TaskFlowError::Conflict(format!(
+            "workspace '{}' changed concurrently on control plane; retry shortly",
+            ws_id
+        ))
+    })?;
 
     {
         let repo_handle = s.repo_handle.clone();
