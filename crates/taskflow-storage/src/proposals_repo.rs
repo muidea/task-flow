@@ -713,11 +713,12 @@ impl TaskFlowRepo {
     /// Updates per-binding zero-hit streaks and L0 cold demotion inside the caller's telemetry
     /// transaction. When a binding reaches `cold_binding_zero_hit_turns` consecutive zero-hit
     /// turns, marks `is_cold = 1` and upserts a deduped L2 `SharedBindingColdCleanup` proposal.
+    /// Returns `true` iff any binding flipped between cold and hot (`is_cold` changed).
     pub(crate) async fn record_shared_binding_turn_hits_tx(
         conn: &mut SqliteConnection,
         workspace_id: &str,
         hit_aliases: &[String],
-    ) -> TaskFlowResult<()> {
+    ) -> TaskFlowResult<bool> {
         let bound_aliases: Vec<(String,)> = sqlx::query_as(
             "SELECT alias FROM workspace_shared_context_bindings WHERE workspace_id = ? ORDER BY alias ASC",
         )
@@ -726,7 +727,7 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
         if bound_aliases.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let policy = ensure_automation_policy_row_tx(conn).await?.into_model();
         let threshold = policy.cold_binding_zero_hit_turns.max(1);
@@ -756,9 +757,11 @@ impl TaskFlowRepo {
             .collect();
 
         let now = now_utc_str();
+        let mut any_cold_flipped = false;
         for (alias,) in bound_aliases {
             let key = alias.to_ascii_lowercase();
             let prev = existing_map.get(&key);
+            let prev_is_cold = prev.is_some_and(|p| p.is_cold);
             let prev_health = prev
                 .map(|p| p.binding_health_status)
                 .unwrap_or(SharedBindingSyncHealth::Ok);
@@ -769,6 +772,9 @@ impl TaskFlowRepo {
             let prev_streak = prev.map(|p| p.zero_hit_streak).unwrap_or(0);
 
             if hits_low.contains(&key) {
+                if prev_is_cold {
+                    any_cold_flipped = true;
+                }
                 let next_health = if prev_health == SharedBindingSyncHealth::Cold {
                     SharedBindingSyncHealth::Ok
                 } else {
@@ -799,6 +805,9 @@ impl TaskFlowRepo {
             } else {
                 let next_streak = prev_streak.saturating_add(1);
                 let next_cold = next_streak >= threshold;
+                if next_cold != prev_is_cold {
+                    any_cold_flipped = true;
+                }
                 let next_health = if next_cold
                     && matches!(
                         prev_health,
@@ -833,7 +842,7 @@ impl TaskFlowRepo {
                 .await
                 .map_err(db_err)?;
 
-                if next_cold && (prev.is_none_or(|p| !p.is_cold) || next_streak == threshold) {
+                if next_cold && (!prev_is_cold || next_streak == threshold) {
                     let fp = format!("cold_binding:{workspace_id}:{key}");
                     let prop_inp = UpsertPendingProposalInput {
                         fingerprint: fp,
@@ -869,7 +878,7 @@ impl TaskFlowRepo {
                 }
             }
         }
-        Ok(())
+        Ok(any_cold_flipped)
     }
 }
 
@@ -1084,17 +1093,22 @@ mod tests {
         .await
         .unwrap();
 
-        for _ in 0..30 {
+        let mut flipped_turns = Vec::new();
+        for turn in 1..=31 {
             let mut tx = repo.begin_write().await.unwrap();
-            TaskFlowRepo::record_shared_binding_turn_hits_tx(&mut tx, "WS-P3", &[])
+            let flipped = TaskFlowRepo::record_shared_binding_turn_hits_tx(&mut tx, "WS-P3", &[])
                 .await
                 .unwrap();
             tx.commit().await.unwrap();
+            if flipped {
+                flipped_turns.push(turn);
+            }
         }
+        assert_eq!(flipped_turns, vec![30]);
         let states = repo.list_shared_binding_sync_states("WS-P3").await.unwrap();
         assert_eq!(states.len(), 1);
         assert!(states[0].is_cold);
-        assert_eq!(states[0].zero_hit_streak, 30);
+        assert_eq!(states[0].zero_hit_streak, 31);
         assert_eq!(
             states[0].binding_health_status,
             SharedBindingSyncHealth::Cold
@@ -1112,9 +1126,9 @@ mod tests {
             .unwrap();
         assert_eq!(props.total, 1);
 
-        // Next turn hits the alias -> resets streak and clears cold state.
+        // Next turn hits the alias -> resets streak, clears cold state, and reports flip=true.
         let mut tx = repo.begin_write().await.unwrap();
-        TaskFlowRepo::record_shared_binding_turn_hits_tx(
+        let reheat_flipped = TaskFlowRepo::record_shared_binding_turn_hits_tx(
             &mut tx,
             "WS-P3",
             &["cold-alias".to_string()],
@@ -1122,6 +1136,7 @@ mod tests {
         .await
         .unwrap();
         tx.commit().await.unwrap();
+        assert!(reheat_flipped);
         let states_after = repo.list_shared_binding_sync_states("WS-P3").await.unwrap();
         assert!(!states_after[0].is_cold);
         assert_eq!(states_after[0].zero_hit_streak, 0);

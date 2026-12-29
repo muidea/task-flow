@@ -175,11 +175,17 @@ fn render_shared_index_markdown(
             out.push('\n');
             continue;
         }
-        let header_suffix = if st.materialization_mode == SharedMaterializationMode::ZeroCopyPointer
-        {
-            " — ZERO_COPY_POINTER"
+        let mut suffix_parts = Vec::new();
+        if st.materialization_mode == SharedMaterializationMode::ZeroCopyPointer {
+            suffix_parts.push("ZERO_COPY_POINTER");
+        }
+        if st.sync_health == SharedBindingSyncHealth::Cold {
+            suffix_parts.push("COLD (auto-demoted from hot anchor)");
+        }
+        let header_suffix = if suffix_parts.is_empty() {
+            String::new()
         } else {
-            ""
+            format!(" — {}", suffix_parts.join(" · "))
         };
         out.push_str(&format!(
             "## `{}` (`{}`){header_suffix}\n",
@@ -725,7 +731,9 @@ pub async fn resolve_workspace_shared_context_with_options(
                 }
 
                 let summary_effective = policy.include_delivery_summary && include_delivery_summary;
-                let data_rev_suffix = if !policy.data_export_snapshots.is_empty()
+                let include_data_exports = version_mode == SharedVersionMode::FollowLatest;
+                let data_rev_suffix = if include_data_exports
+                    && !policy.data_export_snapshots.is_empty()
                     && policy.data_export_revision > 0
                 {
                     format!("+d{}", policy.data_export_revision)
@@ -734,12 +742,8 @@ pub async fn resolve_workspace_shared_context_with_options(
                 };
                 let source_label = match version_mode {
                     SharedVersionMode::PinnedCommit => match resolved_commit.as_deref() {
-                        Some(sha) => format!(
-                            "ws:{}@{}{data_rev_suffix}",
-                            source_ws.workspace_id,
-                            short_sha(sha)
-                        ),
-                        None => format!("ws:{}@none{data_rev_suffix}", source_ws.workspace_id),
+                        Some(sha) => format!("ws:{}@{}", source_ws.workspace_id, short_sha(sha)),
+                        None => format!("ws:{}@none", source_ws.workspace_id),
                     },
                     _ if summary_effective => {
                         format!(
@@ -940,115 +944,161 @@ pub async fn resolve_workspace_shared_context_with_options(
                     }
                 }
 
-                // Resolve Track 2 declarative `$DATA` repository contract exports.
+                // Resolve Track 2 declarative `$DATA` repository contract exports (FollowLatest only,
+                // keeping PinnedCommit consumers byte-for-byte immutable).
                 let mut binding_mat_mode = SharedMaterializationMode::Projected;
                 let mut binding_pointer_mount: Option<String> = None;
-                for snap in &policy.data_export_snapshots {
-                    let matched_ro = normalize_git_repo_url_for_topology(&snap.git_repo_url)
-                        .and_then(|norm| consumer_ro_repos.get(&norm));
-                    if let Some((consumer_repo_id, consumer_mount_path)) = matched_ro {
-                        binding_mat_mode = SharedMaterializationMode::ZeroCopyPointer;
-                        binding_pointer_mount = Some(consumer_mount_path.clone());
-                        let mut cp_files: Vec<ContractPointerFileRef> = snap
-                            .files
-                            .iter()
-                            .filter(|f| !f.exceeds_limit)
-                            .map(|f| ContractPointerFileRef {
-                                rel_path: f.rel_path.clone(),
-                                sha256: f.sha256.clone(),
-                                size_bytes: f.size_bytes,
-                                line_count: f.line_count,
-                                headings: f.headings.clone(),
-                            })
-                            .collect();
-                        let mut cp = ContractPointerEntry {
-                            alias: inp.alias.clone(),
-                            source_workspace_id: source_ws.workspace_id.clone(),
-                            source_repo_id: snap.repo_id.clone(),
-                            consumer_repo_id: consumer_repo_id.clone(),
-                            consumer_mount_path: consumer_mount_path.clone(),
-                            commit_sha: snap.commit_sha.clone(),
-                            files: cp_files.clone(),
-                            oversized_paths: snap.oversized_paths.clone(),
-                        };
-                        if serde_json::to_vec(&cp).map(|b| b.len()).unwrap_or(0)
-                            > CONTRACT_POINTER_MAX_JSON_BYTES
-                        {
-                            for cf in &mut cp_files {
-                                cf.headings.clear();
+                let mut b_contract_pointers: Vec<ContractPointerEntry> = Vec::new();
+                if include_data_exports {
+                    for snap in &policy.data_export_snapshots {
+                        let matched_ro = normalize_git_repo_url_for_topology(&snap.git_repo_url)
+                            .and_then(|norm| consumer_ro_repos.get(&norm));
+                        if let Some((consumer_repo_id, consumer_mount_path)) = matched_ro {
+                            binding_mat_mode = SharedMaterializationMode::ZeroCopyPointer;
+                            binding_pointer_mount = Some(consumer_mount_path.clone());
+                            let mut cp_files: Vec<ContractPointerFileRef> = Vec::new();
+                            for f in &snap.files {
+                                if f.exceeds_limit {
+                                    continue;
+                                }
+                                if !taskflow_proto::is_exportable_data_repo_path(&f.rel_path) {
+                                    let msg = format!(
+                                        "binding '{}': skipped invalid $DATA export path '{}/{}'",
+                                        inp.alias, snap.repo_id, f.rel_path
+                                    );
+                                    b_warns.push(msg.clone());
+                                    warnings.push(msg);
+                                    continue;
+                                }
+                                let mut scrubbed_headings = f.headings.clone();
+                                let mut heading_secret_hits = 0usize;
+                                for h in &mut scrubbed_headings {
+                                    let (sc, hits) = scrub_shared_text(&h.title, &source_secrets);
+                                    h.title = sc;
+                                    heading_secret_hits += hits;
+                                }
+                                if heading_secret_hits > 0 {
+                                    scrubbed_headings.clear();
+                                    b_redactions += heading_secret_hits;
+                                    total_redaction_hits += heading_secret_hits;
+                                    let msg = format!(
+                                        "binding '{}': cleared headings for '{}/{}' due to secret redaction hit ({heading_secret_hits})",
+                                        inp.alias, snap.repo_id, f.rel_path
+                                    );
+                                    b_warns.push(msg.clone());
+                                    warnings.push(msg.clone());
+                                    sync_warnings.push(msg);
+                                }
+                                cp_files.push(ContractPointerFileRef {
+                                    rel_path: f.rel_path.clone(),
+                                    sha256: f.sha256.clone(),
+                                    size_bytes: f.size_bytes,
+                                    line_count: f.line_count,
+                                    headings: scrubbed_headings,
+                                });
                             }
-                            cp.files = cp_files;
-                        }
-                        for cf in cp.files.iter().take(2) {
-                            if !key_rel_paths.iter().any(|p| p == &cf.rel_path) {
-                                key_rel_paths.push(cf.rel_path.clone());
-                            }
-                        }
-                        contract_pointers.push(cp);
-                        for ov in &snap.oversized_paths {
-                            let msg = format!(
-                                "EXPORT_FILE_EXCEEDS_LIMIT: {}/{} exceeds {MAX_SHARED_DOC_BYTES} bytes (read via ZERO_COPY_POINTER at $TASKFLOW_DATA_DIR/{})",
-                                snap.repo_id, ov, consumer_mount_path
-                            );
-                            b_warns.push(msg.clone());
-                            warnings.push(msg.clone());
-                            sync_warnings.push(msg);
-                        }
-                    } else {
-                        let mut warned_ov = BTreeSet::new();
-                        for f in &snap.files {
-                            if f.exceeds_limit {
-                                warned_ov.insert(f.rel_path.clone());
-                                let msg = format!(
-                                    "EXPORT_FILE_EXCEEDS_LIMIT: {}/{} ({} > {MAX_SHARED_DOC_BYTES} bytes); split document or mount repo read-only for ZERO_COPY_POINTER",
-                                    snap.repo_id, f.rel_path, f.size_bytes
-                                );
-                                b_warns.push(msg.clone());
-                                warnings.push(msg.clone());
-                                sync_warnings.push(msg);
-                                continue;
-                            }
-                            let Some(ref raw_text) = f.content else {
-                                continue;
+                            let safe_oversized: Vec<String> = snap
+                                .oversized_paths
+                                .iter()
+                                .filter(|p| taskflow_proto::is_exportable_data_repo_path(p))
+                                .cloned()
+                                .collect();
+                            let mut cp = ContractPointerEntry {
+                                alias: inp.alias.clone(),
+                                source_workspace_id: source_ws.workspace_id.clone(),
+                                source_repo_id: snap.repo_id.clone(),
+                                consumer_repo_id: consumer_repo_id.clone(),
+                                consumer_mount_path: consumer_mount_path.clone(),
+                                commit_sha: snap.commit_sha.clone(),
+                                files: cp_files.clone(),
+                                oversized_paths: safe_oversized.clone(),
                             };
-                            let (scrubbed, hits) = scrub_shared_text(raw_text, &source_secrets);
-                            b_redactions += hits;
-                            total_redaction_hits += hits;
-                            let rel_path = format!(
-                                "workspaces/{}/data/{}/{}",
-                                inp.alias, snap.repo_id, f.rel_path
-                            );
-                            if !seen_rel_paths.insert(rel_path.to_ascii_lowercase()) {
-                                conflicts.push(format!("duplicate materialized path '{rel_path}'"));
-                                continue;
+                            if serde_json::to_vec(&cp).map(|b| b.len()).unwrap_or(0)
+                                > CONTRACT_POINTER_MAX_JSON_BYTES
+                            {
+                                for cf in &mut cp_files {
+                                    cf.headings.clear();
+                                }
+                                cp.files = cp_files;
                             }
-                            let size_bytes = scrubbed.len() as u64;
-                            let sha256 = compute_sha256_hex(scrubbed.as_bytes());
-                            b_bytes = b_bytes.saturating_add(size_bytes);
-                            key_rel_paths.push(rel_path.clone());
-                            b_files.push(ResolvedSharedContextFileSummary {
-                                rel_path: rel_path.clone(),
-                                source_label: source_label.clone(),
-                                sha256: sha256.clone(),
-                                size_bytes,
-                            });
-                            b_resolved_files.push(ResolvedSharedContextFile {
-                                rel_path,
-                                source_label: source_label.clone(),
-                                sha256,
-                                size_bytes,
-                                content: scrubbed,
-                            });
-                        }
-                        for ov in &snap.oversized_paths {
-                            if warned_ov.insert(ov.clone()) {
+                            for cf in cp.files.iter().take(2) {
+                                if !key_rel_paths.iter().any(|p| p == &cf.rel_path) {
+                                    key_rel_paths.push(cf.rel_path.clone());
+                                }
+                            }
+                            b_contract_pointers.push(cp);
+                            for ov in &safe_oversized {
                                 let msg = format!(
-                                    "EXPORT_FILE_EXCEEDS_LIMIT: {}/{} (> {MAX_SHARED_DOC_BYTES} bytes); split document or mount repo read-only for ZERO_COPY_POINTER",
-                                    snap.repo_id, ov
+                                    "EXPORT_FILE_EXCEEDS_LIMIT: {}/{} exceeds {MAX_SHARED_DOC_BYTES} bytes (read via ZERO_COPY_POINTER at $TASKFLOW_DATA_DIR/{})",
+                                    snap.repo_id, ov, consumer_mount_path
                                 );
                                 b_warns.push(msg.clone());
                                 warnings.push(msg.clone());
                                 sync_warnings.push(msg);
+                            }
+                        } else {
+                            let mut warned_ov = BTreeSet::new();
+                            for f in &snap.files {
+                                if !taskflow_proto::is_exportable_data_repo_path(&f.rel_path) {
+                                    continue;
+                                }
+                                if f.exceeds_limit {
+                                    warned_ov.insert(f.rel_path.clone());
+                                    let msg = format!(
+                                        "EXPORT_FILE_EXCEEDS_LIMIT: {}/{} ({} > {MAX_SHARED_DOC_BYTES} bytes); split document or mount repo read-only for ZERO_COPY_POINTER",
+                                        snap.repo_id, f.rel_path, f.size_bytes
+                                    );
+                                    b_warns.push(msg.clone());
+                                    warnings.push(msg.clone());
+                                    sync_warnings.push(msg);
+                                    continue;
+                                }
+                                let Some(ref raw_text) = f.content else {
+                                    continue;
+                                };
+                                let (scrubbed, hits) = scrub_shared_text(raw_text, &source_secrets);
+                                b_redactions += hits;
+                                total_redaction_hits += hits;
+                                let rel_path = format!(
+                                    "workspaces/{}/data/{}/{}",
+                                    inp.alias, snap.repo_id, f.rel_path
+                                );
+                                if !seen_rel_paths.insert(rel_path.to_ascii_lowercase()) {
+                                    conflicts
+                                        .push(format!("duplicate materialized path '{rel_path}'"));
+                                    continue;
+                                }
+                                let size_bytes = scrubbed.len() as u64;
+                                let sha256 = compute_sha256_hex(scrubbed.as_bytes());
+                                b_bytes = b_bytes.saturating_add(size_bytes);
+                                key_rel_paths.push(rel_path.clone());
+                                b_files.push(ResolvedSharedContextFileSummary {
+                                    rel_path: rel_path.clone(),
+                                    source_label: source_label.clone(),
+                                    sha256: sha256.clone(),
+                                    size_bytes,
+                                });
+                                b_resolved_files.push(ResolvedSharedContextFile {
+                                    rel_path,
+                                    source_label: source_label.clone(),
+                                    sha256,
+                                    size_bytes,
+                                    content: scrubbed,
+                                });
+                            }
+                            for ov in &snap.oversized_paths {
+                                if !taskflow_proto::is_exportable_data_repo_path(ov) {
+                                    continue;
+                                }
+                                if warned_ov.insert(ov.clone()) {
+                                    let msg = format!(
+                                        "EXPORT_FILE_EXCEEDS_LIMIT: {}/{} (> {MAX_SHARED_DOC_BYTES} bytes); split document or mount repo read-only for ZERO_COPY_POINTER",
+                                        snap.repo_id, ov
+                                    );
+                                    b_warns.push(msg.clone());
+                                    warnings.push(msg.clone());
+                                    sync_warnings.push(msg);
+                                }
                             }
                         }
                     }
@@ -1082,6 +1132,7 @@ pub async fn resolve_workspace_shared_context_with_options(
                     quota_isolated_aliases.push(inp.alias.clone());
                     b_files.clear();
                     key_rel_paths.clear();
+                    binding_pointer_mount = None;
                     (
                         SharedBindingSyncHealth::QuotaIsolated,
                         Some(detail.clone()),
@@ -1090,6 +1141,7 @@ pub async fn resolve_workspace_shared_context_with_options(
                 } else {
                     accepted_files_bytes = accepted_files_bytes.saturating_add(b_bytes);
                     files.extend(b_resolved_files);
+                    contract_pointers.extend(b_contract_pointers);
                     (SharedBindingSyncHealth::Ok, None, None)
                 };
                 let st_rec = sync_states_map.get(&inp.alias.to_ascii_lowercase());
@@ -1116,10 +1168,14 @@ pub async fn resolve_workspace_shared_context_with_options(
                     source_label: source_label.clone(),
                     match_keywords: inp.match_keywords,
                     key_rel_paths: key_rel_paths.into_iter().take(2).collect(),
-                    resolved_version: resolved_commit
-                        .as_deref()
-                        .map(|s| short_sha(s).to_string())
-                        .or_else(|| Some(source_label.clone())),
+                    resolved_version: if version_mode == SharedVersionMode::FollowLatest {
+                        Some(source_label.clone())
+                    } else {
+                        resolved_commit
+                            .as_deref()
+                            .map(|s| short_sha(s).to_string())
+                            .or_else(|| Some(source_label.clone()))
+                    },
                     latest_version: latest_commit.as_deref().map(|s| short_sha(s).to_string()),
                     upstream_newer_available: newer,
                     sync_health,
@@ -1869,6 +1925,126 @@ fn derive_entry_title(rel_path: &str, content: &str, prev_title: Option<&str>) -
     rel_path.rsplit('/').next().unwrap_or(rel_path).to_string()
 }
 
+pub(crate) struct OriginPackRefreshCandidate {
+    pub entries: Vec<SharedKnowledgeEntryInput>,
+    pub new_digest: String,
+    pub total_bytes: u64,
+    pub synced_at: String,
+}
+
+/// Reads and strictly validates upstream `origin_rel_paths` for an origin-backed knowledge pack
+/// using the same Fail-Closed checks across background auto-sync, proposal dry-run, and apply.
+pub(crate) async fn load_and_validate_origin_pack_refresh(
+    repo: &TaskFlowRepo,
+    git_svc: &BuiltinGitService,
+    pack: &taskflow_proto::SharedKnowledgePack,
+) -> Result<OriginPackRefreshCandidate, String> {
+    let meta = pack
+        .origin_metadata
+        .as_ref()
+        .ok_or_else(|| "knowledge pack has no origin_metadata".to_string())?;
+    let origin_ws_id = meta.origin_workspace_id.trim();
+    if origin_ws_id.is_empty() {
+        return Err("origin_metadata.origin_workspace_id is empty".to_string());
+    }
+    let source_ws = repo
+        .get_workspace(origin_ws_id)
+        .await
+        .map_err(|e| format!("failed loading origin workspace '{origin_ws_id}': {e}"))?;
+    let head_sha = source_ws
+        .head_commit_sha
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("origin workspace '{origin_ws_id}' has no commit yet"))?;
+    let source_secrets = collect_workspace_redaction_secrets(repo, origin_ws_id).await;
+
+    let mut blob_entries: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+    let mut seen_origin_paths = BTreeSet::new();
+    for raw_rel in &meta.origin_rel_paths {
+        let norm = raw_rel
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_string();
+        if norm.is_empty() || !seen_origin_paths.insert(norm.to_ascii_lowercase()) {
+            continue;
+        }
+        let bytes_opt = git_svc
+            .read_regular_file_at_commit(origin_ws_id, head_sha, &norm)
+            .await
+            .map_err(|err| format!("failed reading '{norm}' at {head_sha}: {err}"))?;
+        blob_entries.push((norm, bytes_opt));
+    }
+
+    let new_digest = crate::self_inspection::compute_origin_paths_digest_from_blobs(&blob_entries);
+    let prev_titles: BTreeMap<String, String> = pack
+        .entries
+        .iter()
+        .map(|e| (e.path.clone(), e.title.clone()))
+        .collect();
+    let mut next_entries: Vec<SharedKnowledgeEntryInput> = Vec::new();
+    let mut total_bytes = 0u64;
+
+    for (norm_path, bytes_opt) in blob_entries {
+        let Some(bytes) = bytes_opt else {
+            continue;
+        };
+        if bytes.len() > MAX_SHARED_DOC_BYTES {
+            return Err(format!(
+                "file '{norm_path}' exceeds {MAX_SHARED_DOC_BYTES} bytes ({})",
+                bytes.len()
+            ));
+        }
+        if let Err(err) = validate_shared_text_bytes(&bytes, &norm_path) {
+            return Err(format!("file '{norm_path}' failed text validation: {err}"));
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let (_scrubbed, hits) = scrub_shared_text(&text, &source_secrets);
+        if hits > 0 {
+            return Err(format!(
+                "secret redaction hit ({hits}) detected in '{norm_path}'; auto-sync paused for human review"
+            ));
+        }
+        let entry_path = taskflow_proto::normalize_and_validate_shared_entry_path(&norm_path)
+            .unwrap_or_else(|_| {
+                norm_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&norm_path)
+                    .to_string()
+            });
+        let title = derive_entry_title(
+            &entry_path,
+            &text,
+            prev_titles.get(&entry_path).map(String::as_str),
+        );
+        total_bytes = total_bytes.saturating_add(text.len() as u64);
+        next_entries.push(SharedKnowledgeEntryInput {
+            path: entry_path,
+            title,
+            content_markdown: text.into_owned(),
+        });
+    }
+    if next_entries.is_empty() {
+        return Err(
+            "all origin_rel_paths were deleted or missing; auto-sync paused to avoid publishing an empty pack"
+                .to_string(),
+        );
+    }
+    if total_bytes > MAX_KNOWLEDGE_PACK_TOTAL_BYTES as u64 {
+        return Err(format!(
+            "refreshed pack exceeds {MAX_KNOWLEDGE_PACK_TOTAL_BYTES} bytes ({total_bytes})"
+        ));
+    }
+    let synced_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    Ok(OriginPackRefreshCandidate {
+        entries: next_entries,
+        new_digest,
+        total_bytes,
+        synced_at,
+    })
+}
+
 /// Automatically refreshes origin-backed `SharedKnowledgePack`s configured with `AUTO_ON_COMMIT`
 /// (or `AUTO_ON_IDLE` when the origin workspace is idle). Strictly Fail-Closed on redaction hits,
 /// non-UTF-8 content, oversize files/packs, or empty resulting packs (pauses auto-sync without
@@ -1937,11 +2113,9 @@ async fn auto_sync_origin_knowledge_packs_on_commit_with_git(
             return;
         }
     };
-    let Some(ref head_sha) = source_ws.head_commit_sha else {
+    if source_ws.head_commit_sha.is_none() {
         return;
-    };
-    let source_secrets = collect_workspace_redaction_secrets(repo, upstream_ws_id).await;
-    let now_rfc3339 = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    }
 
     for pack in packs {
         let Some(mut meta) = pack.origin_metadata.clone() else {
@@ -1956,135 +2130,39 @@ async fn auto_sync_origin_knowledge_packs_on_commit_with_git(
             continue;
         }
 
-        let mut blob_entries: Vec<(String, Option<Vec<u8>>)> = Vec::new();
-        let mut seen_origin_paths = BTreeSet::new();
-        let mut read_err: Option<String> = None;
-        for raw_rel in &meta.origin_rel_paths {
-            let norm = raw_rel
-                .trim()
-                .replace('\\', "/")
-                .trim_start_matches('/')
-                .to_string();
-            if norm.is_empty() || !seen_origin_paths.insert(norm.to_ascii_lowercase()) {
+        let cand = match load_and_validate_origin_pack_refresh(repo, git_svc, &pack).await {
+            Ok(c) => c,
+            Err(reason) => {
+                tracing::warn!(
+                    pack_id = %pack.pack_id,
+                    origin_ws = %upstream_ws_id,
+                    reason = %reason,
+                    "auto-sync origin pack Fail-Closed; paused for human review"
+                );
+                let _ = repo
+                    .record_shared_knowledge_pack_auto_sync_failure(&pack.pack_id, &reason)
+                    .await;
+                let affected_ws = repo
+                    .list_shared_knowledge_pack_references(&pack.pack_id)
+                    .await
+                    .map(|refs| refs.into_iter().map(|r| r.workspace_id).collect())
+                    .unwrap_or_default();
+                crate::proposals::emit_pack_auto_refresh_blocked_proposal(
+                    repo,
+                    &pack,
+                    &reason,
+                    affected_ws,
+                )
+                .await;
                 continue;
             }
-            match git_svc
-                .read_regular_file_at_commit(upstream_ws_id, head_sha, &norm)
-                .await
-            {
-                Ok(bytes_opt) => blob_entries.push((norm, bytes_opt)),
-                Err(err) => {
-                    read_err = Some(format!("failed reading '{norm}' at {head_sha}: {err}"));
-                    break;
-                }
-            }
-        }
-        if let Some(err) = read_err {
-            tracing::warn!(pack_id = %pack.pack_id, error = %err, "auto-sync origin pack read failed");
-            let _ = repo
-                .record_shared_knowledge_pack_auto_sync_failure(&pack.pack_id, &err)
-                .await;
+        };
+        if cand.new_digest == meta.origin_content_digest {
             continue;
         }
 
-        let new_digest =
-            crate::self_inspection::compute_origin_paths_digest_from_blobs(&blob_entries);
-        if new_digest == meta.origin_content_digest {
-            continue;
-        }
-
-        let prev_titles: BTreeMap<String, String> = pack
-            .entries
-            .iter()
-            .map(|e| (e.path.clone(), e.title.clone()))
-            .collect();
-        let mut next_entries: Vec<SharedKnowledgeEntryInput> = Vec::new();
-        let mut total_bytes = 0usize;
-        let mut fail_reason: Option<String> = None;
-
-        for (norm_path, bytes_opt) in blob_entries {
-            let Some(bytes) = bytes_opt else {
-                // Deleted upstream file is removed from the pack entry list on auto-sync.
-                continue;
-            };
-            if bytes.len() > MAX_SHARED_DOC_BYTES {
-                fail_reason = Some(format!(
-                    "file '{norm_path}' exceeds {MAX_SHARED_DOC_BYTES} bytes ({})",
-                    bytes.len()
-                ));
-                break;
-            }
-            if let Err(err) = validate_shared_text_bytes(&bytes, &norm_path) {
-                fail_reason = Some(format!("file '{norm_path}' failed text validation: {err}"));
-                break;
-            }
-            let text = String::from_utf8_lossy(&bytes);
-            let (_scrubbed, hits) = scrub_shared_text(&text, &source_secrets);
-            if hits > 0 {
-                fail_reason = Some(format!(
-                    "secret redaction hit ({hits}) detected in '{norm_path}'; auto-sync paused for human review"
-                ));
-                break;
-            }
-            let entry_path = taskflow_proto::normalize_and_validate_shared_entry_path(&norm_path)
-                .unwrap_or_else(|_| {
-                    norm_path
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(&norm_path)
-                        .to_string()
-                });
-            let title = derive_entry_title(
-                &entry_path,
-                &text,
-                prev_titles.get(&entry_path).map(String::as_str),
-            );
-            total_bytes = total_bytes.saturating_add(text.len());
-            next_entries.push(SharedKnowledgeEntryInput {
-                path: entry_path,
-                title,
-                content_markdown: text.into_owned(),
-            });
-        }
-
-        if fail_reason.is_none() && next_entries.is_empty() {
-            fail_reason = Some(
-                "all origin_rel_paths were deleted or missing; auto-sync paused to avoid publishing an empty pack"
-                    .to_string(),
-            );
-        }
-        if fail_reason.is_none() && total_bytes > MAX_KNOWLEDGE_PACK_TOTAL_BYTES {
-            fail_reason = Some(format!(
-                "refreshed pack exceeds {MAX_KNOWLEDGE_PACK_TOTAL_BYTES} bytes ({total_bytes})"
-            ));
-        }
-        if let Some(reason) = fail_reason {
-            tracing::warn!(
-                pack_id = %pack.pack_id,
-                origin_ws = %upstream_ws_id,
-                reason = %reason,
-                "auto-sync origin pack Fail-Closed; paused for human review"
-            );
-            let _ = repo
-                .record_shared_knowledge_pack_auto_sync_failure(&pack.pack_id, &reason)
-                .await;
-            let affected_ws = repo
-                .list_shared_knowledge_pack_references(&pack.pack_id)
-                .await
-                .map(|refs| refs.into_iter().map(|r| r.workspace_id).collect())
-                .unwrap_or_default();
-            crate::proposals::emit_pack_auto_refresh_blocked_proposal(
-                repo,
-                &pack,
-                &reason,
-                affected_ws,
-            )
-            .await;
-            continue;
-        }
-
-        meta.origin_content_digest = new_digest;
-        meta.synced_at = now_rfc3339.clone();
+        meta.origin_content_digest = cand.new_digest;
+        meta.synced_at = cand.synced_at;
         meta.last_auto_sync_error = None;
         meta.auto_sync_paused = false;
 
@@ -2092,7 +2170,7 @@ async fn auto_sync_origin_knowledge_packs_on_commit_with_git(
             .update_shared_knowledge_pack(
                 &pack.pack_id,
                 UpdateSharedKnowledgePackRequest {
-                    entries: Some(next_entries),
+                    entries: Some(cand.entries),
                     origin_metadata: Some(meta),
                     ..Default::default()
                 },
@@ -2131,8 +2209,9 @@ async fn auto_sync_origin_knowledge_packs_on_commit_with_git(
 }
 
 /// Ingests declarative `$DATA` repository export snapshots reported by Agent on checkpoint.
-/// Fail-Closed redaction: any file whose text hits secrets drops `content = None` so raw secrets
-/// are never persisted or projected to unmounted consumers.
+/// Validates `repo_id`, `rel_path`, and `oversized_paths` strictly; scans BOTH `content` and
+/// `headings[].title` (even when `content` is `None`). Any secret redaction hit clears both
+/// `content` and `headings` (Fail-Closed) and emits a mandatory-L2 blocking proposal.
 pub async fn ingest_workspace_data_repo_export_snapshots(
     repo: &TaskFlowRepo,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
@@ -2145,37 +2224,119 @@ pub async fn ingest_workspace_data_repo_export_snapshots(
     }
     let secrets = collect_workspace_redaction_secrets(repo, upstream_ws_id).await;
     snapshots.sort_by(|a, b| a.repo_id.cmp(&b.repo_id));
+    let mut sanitized_snapshots: Vec<DataRepoExportSnapshot> = Vec::with_capacity(snapshots.len());
+    let mut blocked_files: Vec<(String, String, usize)> = Vec::new();
     let mut agg_buf = String::new();
-    for snap in &mut snapshots {
+    for mut snap in snapshots {
+        let rid = snap.repo_id.trim();
+        if rid.is_empty()
+            || rid.contains('/')
+            || rid.contains('\\')
+            || rid.contains("..")
+            || rid.contains('\0')
+            || rid.chars().any(char::is_control)
+        {
+            tracing::warn!(
+                workspace_id = %upstream_ws_id,
+                repo_id = %snap.repo_id,
+                "rejected $DATA export snapshot with invalid repo_id"
+            );
+            continue;
+        }
+        snap.repo_id = rid.to_string();
+        snap.oversized_paths.retain(|p| {
+            let ok = taskflow_proto::is_exportable_data_repo_path(p);
+            if !ok {
+                tracing::warn!(
+                    workspace_id = %upstream_ws_id,
+                    repo_id = %snap.repo_id,
+                    path = %p,
+                    "dropped invalid $DATA export oversized_path"
+                );
+            }
+            ok
+        });
+        snap.files.retain(|f| {
+            let ok = taskflow_proto::is_exportable_data_repo_path(&f.rel_path);
+            if !ok {
+                tracing::warn!(
+                    workspace_id = %upstream_ws_id,
+                    repo_id = %snap.repo_id,
+                    rel_path = %f.rel_path,
+                    "dropped invalid $DATA export file rel_path"
+                );
+            }
+            ok
+        });
         agg_buf.push_str(&format!("{}:{}\n", snap.repo_id, snap.content_digest));
         for f in &mut snap.files {
-            if let Some(raw) = f.content.take() {
+            let mut content_hits = 0usize;
+            let scrubbed_content = if let Some(raw) = f.content.take() {
                 let (scrubbed, hits) = scrub_shared_text(&raw, &secrets);
-                if hits > 0 {
-                    tracing::warn!(
-                        workspace_id = %upstream_ws_id,
-                        repo_id = %snap.repo_id,
-                        rel_path = %f.rel_path,
-                        hits,
-                        "Fail-Closed: dropped $DATA export file content due to secret redaction hit"
-                    );
-                } else {
-                    f.content = Some(scrubbed);
-                }
+                content_hits = hits;
+                Some(scrubbed)
+            } else {
+                None
+            };
+            let mut heading_hits = 0usize;
+            for h in &mut f.headings {
+                let (scrubbed_title, hits) = scrub_shared_text(&h.title, &secrets);
+                h.title = scrubbed_title;
+                heading_hits += hits;
             }
+            let total_hits = content_hits.saturating_add(heading_hits);
+            if total_hits > 0 {
+                f.content = None;
+                f.headings.clear();
+                blocked_files.push((snap.repo_id.clone(), f.rel_path.clone(), total_hits));
+                tracing::warn!(
+                    workspace_id = %upstream_ws_id,
+                    repo_id = %snap.repo_id,
+                    rel_path = %f.rel_path,
+                    content_hits,
+                    heading_hits,
+                    "Fail-Closed: cleared $DATA export file content and headings due to secret redaction hit"
+                );
+            } else {
+                f.content = scrubbed_content;
+            }
+            let headings_sig: String = f
+                .headings
+                .iter()
+                .map(|h| format!("{}:{}:{}", h.level, h.start_line, h.title))
+                .collect::<Vec<_>>()
+                .join(";");
             agg_buf.push_str(&format!(
-                "{}|{}|{}|{}|{}\n",
+                "{}|{}|{}|{}|{}|{}|{}\n",
                 f.rel_path,
                 f.sha256,
                 f.size_bytes,
                 f.exceeds_limit,
-                f.content.is_some()
+                f.content.is_some(),
+                f.headings.len(),
+                headings_sig
             ));
         }
+        sanitized_snapshots.push(snap);
+    }
+    if !blocked_files.is_empty() {
+        crate::proposals::emit_data_export_redaction_blocked_proposal(
+            repo,
+            upstream_ws_id,
+            &blocked_files,
+        )
+        .await;
+    }
+    if sanitized_snapshots.is_empty() {
+        return;
     }
     let aggregate_digest = compute_sha256_hex(agg_buf.as_bytes());
     match repo
-        .record_workspace_data_export_snapshots(upstream_ws_id, &snapshots, &aggregate_digest)
+        .record_workspace_data_export_snapshots(
+            upstream_ws_id,
+            &sanitized_snapshots,
+            &aggregate_digest,
+        )
         .await
     {
         Ok(Some((data_rev, consumers))) if !consumers.is_empty() => {
@@ -3655,5 +3816,390 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("EXPORT_FILE_EXCEEDS_LIMIT") && w.contains("docs/huge.md"))
         );
+    }
+
+    #[tokio::test]
+    async fn rcy_055e_f01_f06_f07_headings_redaction_cold_digest_pinned_immutability_and_quota_isolation()
+     {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let transport = AgentTransport::disconnected(String::new());
+        let mk_ws = |id: &str, grp: &str, pds: Option<taskflow_proto::ProcessDataStoreConfig>| {
+            CreateWorkspaceRequest {
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                workspace_id: Some(id.into()),
+                name: id.into(),
+                work_dir: None,
+                owner_group: grp.into(),
+                common_goal: "test".into(),
+                retention_policy: Default::default(),
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: Default::default(),
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                process_data_store: pds,
+                seed_files: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                auto_review_override: None,
+                context_manifest: None,
+                governance_bindings: vec![],
+                resource_bindings: vec![],
+            }
+        };
+        let up_pds = taskflow_proto::ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![taskflow_proto::DataRepoConfig {
+                repo_id: "api-repo".into(),
+                mount_path: "api-repo".into(),
+                git_repo_url: "https://github.com/muidea/api.git".into(),
+                sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ro_pds = taskflow_proto::ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![taskflow_proto::DataRepoConfig {
+                repo_id: "ro-api".into(),
+                mount_path: "deps/api".into(),
+                git_repo_url: "https://github.com/muidea/api.git".into(),
+                sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        repo.create_workspace(mk_ws("WS-F01-UP", "core", Some(up_pds)), None)
+            .await
+            .unwrap();
+        let (ws_live, _) = repo
+            .create_workspace(mk_ws("WS-F01-LIVE", "core", Some(ro_pds.clone())), None)
+            .await
+            .unwrap();
+        let (ws_pin, _) = repo
+            .create_workspace(mk_ws("WS-F01-PIN", "core", Some(ro_pds)), None)
+            .await
+            .unwrap();
+        repo.upsert_workspace_context_export(
+            "WS-F01-UP",
+            taskflow_proto::UpdateWorkspaceContextExportRequest {
+                enabled: true,
+                visibility: taskflow_proto::WorkspaceExportVisibility::OwnerGroup,
+                export_globs: vec![],
+                data_repo_exports: vec![taskflow_proto::DataRepoExportRule {
+                    repo_id: "api-repo".into(),
+                    globs: vec!["docs/*.md".into()],
+                    exclude_globs: vec![],
+                }],
+                include_delivery_summary: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        repo.replace_workspace_shared_context_bindings(
+            "WS-F01-LIVE",
+            &[WorkspaceSharedContextBindingInput {
+                alias: "api".into(),
+                source: SharedContextBindingSource::WorkspaceExport {
+                    source_workspace_id: "WS-F01-UP".into(),
+                    version_mode: SharedVersionMode::FollowLatest,
+                    pinned_commit_sha: None,
+                    selected_paths: vec![],
+                    include_delivery_summary: true,
+                },
+                match_keywords: vec![],
+                sort_order: 0,
+                read_only_notice: None,
+            }],
+        )
+        .await
+        .unwrap();
+        repo.replace_workspace_shared_context_bindings(
+            "WS-F01-PIN",
+            &[WorkspaceSharedContextBindingInput {
+                alias: "api".into(),
+                source: SharedContextBindingSource::WorkspaceExport {
+                    source_workspace_id: "WS-F01-UP".into(),
+                    version_mode: SharedVersionMode::PinnedCommit,
+                    pinned_commit_sha: Some("1".repeat(40)),
+                    selected_paths: vec![],
+                    include_delivery_summary: false,
+                },
+                match_keywords: vec![],
+                sort_order: 0,
+                read_only_notice: None,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let pin_before = resolve_workspace_shared_context(&repo, None, &ws_pin, None)
+            .await
+            .unwrap();
+        let leak = repo.derive_orchestrator_token("WS-F01-UP");
+
+        // F-01: secret in headings with content=Some AND content=None, plus traversal/.git paths.
+        let snaps = vec![
+            DataRepoExportSnapshot {
+                repo_id: "../bad".into(),
+                git_repo_url: "https://github.com/muidea/bad.git".into(),
+                commit_sha: None,
+                content_digest: "bad".into(),
+                files: vec![],
+                oversized_paths: vec![],
+            },
+            DataRepoExportSnapshot {
+                repo_id: "api-repo".into(),
+                git_repo_url: "https://github.com/muidea/api.git".into(),
+                commit_sha: Some("2".repeat(40)),
+                content_digest: "d-v1".into(),
+                files: vec![
+                    taskflow_proto::DataRepoExportedFileMeta {
+                        repo_id: "api-repo".into(),
+                        rel_path: "docs/a.md".into(),
+                        sha256: compute_sha256_hex(b"ok"),
+                        size_bytes: 20,
+                        line_count: 2,
+                        exceeds_limit: false,
+                        headings: vec![taskflow_proto::SharedDocHeading {
+                            level: 1,
+                            title: format!("Secret {leak}"),
+                            start_line: 1,
+                            end_line: 2,
+                            content_hash: "h".into(),
+                        }],
+                        content: Some("# Clean body".into()),
+                    },
+                    taskflow_proto::DataRepoExportedFileMeta {
+                        repo_id: "api-repo".into(),
+                        rel_path: "docs/b.md".into(),
+                        sha256: compute_sha256_hex(b"none"),
+                        size_bytes: 20,
+                        line_count: 2,
+                        exceeds_limit: false,
+                        headings: vec![taskflow_proto::SharedDocHeading {
+                            level: 2,
+                            title: format!("CapSecret {leak}"),
+                            start_line: 1,
+                            end_line: 2,
+                            content_hash: "h2".into(),
+                        }],
+                        content: None,
+                    },
+                    taskflow_proto::DataRepoExportedFileMeta {
+                        repo_id: "api-repo".into(),
+                        rel_path: ".git/config".into(),
+                        sha256: String::new(),
+                        size_bytes: 5,
+                        line_count: 1,
+                        exceeds_limit: false,
+                        headings: vec![],
+                        content: Some("ignored".into()),
+                    },
+                ],
+                oversized_paths: vec!["../escape.md".into(), "docs/huge.md".into()],
+            },
+        ];
+        ingest_workspace_data_repo_export_snapshots(&repo, None, &transport, "WS-F01-UP", snaps)
+            .await;
+
+        let pol = repo
+            .get_workspace_context_export("WS-F01-UP")
+            .await
+            .unwrap();
+        assert_eq!(pol.data_export_snapshots.len(), 1);
+        assert_eq!(
+            pol.data_export_snapshots[0].oversized_paths,
+            vec!["docs/huge.md".to_string()]
+        );
+        assert_eq!(pol.data_export_snapshots[0].files.len(), 2);
+        for f in &pol.data_export_snapshots[0].files {
+            assert!(f.content.is_none());
+            assert!(f.headings.is_empty());
+        }
+        let props = repo
+            .list_governance_knowledge_proposals(
+                Some(taskflow_proto::ProposalStatus::Pending),
+                None,
+                Some("WS-F01-UP"),
+                None,
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(props.total, 1);
+
+        // F-07: PinnedCommit stays byte-for-byte immutable; FollowLatest includes +d{rev}.
+        let pin_after = resolve_workspace_shared_context(&repo, None, &ws_pin, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            pin_before.payload.bundle_digest,
+            pin_after.payload.bundle_digest
+        );
+        assert_eq!(
+            pin_before.binding_statuses[0].source_label,
+            pin_after.binding_statuses[0].source_label
+        );
+        assert!(pin_after.payload.contract_pointers.is_empty());
+
+        let live_d1 = resolve_workspace_shared_context(&repo, None, &ws_live, None)
+            .await
+            .unwrap();
+        assert!(
+            live_d1.payload.anchor_entries[0]
+                .resolved_version
+                .as_deref()
+                .is_some_and(|v| v.contains("+d2"))
+        );
+
+        // F-06: Cold state renders marker in _shared_index.md and changes bundle_digest.
+        repo.update_automation_policy_settings(
+            &taskflow_proto::UpdateAutomationPolicySettingsRequest {
+                cold_binding_zero_hit_turns: Some(5),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // Also test F-07 quota isolation drops contract_pointers cleanly.
+        repo.update_automation_policy_settings(
+            &taskflow_proto::UpdateAutomationPolicySettingsRequest {
+                per_binding_max_bytes: Some(65_536),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let big_snap = vec![DataRepoExportSnapshot {
+            repo_id: "api-repo".into(),
+            git_repo_url: "https://github.com/muidea/api.git".into(),
+            commit_sha: Some("3".repeat(40)),
+            content_digest: "d-v2".into(),
+            files: vec![],
+            oversized_paths: vec![],
+        }];
+        ingest_workspace_data_repo_export_snapshots(&repo, None, &transport, "WS-F01-UP", big_snap)
+            .await;
+        let live_d2 = resolve_workspace_shared_context(&repo, None, &ws_live, None)
+            .await
+            .unwrap();
+        assert_ne!(
+            live_d1.payload.anchor_entries[0].resolved_version,
+            live_d2.payload.anchor_entries[0].resolved_version
+        );
+        // Simulate cold binding via 5 zero-hit turns using direct repo helper in storage test;
+        // verify index_markdown cold marker path directly via render_shared_index_markdown.
+        let mut cold_status = live_d2.binding_statuses[0].clone();
+        cold_status.sync_health = SharedBindingSyncHealth::Cold;
+        cold_status.is_cold = true;
+        let cold_idx = render_shared_index_markdown(
+            &[cold_status],
+            &BTreeMap::new(),
+            &live_d2.payload.contract_pointers,
+        );
+        assert!(cold_idx.contains("COLD (auto-demoted from hot anchor)"));
+        assert_ne!(
+            compute_shared_context_bundle_digest(
+                &live_d2.payload.files,
+                &live_d2.payload.index_markdown
+            ),
+            compute_shared_context_bundle_digest(&live_d2.payload.files, &cold_idx)
+        );
+
+        // Quota-isolated binding with unmounted large file + mounted zero-copy repo must not leak pointers.
+        let (ws_qi, _) = repo
+            .create_workspace(
+                mk_ws(
+                    "WS-F07-QI",
+                    "core",
+                    Some(taskflow_proto::ProcessDataStoreConfig {
+                        enabled: true,
+                        layout_mode: DataStoreLayoutMode::MultiSubdir,
+                        repos: vec![taskflow_proto::DataRepoConfig {
+                            repo_id: "ro-a".into(),
+                            mount_path: "deps/a".into(),
+                            git_repo_url: "https://github.com/muidea/repo-a.git".into(),
+                            sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                            enabled: true,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        repo.replace_workspace_shared_context_bindings(
+            "WS-F07-QI",
+            &[WorkspaceSharedContextBindingInput {
+                alias: "api".into(),
+                source: SharedContextBindingSource::WorkspaceExport {
+                    source_workspace_id: "WS-F01-UP".into(),
+                    version_mode: SharedVersionMode::FollowLatest,
+                    pinned_commit_sha: None,
+                    selected_paths: vec![],
+                    include_delivery_summary: false,
+                },
+                match_keywords: vec![],
+                sort_order: 0,
+                read_only_notice: None,
+            }],
+        )
+        .await
+        .unwrap();
+        let qi_snaps = vec![
+            DataRepoExportSnapshot {
+                repo_id: "repo-a".into(),
+                git_repo_url: "https://github.com/muidea/repo-a.git".into(),
+                commit_sha: Some("4".repeat(40)),
+                content_digest: "da".into(),
+                files: vec![],
+                oversized_paths: vec![],
+            },
+            DataRepoExportSnapshot {
+                repo_id: "repo-big".into(),
+                git_repo_url: "https://github.com/muidea/repo-big.git".into(),
+                commit_sha: Some("5".repeat(40)),
+                content_digest: "db".into(),
+                files: vec![taskflow_proto::DataRepoExportedFileMeta {
+                    repo_id: "repo-big".into(),
+                    rel_path: "docs/big.md".into(),
+                    sha256: "0".repeat(64),
+                    size_bytes: 70_000,
+                    line_count: 100,
+                    exceeds_limit: false,
+                    headings: vec![],
+                    content: Some("a".repeat(70_000)),
+                }],
+                oversized_paths: vec![],
+            },
+        ];
+        ingest_workspace_data_repo_export_snapshots(&repo, None, &transport, "WS-F01-UP", qi_snaps)
+            .await;
+        let qi_eval = resolve_workspace_shared_context(&repo, None, &ws_qi, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            qi_eval.binding_statuses[0].sync_health,
+            SharedBindingSyncHealth::QuotaIsolated
+        );
+        assert!(qi_eval.payload.contract_pointers.is_empty());
+        assert!(qi_eval.binding_statuses[0].pointer_mount_path.is_none());
     }
 }

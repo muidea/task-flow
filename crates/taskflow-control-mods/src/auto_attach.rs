@@ -249,10 +249,18 @@ pub async fn evaluate_workspace_auto_attach(
                 .filter(|url| ro_set.contains(url.as_str()))
                 .collect();
             if !hits.is_empty()
-                && repo
+                && let Some(policy) = repo
                     .get_workspace_context_export_if_enabled(&other.workspace_id)
                     .await?
-                    .is_some()
+                && taskflow_proto::is_export_visible_to_workspace(
+                    policy.enabled,
+                    policy.visibility,
+                    &other.workspace_id,
+                    &other.owner_group,
+                    &policy.allowed_consumer_workspace_ids,
+                    &ws.workspace_id,
+                    &ws.owner_group,
+                )
             {
                 owner_matches.insert(other.workspace_id, hits);
             }
@@ -315,9 +323,8 @@ pub async fn apply_workspace_auto_attach_l1(
                 continue;
             }
             let mut guard_overrides = Vec::new();
-            let enf = rec
-                .default_enforcement
-                .unwrap_or(GuardEnforcementMode::Advisory);
+            // L1 auto-attach strictly clamps enforcement to ADVISORY; REQUIRED guards require L2 approval.
+            let enf = GuardEnforcementMode::Advisory;
             if let Ok(Some(detail)) = repo.get_governance_profile_detail(&rec.target_id).await {
                 for gr in &detail.profile.spec.guard_rules {
                     let repo_selector = if gr.cwd_scope == taskflow_proto::GuardCwdScope::DataRepo {
@@ -351,6 +358,12 @@ pub async fn apply_workspace_auto_attach_l1(
         if !eval.applied_governance_profile_ids.is_empty() {
             repo.put_workspace_governance_bindings(ws_id, &inputs)
                 .await?;
+            let _ = crate::resource_sync::broadcast_governance_policy_updates(
+                repo,
+                transport,
+                &[ws_id.to_string()],
+            )
+            .await;
         }
     }
 
@@ -633,5 +646,133 @@ mod tests {
         .await
         .unwrap();
         assert!(!second.applied);
+    }
+
+    #[tokio::test]
+    async fn rcy_055e_f02_explicit_export_visibility_and_l1_advisory_clamp() {
+        let repo = taskflow_storage::TaskFlowRepo::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let transport = AgentTransport::disconnected(String::new());
+        let up_pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![DataRepoConfig {
+                repo_id: "svc-api".into(),
+                mount_path: "svc-api".into(),
+                git_repo_url: "https://github.com/muidea/svc-api.git".into(),
+                sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let dn_pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![DataRepoConfig {
+                repo_id: "ro-api".into(),
+                mount_path: "deps/svc-api".into(),
+                git_repo_url: "https://github.com/muidea/svc-api.git".into(),
+                sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        repo.create_workspace(mk_ws("WS-EXP-PRIV", "core", Some(up_pds.clone())), None)
+            .await
+            .unwrap();
+        repo.create_workspace(mk_ws("WS-EXP-ALLOW", "core", Some(up_pds)), None)
+            .await
+            .unwrap();
+        let (ws_dn, _) = repo
+            .create_workspace(mk_ws("WS-DN-F02", "core", Some(dn_pds)), None)
+            .await
+            .unwrap();
+        repo.upsert_workspace_context_export(
+            "WS-EXP-PRIV",
+            UpdateWorkspaceContextExportRequest {
+                enabled: true,
+                visibility: WorkspaceExportVisibility::ExplicitWorkspaces,
+                allowed_consumer_workspace_ids: vec!["WS-OTHER".into()],
+                include_delivery_summary: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        repo.upsert_workspace_context_export(
+            "WS-EXP-ALLOW",
+            UpdateWorkspaceContextExportRequest {
+                enabled: true,
+                visibility: WorkspaceExportVisibility::ExplicitWorkspaces,
+                allowed_consumer_workspace_ids: vec!["WS-DN-F02".into()],
+                include_delivery_summary: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        repo.create_governance_profile(CreateGovernanceProfileRequest {
+            slug: "f02-req-prof".into(),
+            name: "F02 Required Profile".into(),
+            category: GovernanceProfileCategory::Stack,
+            owner_group: "core".into(),
+            tags: vec![],
+            description: String::new(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "g-req".into(),
+                    name: "Required Guard".into(),
+                    file_globs: vec!["**/*.rs".into()],
+                    command: "cargo test".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    timeout_secs: 60,
+                    auto_run: true,
+                    cwd_scope: GuardCwdScope::Workspace,
+                    platforms: vec![],
+                    required_tools: vec![],
+                    repo_selector: None,
+                    repo_marker_files: vec![],
+                    covers_rule_tags: vec![],
+                }],
+                ..Default::default()
+            },
+            auto_attach_rules: Some(AutoAttachRules {
+                enabled: true,
+                owner_groups: vec!["core".into()],
+                stack_markers: vec!["Cargo.toml".into()],
+                repo_url_globs: vec![],
+                default_enforcement: Some(GuardEnforcementMode::Required),
+            }),
+        })
+        .await
+        .unwrap();
+
+        let eval = evaluate_workspace_auto_attach(&repo, &ws_dn, &["Cargo.toml".into()])
+            .await
+            .unwrap();
+        assert_eq!(eval.shared_recommendations.len(), 1);
+        assert_eq!(eval.shared_recommendations[0].target_id, "WS-EXP-ALLOW");
+
+        let _ = apply_workspace_auto_attach_l1(
+            &repo,
+            None,
+            &transport,
+            "WS-DN-F02",
+            &["Cargo.toml".into()],
+        )
+        .await
+        .unwrap();
+        let gov = repo.get_workspace_governance("WS-DN-F02").await.unwrap();
+        let ov = &gov.bindings[0].guard_overrides[0];
+        assert_eq!(ov.enforcement, Some(GuardEnforcementMode::Advisory));
+        let shared = repo
+            .list_workspace_shared_context_bindings("WS-DN-F02")
+            .await
+            .unwrap();
+        assert_eq!(shared.len(), 1);
     }
 }

@@ -250,9 +250,42 @@ fn to_gov_binding_inputs(
         .collect()
 }
 
+/// Pending post-commit remote broadcasts executed ONLY after releasing `proposal_op_mutex()`.
+#[derive(Debug, Default)]
+struct PendingProposalFanout {
+    gov_ws_ids: Vec<String>,
+    shared_ws_ids: Vec<String>,
+}
+
+async fn execute_proposal_fanout(
+    repo: &TaskFlowRepo,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    transport: &AgentTransport,
+    fanout: PendingProposalFanout,
+) {
+    if !fanout.gov_ws_ids.is_empty() {
+        let _ = crate::resource_sync::broadcast_governance_policy_updates(
+            repo,
+            transport,
+            &fanout.gov_ws_ids,
+        )
+        .await;
+    }
+    if !fanout.shared_ws_ids.is_empty() {
+        let _ = Box::pin(recompute_and_propagate_shared_context_updates(
+            repo,
+            git_handle,
+            transport,
+            &fanout.shared_ws_ids,
+        ))
+        .await;
+    }
+}
+
 /// Simulates baseline revision check, secret redaction, capacity/merge rules, and budget impact.
 pub async fn dry_run_proposal(
     repo: &TaskFlowRepo,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     proposal: &GovernanceKnowledgeProposal,
     req: Option<&ApplyProposalRequest>,
 ) -> TaskFlowResult<ProposalDryRunResult> {
@@ -263,11 +296,25 @@ pub async fn dry_run_proposal(
         ..Default::default()
     };
 
+    let target_pack = if proposal.target_kind == ProposalTargetKind::KnowledgePack
+        && proposal.kind != GovernanceKnowledgeProposalKind::SharedPackPromoteFromExport
+    {
+        repo.get_shared_knowledge_pack(&proposal.target_id).await?
+    } else {
+        None
+    };
+
     let mut secret_ws: BTreeSet<String> = proposal.affected_workspace_ids.iter().cloned().collect();
     if proposal.target_kind == ProposalTargetKind::WorkspaceBinding
         && !proposal.target_id.trim().is_empty()
     {
         secret_ws.insert(proposal.target_id.clone());
+    }
+    if let Some(ref pack) = target_pack
+        && let Some(ref meta) = pack.origin_metadata
+        && !meta.origin_workspace_id.trim().is_empty()
+    {
+        secret_ws.insert(meta.origin_workspace_id.trim().to_string());
     }
     let mut secrets = Vec::new();
     for ws_id in &secret_ws {
@@ -346,7 +393,7 @@ pub async fn dry_run_proposal(
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
             } else {
-                let Some(pack) = repo.get_shared_knowledge_pack(&proposal.target_id).await? else {
+                let Some(pack) = target_pack else {
                     out.ok = false;
                     out.errors.push(format!(
                         "target knowledge pack '{}' not found",
@@ -368,28 +415,83 @@ pub async fn dry_run_proposal(
                     .map(|e| e.content_markdown.len() as u64)
                     .sum();
                 out.binding_bytes_before = before_bytes;
-                let after_bytes = proposal
+                let has_explicit_entries = proposal
                     .diff_json
                     .get("entries")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| {
-                                v.get("content_markdown")
-                                    .and_then(serde_json::Value::as_str)
-                                    .map(|s| s.len() as u64)
-                            })
-                            .sum()
-                    })
-                    .unwrap_or(before_bytes);
-                out.binding_bytes_after = after_bytes;
-                if after_bytes > taskflow_proto::MAX_KNOWLEDGE_PACK_TOTAL_BYTES as u64 {
-                    out.budget_ok = false;
-                    out.ok = false;
-                    out.errors.push(format!(
-                        "knowledge pack size ({after_bytes} B) exceeds limit ({} B)",
-                        taskflow_proto::MAX_KNOWLEDGE_PACK_TOTAL_BYTES
-                    ));
+                    .is_some_and(|v| !v.is_null());
+                if has_explicit_entries {
+                    match serde_json::from_value::<Vec<SharedKnowledgeEntryInput>>(
+                        proposal.diff_json.get("entries").cloned().unwrap(),
+                    ) {
+                        Ok(entries) => {
+                            let after_bytes: u64 = entries
+                                .iter()
+                                .map(|e| e.content_markdown.len() as u64)
+                                .sum();
+                            out.binding_bytes_after = after_bytes;
+                            if after_bytes > taskflow_proto::MAX_KNOWLEDGE_PACK_TOTAL_BYTES as u64 {
+                                out.budget_ok = false;
+                                out.ok = false;
+                                out.errors.push(format!(
+                                    "knowledge pack size ({after_bytes} B) exceeds limit ({} B)",
+                                    taskflow_proto::MAX_KNOWLEDGE_PACK_TOTAL_BYTES
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            out.ok = false;
+                            out.budget_ok = false;
+                            out.errors
+                                .push(format!("invalid proposal entries payload: {err}"));
+                        }
+                    }
+                } else if proposal.kind
+                    == GovernanceKnowledgeProposalKind::SharedPackAutoRefreshBlocked
+                    && pack.origin_metadata.is_some()
+                {
+                    let Some(gh) = git_handle else {
+                        out.ok = false;
+                        out.errors.push(
+                            "builtin-git service unavailable to validate upstream origin pack"
+                                .to_string(),
+                        );
+                        return Ok(out);
+                    };
+                    let git_lease = gh.acquire().map_err(|e| {
+                        TaskFlowError::Internal(format!("builtin-git acquire: {e}"))
+                    })?;
+                    match crate::shared_context_sync::load_and_validate_origin_pack_refresh(
+                        repo, &git_lease, &pack,
+                    )
+                    .await
+                    {
+                        Ok(cand) => {
+                            out.binding_bytes_after = cand.total_bytes;
+                            if cand.total_bytes
+                                > taskflow_proto::MAX_KNOWLEDGE_PACK_TOTAL_BYTES as u64
+                            {
+                                out.budget_ok = false;
+                                out.ok = false;
+                                out.errors.push(format!(
+                                    "knowledge pack size ({} B) exceeds limit ({} B)",
+                                    cand.total_bytes,
+                                    taskflow_proto::MAX_KNOWLEDGE_PACK_TOTAL_BYTES
+                                ));
+                            }
+                        }
+                        Err(reason) => {
+                            out.ok = false;
+                            if reason.contains("secret redaction hit") {
+                                out.redaction_hits = out.redaction_hits.max(1);
+                            }
+                            if reason.contains("exceeds") {
+                                out.budget_ok = false;
+                            }
+                            out.errors.push(reason);
+                        }
+                    }
+                } else {
+                    out.binding_bytes_after = before_bytes;
                 }
             }
         }
@@ -424,12 +526,11 @@ pub async fn dry_run_proposal(
     Ok(out)
 }
 
-async fn apply_profile_proposal(
+async fn apply_profile_proposal_db(
     repo: &TaskFlowRepo,
-    transport: &AgentTransport,
     proposal: &GovernanceKnowledgeProposal,
     replace_idx: Option<usize>,
-) -> TaskFlowResult<(Option<i64>, serde_json::Value)> {
+) -> TaskFlowResult<(Option<i64>, serde_json::Value, PendingProposalFanout)> {
     let detail = repo
         .get_governance_profile_detail(&proposal.target_id)
         .await?
@@ -483,23 +584,21 @@ async fn apply_profile_proposal(
             },
         )
         .await?;
-    if !follow_ws_ids.is_empty() {
-        let _ = crate::resource_sync::broadcast_governance_policy_updates(
-            repo,
-            transport,
-            &follow_ws_ids,
-        )
-        .await;
-    }
-    Ok((Some(updated.revision), snapshot))
+    Ok((
+        Some(updated.revision),
+        snapshot,
+        PendingProposalFanout {
+            gov_ws_ids: follow_ws_ids,
+            shared_ws_ids: Vec::new(),
+        },
+    ))
 }
 
-async fn apply_pack_proposal(
+async fn apply_pack_proposal_db(
     repo: &TaskFlowRepo,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
-    transport: &AgentTransport,
     proposal: &GovernanceKnowledgeProposal,
-) -> TaskFlowResult<(Option<i64>, serde_json::Value)> {
+) -> TaskFlowResult<(Option<i64>, serde_json::Value, PendingProposalFanout)> {
     if proposal.kind == GovernanceKnowledgeProposalKind::SharedPackPromoteFromExport {
         let req_val = proposal
             .diff_json
@@ -517,7 +616,11 @@ async fn apply_pack_proposal(
             "kind": "CREATED_KNOWLEDGE_PACK",
             "pack_id": pack.pack_id,
         });
-        return Ok((Some(pack.revision), snapshot));
+        return Ok((
+            Some(pack.revision),
+            snapshot,
+            PendingProposalFanout::default(),
+        ));
     }
 
     let pack: SharedKnowledgePack = repo
@@ -537,12 +640,41 @@ async fn apply_pack_proposal(
         "origin_metadata": pack.origin_metadata,
         "auto_attach_rules": pack.auto_attach_rules,
     });
-    let next_entries: Option<Vec<SharedKnowledgeEntryInput>> = proposal
+    let explicit_entries: Option<Vec<SharedKnowledgeEntryInput>> = proposal
         .diff_json
         .get("entries")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok());
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            serde_json::from_value(v.clone()).map_err(|e| {
+                TaskFlowError::InvalidRequest(format!("invalid proposal entries payload: {e}"))
+            })
+        })
+        .transpose()?;
+    let mut next_entries = explicit_entries;
     let mut next_origin = pack.origin_metadata.clone();
+    if next_entries.is_none()
+        && proposal.kind == GovernanceKnowledgeProposalKind::SharedPackAutoRefreshBlocked
+        && next_origin.is_some()
+    {
+        let gh = git_handle.ok_or_else(|| {
+            TaskFlowError::Internal(
+                "builtin-git service unavailable to refresh upstream origin pack".into(),
+            )
+        })?;
+        let git_lease = gh
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(format!("builtin-git acquire: {e}")))?;
+        let cand = crate::shared_context_sync::load_and_validate_origin_pack_refresh(
+            repo, &git_lease, &pack,
+        )
+        .await
+        .map_err(TaskFlowError::InvalidRequest)?;
+        next_entries = Some(cand.entries);
+        if let Some(ref mut meta) = next_origin {
+            meta.origin_content_digest = cand.new_digest;
+            meta.synced_at = cand.synced_at;
+        }
+    }
     if let Some(ref mut meta) = next_origin {
         meta.auto_sync_paused = false;
         meta.last_auto_sync_error = None;
@@ -557,24 +689,20 @@ async fn apply_pack_proposal(
             },
         )
         .await?;
-    if !affected_ws_ids.is_empty() {
-        let _ = Box::pin(recompute_and_propagate_shared_context_updates(
-            repo,
-            git_handle,
-            transport,
-            &affected_ws_ids,
-        ))
-        .await;
-    }
-    Ok((Some(updated.revision), snapshot))
+    Ok((
+        Some(updated.revision),
+        snapshot,
+        PendingProposalFanout {
+            gov_ws_ids: Vec::new(),
+            shared_ws_ids: affected_ws_ids,
+        },
+    ))
 }
 
-async fn apply_workspace_binding_proposal(
+async fn apply_workspace_binding_proposal_db(
     repo: &TaskFlowRepo,
-    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
-    transport: &AgentTransport,
     proposal: &GovernanceKnowledgeProposal,
-) -> TaskFlowResult<(Option<i64>, serde_json::Value)> {
+) -> TaskFlowResult<(Option<i64>, serde_json::Value, PendingProposalFanout)> {
     let ws_id = proposal.target_id.trim();
     match proposal.kind {
         GovernanceKnowledgeProposalKind::GovAutoBindWorkspace => {
@@ -585,6 +713,7 @@ async fn apply_workspace_binding_proposal(
                 "bindings": to_gov_binding_inputs(cur_gov.bindings.clone()),
             });
             let mut inputs = to_gov_binding_inputs(cur_gov.bindings);
+            let mut gov_ws_ids = Vec::new();
             if let Some(pid) = proposal
                 .diff_json
                 .get("profile_id")
@@ -607,15 +736,17 @@ async fn apply_workspace_binding_proposal(
                 });
                 repo.put_workspace_governance_bindings(ws_id, &inputs)
                     .await?;
-                let _ = crate::resource_sync::broadcast_governance_policy_updates(
-                    repo,
-                    transport,
-                    &[ws_id.to_string()],
-                )
-                .await;
+                gov_ws_ids.push(ws_id.to_string());
             }
             let _ = GuardEnforcementMode::Advisory;
-            Ok((None, snapshot))
+            Ok((
+                None,
+                snapshot,
+                PendingProposalFanout {
+                    gov_ws_ids,
+                    shared_ws_ids: Vec::new(),
+                },
+            ))
         }
         GovernanceKnowledgeProposalKind::SharedBindingColdCleanup => {
             let cur = repo.list_workspace_shared_context_bindings(ws_id).await?;
@@ -636,14 +767,14 @@ async fn apply_workspace_binding_proposal(
                 .collect();
             repo.replace_workspace_shared_context_bindings(ws_id, &next)
                 .await?;
-            let _ = Box::pin(recompute_and_propagate_shared_context_updates(
-                repo,
-                git_handle,
-                transport,
-                &[ws_id.to_string()],
+            Ok((
+                None,
+                snapshot,
+                PendingProposalFanout {
+                    gov_ws_ids: Vec::new(),
+                    shared_ws_ids: vec![ws_id.to_string()],
+                },
             ))
-            .await;
-            Ok((None, snapshot))
         }
         GovernanceKnowledgeProposalKind::SharedBindingUnpinUpgrade => {
             let cur = repo.list_workspace_shared_context_bindings(ws_id).await?;
@@ -683,14 +814,14 @@ async fn apply_workspace_binding_proposal(
             }
             repo.replace_workspace_shared_context_bindings(ws_id, &next)
                 .await?;
-            let _ = Box::pin(recompute_and_propagate_shared_context_updates(
-                repo,
-                git_handle,
-                transport,
-                &[ws_id.to_string()],
+            Ok((
+                None,
+                snapshot,
+                PendingProposalFanout {
+                    gov_ws_ids: Vec::new(),
+                    shared_ws_ids: vec![ws_id.to_string()],
+                },
             ))
-            .await;
-            Ok((None, snapshot))
         }
         GovernanceKnowledgeProposalKind::SharedBindingAutoAttach => {
             let cur = repo.list_workspace_shared_context_bindings(ws_id).await?;
@@ -700,6 +831,7 @@ async fn apply_workspace_binding_proposal(
                 "bindings": to_binding_inputs(cur.clone()),
             });
             let mut next = to_binding_inputs(cur);
+            let mut shared_ws_ids = Vec::new();
             if let Some(binding_val) = proposal.diff_json.get("binding").cloned() {
                 let new_b: WorkspaceSharedContextBindingInput = serde_json::from_value(binding_val)
                     .map_err(|e| {
@@ -712,16 +844,17 @@ async fn apply_workspace_binding_proposal(
                     next.push(new_b);
                     repo.replace_workspace_shared_context_bindings(ws_id, &next)
                         .await?;
-                    let _ = Box::pin(recompute_and_propagate_shared_context_updates(
-                        repo,
-                        git_handle,
-                        transport,
-                        &[ws_id.to_string()],
-                    ))
-                    .await;
+                    shared_ws_ids.push(ws_id.to_string());
                 }
             }
-            Ok((None, snapshot))
+            Ok((
+                None,
+                snapshot,
+                PendingProposalFanout {
+                    gov_ws_ids: Vec::new(),
+                    shared_ws_ids,
+                },
+            ))
         }
         _ => {
             let cur = repo.list_workspace_shared_context_bindings(ws_id).await?;
@@ -732,87 +865,17 @@ async fn apply_workspace_binding_proposal(
                     "workspace_id": ws_id,
                     "bindings": to_binding_inputs(cur),
                 }),
+                PendingProposalFanout::default(),
             ))
         }
     }
 }
 
-/// Applies a PENDING proposal under the global serialization mutex.
-pub async fn apply_proposal(
+async fn restore_proposal_snapshot_db(
     repo: &TaskFlowRepo,
-    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
-    transport: &AgentTransport,
-    proposal_id: &str,
-    req: Option<&ApplyProposalRequest>,
-) -> TaskFlowResult<GovernanceKnowledgeProposal> {
-    let _guard = proposal_op_mutex().lock().await;
-    let proposal = repo
-        .get_governance_knowledge_proposal(proposal_id)
-        .await?
-        .ok_or_else(|| TaskFlowError::NotFound(format!("proposal '{proposal_id}' not found")))?;
-    if proposal.status != ProposalStatus::Pending {
-        return Err(TaskFlowError::Conflict(format!(
-            "proposal '{proposal_id}' is already {}",
-            proposal.status.as_str()
-        )));
-    }
-    let dry = dry_run_proposal(repo, &proposal, req).await?;
-    if dry.conflict {
-        return Err(TaskFlowError::Conflict(dry.errors.join("; ")));
-    }
-    if !dry.ok {
-        return Err(TaskFlowError::InvalidRequest(dry.errors.join("; ")));
-    }
-    let replace_idx = extract_replace_target_index(&proposal, req);
-    let (applied_rev, snapshot) = match proposal.target_kind {
-        ProposalTargetKind::GovernanceProfile => {
-            apply_profile_proposal(repo, transport, &proposal, replace_idx).await?
-        }
-        ProposalTargetKind::KnowledgePack => {
-            apply_pack_proposal(repo, git_handle, transport, &proposal).await?
-        }
-        ProposalTargetKind::WorkspaceBinding => {
-            apply_workspace_binding_proposal(repo, git_handle, transport, &proposal).await?
-        }
-    };
-    repo.claim_and_mark_proposal_applied(
-        proposal_id,
-        ProposalStatus::ApprovedApplied,
-        applied_rev,
-        Some(&snapshot),
-    )
-    .await?
-    .ok_or_else(|| {
-        TaskFlowError::Conflict(format!(
-            "proposal '{proposal_id}' state changed concurrently"
-        ))
-    })
-}
-
-/// Rolls back an AUTO_APPLIED or APPROVED_APPLIED proposal using its captured snapshot.
-pub async fn rollback_proposal(
-    repo: &TaskFlowRepo,
-    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
-    transport: &AgentTransport,
-    proposal_id: &str,
-) -> TaskFlowResult<GovernanceKnowledgeProposal> {
-    let _guard = proposal_op_mutex().lock().await;
-    let proposal = repo
-        .get_governance_knowledge_proposal(proposal_id)
-        .await?
-        .ok_or_else(|| TaskFlowError::NotFound(format!("proposal '{proposal_id}' not found")))?;
-    if !matches!(
-        proposal.status,
-        ProposalStatus::AutoApplied | ProposalStatus::ApprovedApplied
-    ) {
-        return Err(TaskFlowError::Conflict(format!(
-            "proposal '{proposal_id}' status {} cannot be rolled back",
-            proposal.status.as_str()
-        )));
-    }
-    let snapshot = proposal.rollback_snapshot_json.clone().ok_or_else(|| {
-        TaskFlowError::Conflict(format!("proposal '{proposal_id}' has no rollback snapshot"))
-    })?;
+    proposal: &GovernanceKnowledgeProposal,
+    snapshot: &serde_json::Value,
+) -> TaskFlowResult<PendingProposalFanout> {
     let snap_kind = snapshot
         .get("kind")
         .and_then(serde_json::Value::as_str)
@@ -823,14 +886,16 @@ pub async fn rollback_proposal(
                 .get("profile_id")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(&proposal.target_id);
-            let spec: GovernanceProfileSpec =
-                serde_json::from_value(snapshot.get("spec").cloned().unwrap_or_default())
-                    .map_err(|e| TaskFlowError::Internal(format!("corrupt rollback spec: {e}")))?;
-            let category =
-                serde_json::from_value(snapshot.get("category").cloned().unwrap_or_default())
-                    .map_err(|e| {
-                        TaskFlowError::Internal(format!("corrupt rollback category: {e}"))
-                    })?;
+            let spec_val = snapshot.get("spec").cloned().ok_or_else(|| {
+                TaskFlowError::Internal("corrupt rollback snapshot: missing spec".into())
+            })?;
+            let spec: GovernanceProfileSpec = serde_json::from_value(spec_val)
+                .map_err(|e| TaskFlowError::Internal(format!("corrupt rollback spec: {e}")))?;
+            let cat_val = snapshot.get("category").cloned().ok_or_else(|| {
+                TaskFlowError::Internal("corrupt rollback snapshot: missing category".into())
+            })?;
+            let category = serde_json::from_value(cat_val)
+                .map_err(|e| TaskFlowError::Internal(format!("corrupt rollback category: {e}")))?;
             let name = snapshot
                 .get("name")
                 .and_then(serde_json::Value::as_str)
@@ -843,8 +908,12 @@ pub async fn rollback_proposal(
                 .to_string();
             let tags = snapshot
                 .get("tags")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    serde_json::from_value(v.clone())
+                        .map_err(|e| TaskFlowError::Internal(format!("corrupt rollback tags: {e}")))
+                })
+                .transpose()?
                 .unwrap_or_default();
             let description = snapshot
                 .get("description")
@@ -857,8 +926,13 @@ pub async fn rollback_proposal(
                 .unwrap_or(true);
             let auto_attach_rules = snapshot
                 .get("auto_attach_rules")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok());
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    serde_json::from_value(v.clone()).map_err(|e| {
+                        TaskFlowError::Internal(format!("corrupt rollback auto_attach_rules: {e}"))
+                    })
+                })
+                .transpose()?;
             let (_, follow_ws_ids, _) = repo
                 .update_governance_profile(
                     pid,
@@ -876,14 +950,10 @@ pub async fn rollback_proposal(
                     },
                 )
                 .await?;
-            if !follow_ws_ids.is_empty() {
-                let _ = crate::resource_sync::broadcast_governance_policy_updates(
-                    repo,
-                    transport,
-                    &follow_ws_ids,
-                )
-                .await;
-            }
+            Ok(PendingProposalFanout {
+                gov_ws_ids: follow_ws_ids,
+                shared_ws_ids: Vec::new(),
+            })
         }
         "KNOWLEDGE_PACK" => {
             let pack_id = snapshot
@@ -892,16 +962,35 @@ pub async fn rollback_proposal(
                 .unwrap_or(&proposal.target_id);
             let entries: Option<Vec<SharedKnowledgeEntryInput>> = snapshot
                 .get("entries")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok());
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    serde_json::from_value(v.clone()).map_err(|e| {
+                        TaskFlowError::Internal(format!("corrupt rollback pack entries: {e}"))
+                    })
+                })
+                .transpose()?;
             let origin_metadata = snapshot
                 .get("origin_metadata")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok());
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    serde_json::from_value(v.clone()).map_err(|e| {
+                        TaskFlowError::Internal(format!(
+                            "corrupt rollback pack origin_metadata: {e}"
+                        ))
+                    })
+                })
+                .transpose()?;
             let auto_attach_rules = snapshot
                 .get("auto_attach_rules")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok());
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    serde_json::from_value(v.clone()).map_err(|e| {
+                        TaskFlowError::Internal(format!(
+                            "corrupt rollback pack auto_attach_rules: {e}"
+                        ))
+                    })
+                })
+                .transpose()?;
             let (_, affected_ws_ids) = repo
                 .update_shared_knowledge_pack(
                     pack_id,
@@ -913,19 +1002,26 @@ pub async fn rollback_proposal(
                     },
                 )
                 .await?;
-            if !affected_ws_ids.is_empty() {
-                let _ = Box::pin(recompute_and_propagate_shared_context_updates(
-                    repo,
-                    git_handle,
-                    transport,
-                    &affected_ws_ids,
-                ))
-                .await;
-            }
+            Ok(PendingProposalFanout {
+                gov_ws_ids: Vec::new(),
+                shared_ws_ids: affected_ws_ids,
+            })
         }
         "CREATED_KNOWLEDGE_PACK" => {
-            if let Some(pack_id) = snapshot.get("pack_id").and_then(serde_json::Value::as_str) {
-                let _ = repo.delete_shared_knowledge_pack(pack_id).await;
+            let pack_id = snapshot
+                .get("pack_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    TaskFlowError::Internal(
+                        "corrupt rollback snapshot: missing pack_id for CREATED_KNOWLEDGE_PACK"
+                            .into(),
+                    )
+                })?;
+            match repo.delete_shared_knowledge_pack(pack_id).await {
+                Ok(()) | Err(TaskFlowError::NotFound(_)) => Ok(PendingProposalFanout::default()),
+                Err(err) => Err(err),
             }
         }
         "WORKSPACE_SHARED_BINDINGS" => {
@@ -933,53 +1029,219 @@ pub async fn rollback_proposal(
                 .get("workspace_id")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(&proposal.target_id);
-            let bindings: Vec<WorkspaceSharedContextBindingInput> = snapshot
-                .get("bindings")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
+            let bindings_val = snapshot.get("bindings").ok_or_else(|| {
+                TaskFlowError::Internal(
+                    "corrupt rollback snapshot: missing bindings for WORKSPACE_SHARED_BINDINGS"
+                        .into(),
+                )
+            })?;
+            let bindings: Vec<WorkspaceSharedContextBindingInput> =
+                serde_json::from_value(bindings_val.clone()).map_err(|e| {
+                    TaskFlowError::Internal(format!(
+                        "corrupt rollback WORKSPACE_SHARED_BINDINGS: {e}"
+                    ))
+                })?;
             repo.replace_workspace_shared_context_bindings(ws_id, &bindings)
                 .await?;
-            let _ = Box::pin(recompute_and_propagate_shared_context_updates(
-                repo,
-                git_handle,
-                transport,
-                &[ws_id.to_string()],
-            ))
-            .await;
+            Ok(PendingProposalFanout {
+                gov_ws_ids: Vec::new(),
+                shared_ws_ids: vec![ws_id.to_string()],
+            })
         }
         "WORKSPACE_GOV_BINDINGS" => {
             let ws_id = snapshot
                 .get("workspace_id")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(&proposal.target_id);
-            let bindings: Vec<WorkspaceGovernanceBindingInput> = snapshot
-                .get("bindings")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
+            let bindings_val = snapshot.get("bindings").ok_or_else(|| {
+                TaskFlowError::Internal(
+                    "corrupt rollback snapshot: missing bindings for WORKSPACE_GOV_BINDINGS".into(),
+                )
+            })?;
+            let bindings: Vec<WorkspaceGovernanceBindingInput> =
+                serde_json::from_value(bindings_val.clone()).map_err(|e| {
+                    TaskFlowError::Internal(format!("corrupt rollback WORKSPACE_GOV_BINDINGS: {e}"))
+                })?;
             repo.put_workspace_governance_bindings(ws_id, &bindings)
                 .await?;
-            let _ = crate::resource_sync::broadcast_governance_policy_updates(
-                repo,
-                transport,
-                &[ws_id.to_string()],
-            )
-            .await;
+            Ok(PendingProposalFanout {
+                gov_ws_ids: vec![ws_id.to_string()],
+                shared_ws_ids: Vec::new(),
+            })
         }
-        other => {
-            return Err(TaskFlowError::Internal(format!(
-                "unsupported rollback snapshot kind '{other}'"
+        other => Err(TaskFlowError::Internal(format!(
+            "unsupported rollback snapshot kind '{other}'"
+        ))),
+    }
+}
+
+/// Applies a PENDING proposal under the serialization mutex (DB mutations only),
+/// then broadcasts remote Agent updates AFTER releasing the mutex.
+pub async fn apply_proposal(
+    repo: &TaskFlowRepo,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    transport: &AgentTransport,
+    proposal_id: &str,
+    req: Option<&ApplyProposalRequest>,
+) -> TaskFlowResult<GovernanceKnowledgeProposal> {
+    let guard = proposal_op_mutex().lock().await;
+    let proposal = repo
+        .get_governance_knowledge_proposal(proposal_id)
+        .await?
+        .ok_or_else(|| TaskFlowError::NotFound(format!("proposal '{proposal_id}' not found")))?;
+    if proposal.status != ProposalStatus::Pending {
+        return Err(TaskFlowError::Conflict(format!(
+            "proposal '{proposal_id}' is already {}",
+            proposal.status.as_str()
+        )));
+    }
+    let dry = dry_run_proposal(repo, git_handle, &proposal, req).await?;
+    if dry.conflict {
+        return Err(TaskFlowError::Conflict(dry.errors.join("; ")));
+    }
+    if !dry.ok {
+        return Err(TaskFlowError::InvalidRequest(dry.errors.join("; ")));
+    }
+    let replace_idx = extract_replace_target_index(&proposal, req);
+    let (applied_rev, snapshot, fanout) = match proposal.target_kind {
+        ProposalTargetKind::GovernanceProfile => {
+            apply_profile_proposal_db(repo, &proposal, replace_idx).await?
+        }
+        ProposalTargetKind::KnowledgePack => {
+            apply_pack_proposal_db(repo, git_handle, &proposal).await?
+        }
+        ProposalTargetKind::WorkspaceBinding => {
+            apply_workspace_binding_proposal_db(repo, &proposal).await?
+        }
+    };
+    let updated = match repo
+        .claim_and_mark_proposal_applied(
+            proposal_id,
+            ProposalStatus::ApprovedApplied,
+            applied_rev,
+            Some(&snapshot),
+        )
+        .await
+    {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            if let Err(rb_err) = restore_proposal_snapshot_db(repo, &proposal, &snapshot).await {
+                tracing::error!(
+                    proposal_id = %proposal_id,
+                    error = %rb_err,
+                    "failed compensating proposal snapshot after concurrent status mismatch"
+                );
+            }
+            return Err(TaskFlowError::Conflict(format!(
+                "proposal '{proposal_id}' state changed concurrently"
             )));
         }
+        Err(err) => {
+            if let Err(rb_err) = restore_proposal_snapshot_db(repo, &proposal, &snapshot).await {
+                tracing::error!(
+                    proposal_id = %proposal_id,
+                    error = %rb_err,
+                    "failed compensating proposal snapshot after DB error"
+                );
+            }
+            return Err(err);
+        }
+    };
+    drop(guard);
+    execute_proposal_fanout(repo, git_handle, transport, fanout).await;
+    Ok(updated)
+}
+
+/// Rolls back an AUTO_APPLIED or APPROVED_APPLIED proposal using its captured snapshot
+/// (DB mutations only inside the mutex; remote broadcasts run outside the mutex).
+pub async fn rollback_proposal(
+    repo: &TaskFlowRepo,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    transport: &AgentTransport,
+    proposal_id: &str,
+) -> TaskFlowResult<GovernanceKnowledgeProposal> {
+    let guard = proposal_op_mutex().lock().await;
+    let proposal = repo
+        .get_governance_knowledge_proposal(proposal_id)
+        .await?
+        .ok_or_else(|| TaskFlowError::NotFound(format!("proposal '{proposal_id}' not found")))?;
+    if !matches!(
+        proposal.status,
+        ProposalStatus::AutoApplied | ProposalStatus::ApprovedApplied
+    ) {
+        return Err(TaskFlowError::Conflict(format!(
+            "proposal '{proposal_id}' status {} cannot be rolled back",
+            proposal.status.as_str()
+        )));
     }
-    repo.mark_proposal_rolled_back(proposal_id)
+    let snapshot = proposal.rollback_snapshot_json.clone().ok_or_else(|| {
+        TaskFlowError::Conflict(format!("proposal '{proposal_id}' has no rollback snapshot"))
+    })?;
+    let fanout = restore_proposal_snapshot_db(repo, &proposal, &snapshot).await?;
+    let updated = repo
+        .mark_proposal_rolled_back(proposal_id)
         .await?
         .ok_or_else(|| {
             TaskFlowError::Conflict(format!(
                 "proposal '{proposal_id}' could not be marked ROLLED_BACK"
             ))
-        })
+        })?;
+    drop(guard);
+    execute_proposal_fanout(repo, git_handle, transport, fanout).await;
+    Ok(updated)
+}
+
+/// Emits a deduped mandatory-L2 proposal when `$DATA` export snapshots hit secret redaction.
+pub async fn emit_data_export_redaction_blocked_proposal(
+    repo: &TaskFlowRepo,
+    upstream_ws_id: &str,
+    blocked_files: &[(String, String, usize)],
+) {
+    let summary_list: Vec<String> = blocked_files
+        .iter()
+        .map(|(rid, path, hits)| format!("{rid}/{path} ({hits} hits)"))
+        .collect();
+    let inp = UpsertPendingProposalInput {
+        fingerprint: format!("data_export_redaction_blocked:{upstream_ws_id}"),
+        kind: GovernanceKnowledgeProposalKind::SharedPackAutoRefreshBlocked,
+        autonomy_level: taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
+        target_kind: ProposalTargetKind::WorkspaceBinding,
+        target_id: upstream_ws_id.to_string(),
+        title: format!("$DATA 契约导出命中敏感信息已阻断（{upstream_ws_id}）"),
+        summary: format!(
+            "工作区 {upstream_ws_id} 上报的 $DATA 导出快照命中敏感信息，已 Fail-Closed 清空对应文件 content 与 headings：{}",
+            summary_list.join(", ")
+        ),
+        diff_json: serde_json::json!({
+            "action": "REVIEW_DATA_EXPORT_SECRETS",
+            "workspace_id": upstream_ws_id,
+            "blocked_files": blocked_files
+                .iter()
+                .map(|(rid, path, hits)| serde_json::json!({
+                    "repo_id": rid,
+                    "rel_path": path,
+                    "hits": hits,
+                }))
+                .collect::<Vec<_>>(),
+        }),
+        affected_workspace_ids: vec![upstream_ws_id.to_string()],
+        budget_impact_json: serde_json::json!({}),
+        reason_evidence_json: serde_json::json!({
+            "source": "DATA_EXPORT_REDACTION_FAIL_CLOSED",
+            "blocked_count": blocked_files.len(),
+        }),
+        base_revision: 0,
+    };
+    if let Err(err) = repo
+        .upsert_pending_governance_knowledge_proposal(&inp)
+        .await
+    {
+        tracing::warn!(
+            workspace_id = %upstream_ws_id,
+            error = %err,
+            "failed emitting data export redaction blocked proposal"
+        );
+    }
 }
 
 /// Emits a deduped mandatory-L2 `SharedPackAutoRefreshBlocked` proposal when origin auto-sync
@@ -1200,7 +1462,8 @@ pub(crate) async fn dry_run_proposal_http(
         .get_governance_knowledge_proposal(&proposal_id)
         .await?
         .ok_or_else(|| TaskFlowError::NotFound(format!("proposal '{proposal_id}' not found")))?;
-    let res = dry_run_proposal(&lease, &p, body.as_ref().map(|b| &b.0)).await?;
+    let res =
+        dry_run_proposal(&lease, Some(&s.git_handle), &p, body.as_ref().map(|b| &b.0)).await?;
     Ok(Json(res))
 }
 
@@ -1238,6 +1501,7 @@ pub(crate) async fn reject_proposal_http(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let _guard = proposal_op_mutex().lock().await;
     let updated = lease
         .mark_proposal_rejected(&proposal_id, req.cooldown_hours, req.reason.as_deref())
         .await?
@@ -1289,3 +1553,146 @@ pub(crate) async fn put_automation_settings_http(
 
 #[allow(dead_code)]
 fn _keep_sync_health_import(_: SharedBindingSyncHealth) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use taskflow_proto::{CreateWorkspaceRequest, GitRepoSource};
+
+    #[tokio::test]
+    async fn rcy_055e_f08_corrupt_snapshot_fails_closed_and_preserves_bindings() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        repo.create_workspace(
+            CreateWorkspaceRequest {
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                workspace_id: Some("WS-F08-RB".into()),
+                name: "WS F08".into(),
+                work_dir: None,
+                owner_group: "core".into(),
+                common_goal: "test".into(),
+                retention_policy: Default::default(),
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: Default::default(),
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                process_data_store: None,
+                seed_files: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                auto_review_override: None,
+                context_manifest: None,
+                governance_bindings: vec![],
+                resource_bindings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let pack = repo
+            .create_shared_knowledge_pack(CreateSharedKnowledgePackRequest {
+                slug: "f08-keep-pack".into(),
+                name: "F08 Keep".into(),
+                owner_group: Some("core".into()),
+                tags: vec![],
+                description: String::new(),
+                visibility: taskflow_proto::KnowledgeVisibility::AllWorkspaces,
+                allowed_workspace_ids: vec![],
+                entries: vec![SharedKnowledgeEntryInput {
+                    path: "a.md".into(),
+                    title: "A".into(),
+                    content_markdown: "# A".into(),
+                }],
+                origin_metadata: None,
+                auto_attach_rules: None,
+            })
+            .await
+            .unwrap();
+        repo.replace_workspace_shared_context_bindings(
+            "WS-F08-RB",
+            &[WorkspaceSharedContextBindingInput {
+                alias: "keep".into(),
+                source: taskflow_proto::SharedContextBindingSource::KnowledgePack {
+                    pack_id: pack.pack_id.clone(),
+                    version_mode: SharedVersionMode::FollowLatest,
+                    pinned_revision: None,
+                },
+                match_keywords: vec![],
+                sort_order: 0,
+                read_only_notice: None,
+            }],
+        )
+        .await
+        .unwrap();
+        let (prop, _) = repo
+            .upsert_pending_governance_knowledge_proposal(&UpsertPendingProposalInput {
+                fingerprint: "f08-corrupt-fp".into(),
+                kind: GovernanceKnowledgeProposalKind::SharedBindingColdCleanup,
+                autonomy_level: taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
+                target_kind: ProposalTargetKind::WorkspaceBinding,
+                target_id: "WS-F08-RB".into(),
+                title: "F08 corrupt".into(),
+                summary: "corrupt snapshot".into(),
+                diff_json: serde_json::json!({}),
+                affected_workspace_ids: vec!["WS-F08-RB".into()],
+                budget_impact_json: serde_json::json!({}),
+                reason_evidence_json: serde_json::json!({}),
+                base_revision: 0,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let err = restore_proposal_snapshot_db(
+            &repo,
+            &prop,
+            &serde_json::json!({
+                "kind": "WORKSPACE_SHARED_BINDINGS",
+                "workspace_id": "WS-F08-RB",
+                "bindings": "not-an-array"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, TaskFlowError::Internal(_)));
+
+        let err_missing = restore_proposal_snapshot_db(
+            &repo,
+            &prop,
+            &serde_json::json!({
+                "kind": "WORKSPACE_SHARED_BINDINGS",
+                "workspace_id": "WS-F08-RB"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_missing, TaskFlowError::Internal(_)));
+
+        let err_pack_id = restore_proposal_snapshot_db(
+            &repo,
+            &prop,
+            &serde_json::json!({
+                "kind": "CREATED_KNOWLEDGE_PACK",
+                "pack_id": ""
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_pack_id, TaskFlowError::Internal(_)));
+
+        let still = repo
+            .list_workspace_shared_context_bindings("WS-F08-RB")
+            .await
+            .unwrap();
+        assert_eq!(still.len(), 1);
+        assert_eq!(still[0].alias, "keep");
+    }
+}

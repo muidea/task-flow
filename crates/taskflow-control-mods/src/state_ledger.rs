@@ -3454,6 +3454,17 @@ async fn run_post_state_commit_shared_context_sync(
 ) {
     match repo_handle.acquire() {
         Ok(sc_lease) => {
+            if sc_lease.take_shared_binding_cold_recompute(&ws_id) {
+                let _ = Box::pin(
+                    crate::shared_context_sync::recompute_and_propagate_shared_context_updates(
+                        &sc_lease,
+                        git_handle.as_ref(),
+                        &transport,
+                        std::slice::from_ref(&ws_id),
+                    ),
+                )
+                .await;
+            }
             Box::pin(crate::shared_context_sync::on_upstream_workspace_committed(
                 &sc_lease,
                 git_handle.as_ref(),
@@ -4244,34 +4255,6 @@ async fn dispatch_reused_idle_queued_turn(
     main_system_context: Option<String>,
 ) -> Result<Option<DispatchAttempt>, TaskFlowError> {
     let workspace_id = &fresh_ws.workspace_id;
-    let freshness = crate::shared_context_sync::ensure_workspace_freshness_before_turn(
-        lease,
-        git_handle,
-        transport,
-        workspace_id,
-    )
-    .await;
-    if let Some(ref blocked) = freshness.blocked_reason {
-        let reason = format!("pre-turn freshness barrier blocked: {blocked}");
-        tracing::warn!(
-            workspace_id = %workspace_id,
-            queue_id = %qt.queue_id,
-            blocked_reason = %blocked,
-            "queued-turn deferred by pre-turn freshness barrier"
-        );
-        let _ = lease
-            .release_workspace_queued_turn(&qt.queue_id, Some(&reason))
-            .await;
-        return Ok(None);
-    }
-    if !freshness.warnings.is_empty() {
-        tracing::warn!(
-            workspace_id = %workspace_id,
-            queue_id = %qt.queue_id,
-            warnings = ?freshness.warnings,
-            "queued-turn pre-turn freshness barrier completed with warnings"
-        );
-    }
     let prev_cfg = item.driver_config.clone();
     let prev_exec = item.exec_command.clone();
     let mut cfg = item.acp_driver_config().unwrap_or_default();
@@ -4919,6 +4902,7 @@ async fn dispatch_next_queued_turn_unlocked(
         return Ok(DispatchAttempt::Busy);
     }
 
+    let mut freshness_checked = false;
     for _ in 0..MAX_QUEUED_TURNS_PER_WORKSPACE {
         if lease.is_workspace_post_turn_closure_in_flight(workspace_id)
             || lease
@@ -4957,6 +4941,38 @@ async fn dispatch_next_queued_turn_unlocked(
                 .fail_workspace_queued_turn(&qt.queue_id, &err_msg)
                 .await;
             continue;
+        }
+
+        if !freshness_checked {
+            freshness_checked = true;
+            let freshness = crate::shared_context_sync::ensure_workspace_freshness_before_turn(
+                lease,
+                git_handle,
+                transport,
+                workspace_id,
+            )
+            .await;
+            if let Some(ref blocked) = freshness.blocked_reason {
+                let reason = format!("pre-turn freshness barrier blocked: {blocked}");
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    queue_id = %qt.queue_id,
+                    blocked_reason = %blocked,
+                    "queued-turn deferred by pre-turn freshness barrier"
+                );
+                let _ = lease
+                    .release_workspace_queued_turn(&qt.queue_id, Some(&reason))
+                    .await;
+                return Ok(DispatchAttempt::IdleOrSkipped);
+            }
+            if !freshness.warnings.is_empty() {
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    queue_id = %qt.queue_id,
+                    warnings = ?freshness.warnings,
+                    "queued-turn pre-turn freshness barrier completed with warnings"
+                );
+            }
         }
 
         let main_system_context = if qt.session_key == "main" {

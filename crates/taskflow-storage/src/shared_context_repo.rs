@@ -418,6 +418,37 @@ impl TaskFlowRepo {
         Ok(rows.into_iter().map(|(id,)| id).collect())
     }
 
+    async fn list_follow_latest_export_consumer_ws_ids_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        source_ws_id: &str,
+    ) -> TaskFlowResult<Vec<String>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            r#"
+            SELECT workspace_id, source_spec_json
+            FROM workspace_shared_context_bindings
+            WHERE source_kind = 'WORKSPACE_EXPORT' AND source_ref_id = ?
+            ORDER BY workspace_id ASC
+            "#,
+        )
+        .bind(source_ws_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (ws_id, spec_json) in rows {
+            if let Ok(SharedContextBindingSource::WorkspaceExport {
+                version_mode: SharedVersionMode::FollowLatest,
+                ..
+            }) = serde_json::from_str::<SharedContextBindingSource>(&spec_json)
+                && seen.insert(ws_id.clone())
+            {
+                out.push(ws_id);
+            }
+        }
+        Ok(out)
+    }
+
     async fn list_export_consumer_ws_ids_tx(
         tx: &mut Transaction<'_, Sqlite>,
         source_ws_id: &str,
@@ -1322,7 +1353,7 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
         let consumers =
-            Self::list_consumer_ws_ids_tx(&mut tx, "WORKSPACE_EXPORT", workspace_id).await?;
+            Self::list_follow_latest_export_consumer_ws_ids_tx(&mut tx, workspace_id).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(Some((next_data_rev, consumers)))
     }
@@ -2676,7 +2707,8 @@ mod tests {
                 "WS-A",
                 UpdateWorkspaceContextExportRequest {
                     enabled: true,
-                    visibility: WorkspaceExportVisibility::OwnerGroup,
+                    visibility: WorkspaceExportVisibility::ExplicitWorkspaces,
+                    allowed_consumer_workspace_ids: vec!["WS-B".into(), "WS-C".into()],
                     export_globs: vec![],
                     data_repo_exports: vec![taskflow_proto::DataRepoExportRule {
                         repo_id: "api-repo".into(),
@@ -2691,6 +2723,43 @@ mod tests {
         assert_eq!(pol.data_repo_exports.len(), 1);
         assert_eq!(pol.data_export_revision, 1);
 
+        // F-07: record_workspace_data_export_snapshots excludes PinnedCommit consumers.
+        repo.replace_workspace_shared_context_bindings(
+            "WS-B",
+            &[WorkspaceSharedContextBindingInput {
+                alias: "pin-ws".into(),
+                source: SharedContextBindingSource::WorkspaceExport {
+                    source_workspace_id: "WS-A".into(),
+                    version_mode: SharedVersionMode::PinnedCommit,
+                    pinned_commit_sha: Some("a".repeat(40)),
+                    selected_paths: vec![],
+                    include_delivery_summary: false,
+                },
+                match_keywords: vec![],
+                sort_order: 0,
+                read_only_notice: None,
+            }],
+        )
+        .await
+        .unwrap();
+        repo.replace_workspace_shared_context_bindings(
+            "WS-C",
+            &[WorkspaceSharedContextBindingInput {
+                alias: "live-ws".into(),
+                source: SharedContextBindingSource::WorkspaceExport {
+                    source_workspace_id: "WS-A".into(),
+                    version_mode: SharedVersionMode::FollowLatest,
+                    pinned_commit_sha: None,
+                    selected_paths: vec![],
+                    include_delivery_summary: false,
+                },
+                match_keywords: vec![],
+                sort_order: 0,
+                read_only_notice: None,
+            }],
+        )
+        .await
+        .unwrap();
         let snap = taskflow_proto::DataRepoExportSnapshot {
             repo_id: "api-repo".into(),
             git_repo_url: "https://github.com/muidea/api.git".into(),
@@ -2702,8 +2771,9 @@ mod tests {
         let first = repo
             .record_workspace_data_export_snapshots("WS-A", std::slice::from_ref(&snap), "agg-1")
             .await
-            .unwrap();
-        assert!(first.is_some());
+            .unwrap()
+            .expect("first snapshot should notify FollowLatest consumers");
+        assert_eq!(first.1, vec!["WS-C".to_string()]);
         // Identical aggregate digest must idempotently short-circuit.
         let second = repo
             .record_workspace_data_export_snapshots("WS-A", &[snap], "agg-1")

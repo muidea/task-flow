@@ -421,6 +421,7 @@ pub struct TaskFlowRepo {
     pre_checkpoint_transitions: PreCheckpointTransitionMap,
     pre_checkpoint_settlements: PreCheckpointSettlementMap,
     pre_checkpoint_settlement_seq: Arc<watch::Sender<u64>>,
+    cold_recompute_pending: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     pub(crate) review_cycle_events: broadcast::Sender<ReviewCycleChangeNotice>,
     pub(crate) workspace_transition_events: broadcast::Sender<WorkspaceTransitionNotice>,
     pub(crate) master_key: Arc<MasterKey>,
@@ -1463,6 +1464,9 @@ impl TaskFlowRepo {
             pre_checkpoint_transitions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pre_checkpoint_settlements: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pre_checkpoint_settlement_seq: Arc::new(watch::Sender::new(0)),
+            cold_recompute_pending: Arc::new(std::sync::Mutex::new(
+                std::collections::BTreeSet::new(),
+            )),
             review_cycle_events,
             workspace_transition_events,
             master_key: Arc::new(master_key),
@@ -10234,6 +10238,7 @@ impl TaskFlowRepo {
         }
 
         let mut tx = self.begin_write().await?;
+        let mut cold_state_flipped = false;
         type WsGuardRow = (
             i64,
             Option<String>,
@@ -10768,7 +10773,7 @@ impl TaskFlowRepo {
                             )
                         })
                     {
-                        Self::append_turn_telemetry_event_tx(
+                        cold_state_flipped |= Self::append_turn_telemetry_event_tx(
                             &mut tx,
                             workspace_id,
                             cur_it,
@@ -10882,8 +10887,24 @@ impl TaskFlowRepo {
         self.recompute_rollup_tx_with_options(&mut tx, workspace_id, allow_ws_completed)
             .await?;
         tx.commit().await.map_err(db_err)?;
+        if cold_state_flipped {
+            let mut g = self
+                .cold_recompute_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.insert(workspace_id.to_string());
+        }
         let state = self.get_state(&state_id).await?;
         Ok((state, trigger_item_update_applied))
+    }
+
+    /// Consumes and clears any pending cold/hot binding flip recompute flag for `workspace_id`.
+    pub fn take_shared_binding_cold_recompute(&self, workspace_id: &str) -> bool {
+        let mut g = self
+            .cold_recompute_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.remove(workspace_id)
     }
 
     #[allow(clippy::too_many_arguments)]

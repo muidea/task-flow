@@ -15405,6 +15405,11 @@ async fn submit_workspace_turn_inner(
         )
         .await;
         if let Some(ref blocked) = freshness.blocked_reason {
+            if !reused_idle {
+                let _ = lease
+                    .rollback_queued_turn_item_prep(&ws_id, &item.item_id, created_new, prev_state)
+                    .await;
+            }
             return Err(AppHttpError::from(TaskFlowError::Conflict(format!(
                 "pre-turn freshness barrier blocked: {blocked}"
             ))));

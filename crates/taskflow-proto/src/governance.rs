@@ -3256,13 +3256,24 @@ pub fn compile_effective_governance_policy_with_workspace_context(
         profile_rules.retain(|g| !g.charter_rules.is_empty() || !g.preflight_checklist.is_empty());
     }
 
+    let active_charter_rules: Vec<String> = charter_rules
+        .iter()
+        .filter(|r| !subsumed_text_keys.contains(&r.to_ascii_lowercase()))
+        .cloned()
+        .collect();
+    let active_preflight_checklist: Vec<String> = preflight_checklist
+        .iter()
+        .filter(|r| !subsumed_text_keys.contains(&r.to_ascii_lowercase()))
+        .cloned()
+        .collect();
+
     let t0_compiled_anchor = build_t0_compiled_anchor(
         policy_revision,
         &source_profiles,
         &p0_invariants,
         &profile_rules,
-        &charter_rules,
-        &preflight_checklist,
+        &active_charter_rules,
+        &active_preflight_checklist,
         &review_policy,
         &guard_rules,
     );
@@ -7403,5 +7414,67 @@ mod tests {
                 .iter()
                 .any(|s| s.title.contains("Guard-Subsumed Rules"))
         );
+    }
+
+    #[test]
+    fn rcy_055e_f09_all_rules_subsumed_never_leak_back_into_t0_anchor() {
+        let spec = GovernanceProfileSpec {
+            p0_invariants: vec![],
+            charter_rules: vec!["Enforce [tag:zero-inline-csp] strictly".into()],
+            preflight_checklist: vec!["Verify [tag:fmt-check] before commit".into()],
+            guard_rules: vec![GovernanceGuardRule {
+                rule_id: "strict-req".into(),
+                name: "Strict Required Guard".into(),
+                file_globs: vec!["**/*.rs".into()],
+                command: "cargo test".into(),
+                enforcement: GuardEnforcementMode::Required,
+                timeout_secs: 60,
+                auto_run: true,
+                cwd_scope: GuardCwdScope::Workspace,
+                platforms: vec![],
+                required_tools: vec![],
+                repo_selector: None,
+                repo_marker_files: vec![],
+                covers_rule_tags: vec!["zero-inline-csp".into(), "fmt-check".into()],
+            }],
+            playbook_markdown: String::new(),
+            review_policy: GovernanceReviewPolicy::default(),
+        };
+        let binding = ResolvedGovernanceBinding {
+            profile: GovernanceProfile {
+                profile_id: "gov-all-sub".into(),
+                slug: "all-sub".into(),
+                name: "All Subsumed".into(),
+                category: GovernanceProfileCategory::Core,
+                owner_group: "core".into(),
+                tags: vec![],
+                description: String::new(),
+                is_builtin: false,
+                enabled: true,
+                revision: 1,
+                spec: spec.clone(),
+                bound_workspace_count: 1,
+                auto_attach_rules: None,
+                created_at: "2026-12-29T00:00:00Z".into(),
+                updated_at: "2026-12-29T00:00:00Z".into(),
+            },
+            resolved_revision: 1,
+            resolved_spec: spec,
+            version_mode: GovernanceVersionMode::FollowLatest,
+            pinned_revision: None,
+            disabled_guard_rule_ids: vec![],
+            extra_charter_rules: vec![],
+            guard_overrides: vec![],
+            extra_guard_rules: vec![],
+            sort_order: 0,
+        };
+        let compiled = compile_effective_governance_policy_pure("WS-SUB", 1, &[binding]).unwrap();
+        assert_eq!(compiled.guard_subsumed.len(), 2);
+        assert!(compiled.profile_rules.is_empty());
+        assert!(!compiled.t0_compiled_anchor.contains("zero-inline-csp"));
+        assert!(!compiled.t0_compiled_anchor.contains("fmt-check"));
+        let ctx_anchor = build_context_aware_t0_policy_anchor(&compiled, &[], true);
+        assert!(!ctx_anchor.contains("zero-inline-csp"));
+        assert!(!ctx_anchor.contains("fmt-check"));
     }
 }

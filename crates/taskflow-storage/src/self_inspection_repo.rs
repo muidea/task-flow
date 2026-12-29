@@ -691,7 +691,7 @@ impl TaskFlowRepo {
         item_error: Option<&str>,
         guard_runs: &[taskflow_proto::GuardRunEvidence],
         turn_telemetry: Option<&TurnTelemetry>,
-    ) -> TaskFlowResult<()> {
+    ) -> TaskFlowResult<bool> {
         let outcome_status = if sanitized_outcome
             .and_then(|v| v.get("status"))
             .and_then(|v| v.as_str())
@@ -812,10 +812,13 @@ impl TaskFlowRepo {
             || (next_status == TaskItemStatus::SessionIdle && cur_item.is_multiturn_acp()))
             && !is_review_item
             && !is_lifecycle_close;
-        if effective_turn {
-            TaskFlowRepo::record_shared_binding_turn_hits_tx(conn, workspace_id, &aliases).await?;
-        }
-        prune_telemetry_events_for_workspace_tx(conn, workspace_id).await
+        let cold_flipped = if effective_turn {
+            TaskFlowRepo::record_shared_binding_turn_hits_tx(conn, workspace_id, &aliases).await?
+        } else {
+            false
+        };
+        prune_telemetry_events_for_workspace_tx(conn, workspace_id).await?;
+        Ok(cold_flipped)
     }
 
     pub async fn get_or_init_self_inspection_settings(

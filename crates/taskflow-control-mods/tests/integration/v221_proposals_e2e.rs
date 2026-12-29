@@ -515,3 +515,764 @@ async fn v221_proposals_lifecycle_concurrency_rollback_cooldown_and_settings() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn rcy_055e_f03_f04_f05_f08_f10_regressions() {
+    use taskflow_proto::{
+        CreateNodeRequest, CreateWorkspaceRequest, GitRepoSource, GovernanceGuardRule,
+        GovernanceVersionMode, GuardCwdScope, GuardEnforcementMode, HostInfo,
+        MigrateWorkspaceRequest, MigrationMode, OriginSyncMode, PutWorkspaceFileContentRequest,
+        SharedContextBindingSource, SharedPackOriginMetadata, SharedVersionMode,
+        SubmitWorkspaceTurnRequest, WorkspaceGovernanceBindingInput,
+        WorkspaceSharedContextBindingInput, WorkspaceStatus,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let admin = "v221-rcy-admin-token";
+    let (handle, base_url) = start_control(tmp.path(), admin).await;
+    let client = no_proxy_client();
+    let auth = format!("Bearer {admin}");
+    let db_url = format!("sqlite://{}", toml_path(&tmp.path().join("control.db")));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    // --- F-03: concurrent apply + reject on the same PENDING proposal ---
+    let prof_f03: GovernanceProfile = client
+        .post(format!("{base_url}/api/v1/governance/profiles"))
+        .header("Authorization", &auth)
+        .json(&CreateGovernanceProfileRequest {
+            slug: "rcy-f03-prof".into(),
+            name: "RCY F03 Profile".into(),
+            category: GovernanceProfileCategory::Core,
+            owner_group: "core".into(),
+            tags: vec![],
+            description: String::new(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                charter_rules: vec!["Rule 1".into()],
+                ..Default::default()
+            },
+            auto_attach_rules: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let (prop_f03, _) = repo
+        .upsert_pending_governance_knowledge_proposal(&UpsertPendingProposalInput {
+            fingerprint: "rcy-f03-race-fp".into(),
+            kind: GovernanceKnowledgeProposalKind::GovRuleMergeOrAdd,
+            autonomy_level: AutonomyLevel::L2HumanApprovalRequired,
+            target_kind: ProposalTargetKind::GovernanceProfile,
+            target_id: prof_f03.profile_id.clone(),
+            title: "Race rule add".into(),
+            summary: "concurrent apply vs reject".into(),
+            diff_json: json!({
+                "section": "charter_rules",
+                "item": "Rule 2 from race"
+            }),
+            affected_workspace_ids: vec![],
+            budget_impact_json: json!({}),
+            reason_evidence_json: json!({}),
+            base_revision: prof_f03.revision,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (r_apply, r_reject) = tokio::join!(
+        client
+            .post(format!(
+                "{base_url}/api/v1/governance-knowledge/proposals/{}/apply",
+                prop_f03.proposal_id
+            ))
+            .header("Authorization", &auth)
+            .json(&ApplyProposalRequest {
+                replace_target_index: None,
+            })
+            .send(),
+        client
+            .post(format!(
+                "{base_url}/api/v1/governance-knowledge/proposals/{}/reject",
+                prop_f03.proposal_id
+            ))
+            .header("Authorization", &auth)
+            .json(&RejectProposalRequest {
+                cooldown_hours: Some(1),
+                reason: Some("race reject".into()),
+            })
+            .send()
+    );
+    let sa = r_apply.unwrap().status();
+    let sr = r_reject.unwrap().status();
+    assert!(
+        (sa == reqwest::StatusCode::OK && sr == reqwest::StatusCode::CONFLICT)
+            || (sr == reqwest::StatusCode::OK && sa == reqwest::StatusCode::CONFLICT),
+        "expected one 200 and one 409 for apply vs reject race, got apply={sa}, reject={sr}"
+    );
+    let prop_after = repo
+        .get_governance_knowledge_proposal(&prop_f03.proposal_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let prof_after = repo
+        .get_governance_profile_detail(&prof_f03.profile_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .profile;
+    if sa == reqwest::StatusCode::OK {
+        assert_eq!(prop_after.status, ProposalStatus::ApprovedApplied);
+        assert!(
+            prof_after
+                .spec
+                .charter_rules
+                .iter()
+                .any(|r| r == "Rule 2 from race")
+        );
+    } else {
+        assert_eq!(prop_after.status, ProposalStatus::Rejected);
+        assert!(
+            !prof_after
+                .spec
+                .charter_rules
+                .iter()
+                .any(|r| r == "Rule 2 from race")
+        );
+    }
+
+    // --- F-08: referenced CREATED_KNOWLEDGE_PACK rollback -> 409, stays APPROVED_APPLIED ---
+    let create_req = CreateSharedKnowledgePackRequest {
+        slug: "rcy-f08-promoted".into(),
+        name: "RCY F08 Promoted".into(),
+        owner_group: Some("core".into()),
+        tags: vec![],
+        description: String::new(),
+        visibility: KnowledgeVisibility::AllWorkspaces,
+        allowed_workspace_ids: vec![],
+        entries: vec![SharedKnowledgeEntryInput {
+            path: "spec.md".into(),
+            title: "Spec".into(),
+            content_markdown: "# Spec".into(),
+        }],
+        origin_metadata: None,
+        auto_attach_rules: None,
+    };
+    let (prop_f08, _) = repo
+        .upsert_pending_governance_knowledge_proposal(&UpsertPendingProposalInput {
+            fingerprint: "rcy-f08-promote-fp".into(),
+            kind: GovernanceKnowledgeProposalKind::SharedPackPromoteFromExport,
+            autonomy_level: AutonomyLevel::L2HumanApprovalRequired,
+            target_kind: ProposalTargetKind::KnowledgePack,
+            target_id: "new".into(),
+            title: "Promote pack".into(),
+            summary: "promote test".into(),
+            diff_json: json!({ "create_request": create_req }),
+            affected_workspace_ids: vec![],
+            budget_impact_json: json!({}),
+            reason_evidence_json: json!({}),
+            base_revision: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let app_f08 = client
+        .post(format!(
+            "{base_url}/api/v1/governance-knowledge/proposals/{}/apply",
+            prop_f08.proposal_id
+        ))
+        .header("Authorization", &auth)
+        .json(&ApplyProposalRequest {
+            replace_target_index: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(app_f08.status(), reqwest::StatusCode::OK);
+    let created_pack = repo
+        .list_shared_knowledge_packs(None, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.slug == "rcy-f08-promoted")
+        .unwrap();
+    repo.create_workspace(
+        CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: Some("WS-F08-CONS".into()),
+            name: "F08 Consumer".into(),
+            work_dir: None,
+            owner_group: "core".into(),
+            common_goal: "test".into(),
+            retention_policy: Default::default(),
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: Default::default(),
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            process_data_store: None,
+            seed_files: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            auto_review_override: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            resource_bindings: vec![],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    repo.replace_workspace_shared_context_bindings(
+        "WS-F08-CONS",
+        &[WorkspaceSharedContextBindingInput {
+            alias: "promo".into(),
+            source: SharedContextBindingSource::KnowledgePack {
+                pack_id: created_pack.pack_id.clone(),
+                version_mode: SharedVersionMode::FollowLatest,
+                pinned_revision: None,
+            },
+            match_keywords: vec![],
+            sort_order: 0,
+            read_only_notice: None,
+        }],
+    )
+    .await
+    .unwrap();
+    let rb_f08 = client
+        .post(format!(
+            "{base_url}/api/v1/governance-knowledge/proposals/{}/rollback",
+            prop_f08.proposal_id
+        ))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rb_f08.status(), reqwest::StatusCode::CONFLICT);
+    let prop_f08_after = repo
+        .get_governance_knowledge_proposal(&prop_f08.proposal_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prop_f08_after.status, ProposalStatus::ApprovedApplied);
+
+    // --- F-05: BlockOnRequiredGov on IDLE workspace rejects turn (409) with zero orphan TaskItem ---
+    let prof_req = repo
+        .create_governance_profile(CreateGovernanceProfileRequest {
+            slug: "rcy-f05-req".into(),
+            name: "RCY F05 Required".into(),
+            category: GovernanceProfileCategory::Core,
+            owner_group: "core".into(),
+            tags: vec![],
+            description: String::new(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "g-req".into(),
+                    name: "Req Check".into(),
+                    file_globs: vec!["**/*.rs".into()],
+                    cwd_scope: GuardCwdScope::Workspace,
+                    repo_selector: None,
+                    repo_marker_files: vec![],
+                    command: "cargo check".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 60,
+                    platforms: vec![],
+                    required_tools: vec![],
+                    covers_rule_tags: vec![],
+                }],
+                ..Default::default()
+            },
+            auto_attach_rules: None,
+        })
+        .await
+        .unwrap();
+    repo.update_automation_policy_settings(&UpdateAutomationPolicySettingsRequest {
+        freshness_barrier_failure_policy: Some(FreshnessBarrierFailurePolicy::BlockOnRequiredGov),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-f05-off".into()),
+        name: "Offline Node".into(),
+        endpoint: "tunnel://node-f05-off".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 50_000,
+        disk_used_mb: 1_000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+    let mock_tunnel_task = {
+        use futures_util::{SinkExt, StreamExt};
+        use taskflow_proto::{
+            TUNNEL_INITIAL_STREAM_WINDOW, TUNNEL_PROTOCOL_VERSION, TunnelFrame,
+            decode_tunnel_frame, encode_tunnel_frame,
+        };
+        use tokio_tungstenite::{connect_async, tungstenite::Message as WsMsg};
+
+        let ws_url = format!(
+            "{}/internal/v1/nodes/node-f05-off/tunnel",
+            base_url.replacen("http://", "ws://", 1)
+        );
+        let mut ws_req =
+            tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                ws_url.as_str(),
+            )
+            .unwrap();
+        ws_req.headers_mut().insert(
+            "X-TaskFlow-Cluster-Token",
+            axum::http::HeaderValue::from_static("v221-cluster-token"),
+        );
+        let (mut mock_ws, _) = connect_async(ws_req).await.unwrap();
+        let hello = encode_tunnel_frame(&TunnelFrame::Hello {
+            node_id: "node-f05-off".into(),
+            protocol_version: TUNNEL_PROTOCOL_VERSION,
+            agent_version: "0.2.0-test".into(),
+            control_base_url: None,
+            max_concurrent_streams: 16,
+            initial_window_bytes: TUNNEL_INITIAL_STREAM_WINDOW,
+        })
+        .unwrap();
+        mock_ws.send(WsMsg::Binary(hello.into())).await.unwrap();
+        let _ack = mock_ws.next().await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::spawn(async move {
+            while let Some(Ok(WsMsg::Binary(bytes))) = mock_ws.next().await {
+                if let Ok(TunnelFrame::OpenStream { stream_id, .. }) = decode_tunnel_frame(&bytes) {
+                    let resp = encode_tunnel_frame(&TunnelFrame::RespHead {
+                        stream_id,
+                        status: 503,
+                        headers: vec![],
+                        end_stream: true,
+                    })
+                    .unwrap();
+                    let _ = mock_ws.send(WsMsg::Binary(resp.into())).await;
+                }
+            }
+        })
+    };
+    let (ws_f05, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                workspace_id: Some("WS-F05-IDLE".into()),
+                name: "F05 Idle".into(),
+                work_dir: None,
+                owner_group: "core".into(),
+                common_goal: "test".into(),
+                retention_policy: Default::default(),
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: Default::default(),
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                process_data_store: None,
+                seed_files: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                auto_review_override: None,
+                context_manifest: None,
+                governance_bindings: vec![WorkspaceGovernanceBindingInput {
+                    profile_id: prof_req.profile_id.clone(),
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    pinned_revision: None,
+                    enabled: true,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    guard_overrides: vec![],
+                    extra_guard_rules: vec![],
+                    sort_order: 0,
+                }],
+                resource_bindings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws_f05.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-f05-off".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "test".into(),
+                reason: "assign".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    repo.atomic_handover_epoch(
+        &ws_f05.workspace_id,
+        &ord.order_id,
+        Some("node-f05-off"),
+        WorkspaceStatus::Idle,
+    )
+    .await
+    .unwrap();
+    let (gov_rev, _) = repo
+        .get_workspace_governance_sync_revisions(&ws_f05.workspace_id)
+        .await
+        .unwrap();
+    repo.mark_workspace_governance_synced(&ws_f05.workspace_id, gov_rev + 1)
+        .await
+        .unwrap();
+
+    let turn_resp = client
+        .post(format!("{base_url}/api/v1/workspaces/WS-F05-IDLE/turns"))
+        .header("Authorization", &auth)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "hello".into(),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    let turn_status = turn_resp.status();
+    let turn_body = turn_resp.text().await.unwrap_or_default();
+    assert_eq!(
+        turn_status,
+        reqwest::StatusCode::CONFLICT,
+        "expected 409 Conflict from freshness barrier, got {turn_status}: {turn_body}"
+    );
+    let items_after = repo.list_workspace_items("WS-F05-IDLE").await.unwrap();
+    assert!(
+        items_after.is_empty(),
+        "expected zero orphan TaskItems after freshness block, got {}",
+        items_after.len()
+    );
+
+    // --- F-04: queued-turn promote on the same drifted IDLE workspace defers cleanly without spinning or orphan TaskItems ---
+    let (qt_f04, qt_created) = repo
+        .enqueue_workspace_queued_turn(
+            "WS-F05-IDLE",
+            taskflow_storage::EnqueueWorkspaceQueuedTurnInput {
+                session_key: "main".into(),
+                agent_profile: "codex".into(),
+                permission_mode: taskflow_proto::AcpPermissionMode::default(),
+                prompt: "queued f04".into(),
+                model: None,
+                thought_level: None,
+                target_node_id: None,
+                attachments: vec![],
+                idempotency_key: None,
+                urgent: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(qt_created);
+    let promote_resp = client
+        .post(format!(
+            "{base_url}/api/v1/workspaces/WS-F05-IDLE/queued-turns/{}/promote",
+            qt_f04.queue_id
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(promote_resp.status(), reqwest::StatusCode::OK);
+    let promoted: taskflow_proto::PromoteWorkspaceQueuedTurnResponse =
+        promote_resp.json().await.unwrap();
+    assert_ne!(
+        promoted.action, "PROMOTED_AND_DISPATCHED",
+        "expected queued turn to stay deferred, got {promoted:?}"
+    );
+    let remaining_q = repo
+        .list_workspace_queued_turns("WS-F05-IDLE")
+        .await
+        .unwrap();
+    assert_eq!(remaining_q.len(), 1);
+    assert_eq!(remaining_q[0].queue_id, qt_f04.queue_id);
+    assert_eq!(
+        remaining_q[0].status,
+        taskflow_proto::WorkspaceQueuedTurnStatus::Queued
+    );
+    assert!(
+        remaining_q[0]
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("pre-turn freshness barrier blocked")),
+        "expected freshness block reason on queued turn, got {:?}",
+        remaining_q[0].last_error
+    );
+    let items_after_f04 = repo.list_workspace_items("WS-F05-IDLE").await.unwrap();
+    assert!(
+        items_after_f04.is_empty(),
+        "expected zero orphan TaskItems after queued-turn freshness block, got {}",
+        items_after_f04.len()
+    );
+    mock_tunnel_task.abort();
+
+    // --- F-10: real BuiltinGit origin pack secret blocks dry-run/apply (400); fix refreshes & rolls back ---
+    let ws_orig_resp = client
+        .post(format!("{base_url}/api/v1/workspaces"))
+        .header("Authorization", &auth)
+        .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: Some("WS-F10-ORIG".into()),
+            name: "F10 Origin".into(),
+            work_dir: None,
+            owner_group: "core".into(),
+            common_goal: "origin".into(),
+            retention_policy: Default::default(),
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: Default::default(),
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            process_data_store: None,
+            seed_files: vec![taskflow_proto::WorkspaceSeedFile {
+                path: "docs/guide.md".into(),
+                content: "# Guide\nv1".into(),
+            }],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            auto_review_override: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            resource_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_orig_resp.status(), reqwest::StatusCode::CREATED);
+
+    let orig_pack = repo
+        .create_shared_knowledge_pack(CreateSharedKnowledgePackRequest {
+            slug: "rcy-f10-origin-pack".into(),
+            name: "RCY F10 Origin Pack".into(),
+            owner_group: Some("core".into()),
+            tags: vec![],
+            description: String::new(),
+            visibility: KnowledgeVisibility::AllWorkspaces,
+            allowed_workspace_ids: vec![],
+            entries: vec![SharedKnowledgeEntryInput {
+                path: "docs/guide.md".into(),
+                title: "Guide".into(),
+                content_markdown: "# Guide\nv1".into(),
+            }],
+            origin_metadata: Some(SharedPackOriginMetadata {
+                origin_workspace_id: "WS-F10-ORIG".into(),
+                origin_rel_paths: vec!["docs/guide.md".into()],
+                origin_content_digest: "old-digest".into(),
+                synced_at: "2026-12-29T00:00:00Z".into(),
+                sync_mode: OriginSyncMode::AutoOnCommit,
+                last_auto_sync_error: None,
+                auto_sync_paused: false,
+            }),
+            auto_attach_rules: None,
+        })
+        .await
+        .unwrap();
+
+    let secret = repo.derive_orchestrator_token("WS-F10-ORIG");
+    let put_sec = client
+        .put(format!(
+            "{base_url}/api/v1/workspaces/WS-F10-ORIG/files/content"
+        ))
+        .header("Authorization", &auth)
+        .json(&PutWorkspaceFileContentRequest {
+            path: "docs/guide.md".into(),
+            content: format!("# Guide\nv2 secret={secret}"),
+            base_sha256: None,
+            base_commit_sha: None,
+            message: Some("inject secret".into()),
+            auto_dispatch: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_sec.status(), reqwest::StatusCode::OK);
+
+    // Wait briefly if upstream commit hook runs asynchronously.
+    let mut blocked_prop = None;
+    for _ in 0..30 {
+        let listed = repo
+            .list_governance_knowledge_proposals(
+                Some(ProposalStatus::Pending),
+                Some(GovernanceKnowledgeProposalKind::SharedPackAutoRefreshBlocked),
+                Some(&orig_pack.pack_id),
+                None,
+                5,
+                0,
+            )
+            .await
+            .unwrap();
+        if let Some(p) = listed.proposals.into_iter().next() {
+            blocked_prop = Some(p);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let blocked_prop = blocked_prop.expect("expected SharedPackAutoRefreshBlocked proposal");
+
+    let dr_sec: ProposalDryRunResult = client
+        .post(format!(
+            "{base_url}/api/v1/governance-knowledge/proposals/{}/dry-run",
+            blocked_prop.proposal_id
+        ))
+        .header("Authorization", &auth)
+        .json(&ApplyProposalRequest {
+            replace_target_index: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!dr_sec.ok);
+    assert!(dr_sec.redaction_hits >= 1);
+
+    let apply_sec = client
+        .post(format!(
+            "{base_url}/api/v1/governance-knowledge/proposals/{}/apply",
+            blocked_prop.proposal_id
+        ))
+        .header("Authorization", &auth)
+        .json(&ApplyProposalRequest {
+            replace_target_index: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(apply_sec.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Commit clean v2 fix.
+    let put_clean = client
+        .put(format!(
+            "{base_url}/api/v1/workspaces/WS-F10-ORIG/files/content"
+        ))
+        .header("Authorization", &auth)
+        .json(&PutWorkspaceFileContentRequest {
+            path: "docs/guide.md".into(),
+            content: "# Guide\nv2 clean".into(),
+            base_sha256: None,
+            base_commit_sha: None,
+            message: Some("clean fix".into()),
+            auto_dispatch: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_clean.status(), reqwest::StatusCode::OK);
+
+    let dr_clean: ProposalDryRunResult = client
+        .post(format!(
+            "{base_url}/api/v1/governance-knowledge/proposals/{}/dry-run",
+            blocked_prop.proposal_id
+        ))
+        .header("Authorization", &auth)
+        .json(&ApplyProposalRequest {
+            replace_target_index: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(dr_clean.ok, "expected clean dry-run ok, got {dr_clean:?}");
+
+    let apply_clean = client
+        .post(format!(
+            "{base_url}/api/v1/governance-knowledge/proposals/{}/apply",
+            blocked_prop.proposal_id
+        ))
+        .header("Authorization", &auth)
+        .json(&ApplyProposalRequest {
+            replace_target_index: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(apply_clean.status(), reqwest::StatusCode::OK);
+
+    let refreshed_pack = repo
+        .get_shared_knowledge_pack(&orig_pack.pack_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        refreshed_pack.entries[0].content_markdown,
+        "# Guide\nv2 clean"
+    );
+    assert_ne!(
+        refreshed_pack
+            .origin_metadata
+            .as_ref()
+            .unwrap()
+            .origin_content_digest,
+        "old-digest"
+    );
+    assert!(
+        !refreshed_pack
+            .origin_metadata
+            .as_ref()
+            .unwrap()
+            .auto_sync_paused
+    );
+
+    let rb_f10 = client
+        .post(format!(
+            "{base_url}/api/v1/governance-knowledge/proposals/{}/rollback",
+            blocked_prop.proposal_id
+        ))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rb_f10.status(), reqwest::StatusCode::OK);
+    let restored_pack = repo
+        .get_shared_knowledge_pack(&orig_pack.pack_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored_pack.entries[0].content_markdown, "# Guide\nv1");
+    assert!(
+        restored_pack
+            .origin_metadata
+            .as_ref()
+            .unwrap()
+            .auto_sync_paused
+    );
+
+    drop(repo);
+    handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await
+        .unwrap();
+}
