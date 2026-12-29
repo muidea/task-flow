@@ -198,6 +198,7 @@ export function initDraftsModule(ctx) {
     renderMarkdownSafe,
     hydrateMarkdownDiagrams,
     applySandboxedHtmlIframe: applySandboxedHtmlIframeFn,
+    getActiveWorkspaceId,
     onDraftsMutated,
   } = ctx;
   const notifyDraftsMutated = wsId => {
@@ -228,6 +229,7 @@ export function initDraftsModule(ctx) {
     hasAttachments: false,
     search: '',
     pageLimit: 50,
+    qcContextWorkspaceId: '',
     exhausted: false,
     entries: [],
     counts: {
@@ -1249,21 +1251,47 @@ export function initDraftsModule(ctx) {
       .join('');
   }
 
+  function resolveQcWorkspaceMeta(wsId, wsList = allWorkspaces()) {
+    const id = String(wsId || '').trim();
+    if (!id) return null;
+    const found = (wsList || []).find(w => w.workspace_id === id);
+    if (found) return found;
+    const liveWs = state?.liveConsole?.detail?.workspace;
+    if (liveWs && liveWs.workspace_id === id) return liveWs;
+    const detailWs = state?.wsDetail?.workspace;
+    if (detailWs && detailWs.workspace_id === id) return detailWs;
+    return { workspace_id: id, name: id, status: '' };
+  }
+
+  function syncQcWorkspaceContextBadge() {
+    const badge = document.getElementById('qc-workspace-context-badge');
+    if (!badge) return;
+    const selVal = String(document.getElementById('qc-workspace-sel')?.value || '').trim();
+    const show = Boolean(ds.qcContextWorkspaceId && selVal && selVal === ds.qcContextWorkspaceId);
+    badge.classList.toggle('hidden', !show);
+  }
+
   function renderQcWorkspaceSelector(preserveVal) {
     const sel = document.getElementById('qc-workspace-sel');
     if (!sel) return;
-    const prev = preserveVal !== undefined ? preserveVal : sel.value || '';
+    const prev = String(preserveVal !== undefined ? preserveVal : sel.value || '').trim();
     const wsList = allWorkspaces();
+    const fallbackOpt =
+      prev && !wsList.some(w => w.workspace_id === prev)
+        ? (() => {
+            const w = resolveQcWorkspaceMeta(prev, wsList);
+            const statusSuffix = w.status ? ` [${esc(w.status)}]` : '';
+            return `<option value="${esc(w.workspace_id)}">${esc(w.name)} (${esc(w.workspace_id)})${statusSuffix}</option>`;
+          })()
+        : '';
     sel.innerHTML =
       `<option value="">自动匹配（后台整理推荐）</option>` +
+      fallbackOpt +
       wsList
         .map(w => `<option value="${esc(w.workspace_id)}">${esc(w.name)} (${esc(w.workspace_id)}) [${esc(w.status)}]</option>`)
         .join('');
-    if (prev && wsList.some(w => w.workspace_id === prev)) {
-      sel.value = prev;
-    } else {
-      sel.value = '';
-    }
+    sel.value = prev || '';
+    syncQcWorkspaceContextBadge();
   }
 
   function resolveQcWorkspaceQuery(query, explicitSyntax, wsList) {
@@ -1713,8 +1741,9 @@ export function initDraftsModule(ctx) {
 
     const wsList = allWorkspaces();
     const parsed = parseQcDirectives(inp.value || '', wsList);
-    const selWsId = wsSel?.value || '';
-    const selWs = selWsId ? wsList.find(w => w.workspace_id === selWsId) || null : null;
+    const selWsId = String(wsSel?.value || '').trim();
+    const selWs = selWsId ? resolveQcWorkspaceMeta(selWsId, wsList) : null;
+    syncQcWorkspaceContextBadge();
 
     const prefixConflictsWithSel = Boolean(
       selWs &&
@@ -1769,9 +1798,22 @@ export function initDraftsModule(ctx) {
       );
       chips.push(`<span>目标工作区：<b>${esc(targetWs.name)}</b> (<code class="badge-mono">${esc(targetWs.workspace_id)}</code>)</span>`);
     } else if (targetWs) {
-      boxCls += 'border-slate-200 bg-slate-50 text-slate-700';
-      chips.push(`<span class="px-1.5 py-0.5 rounded bg-slate-800 text-white font-semibold">📌 锁定归属</span>`);
-      chips.push(`<span>目标工作区：<b>${esc(targetWs.name)}</b> (<code class="badge-mono">${esc(targetWs.workspace_id)}</code>) · 提交后入收件箱待确认</span>`);
+      const isCtxAutoBound = Boolean(
+        selWs && ds.qcContextWorkspaceId && selWs.workspace_id === ds.qcContextWorkspaceId
+      );
+      if (isCtxAutoBound) {
+        boxCls += 'border-emerald-200 bg-emerald-50 text-emerald-900';
+        chips.push(
+          `<span class="px-1.5 py-0.5 rounded bg-emerald-600 text-white font-semibold">📌 已关联当前工作区</span>`
+        );
+        chips.push(
+          `<span>默认登记为「<b>${esc(targetWs.name)}</b>」(<code class="badge-mono">${esc(targetWs.workspace_id)}</code>) 项目草案 · 提交后入收件箱待确认</span>`
+        );
+      } else {
+        boxCls += 'border-slate-200 bg-slate-50 text-slate-700';
+        chips.push(`<span class="px-1.5 py-0.5 rounded bg-slate-800 text-white font-semibold">📌 锁定归属</span>`);
+        chips.push(`<span>目标工作区：<b>${esc(targetWs.name)}</b> (<code class="badge-mono">${esc(targetWs.workspace_id)}</code>) · 提交后入收件箱待确认</span>`);
+      }
       if (ds.qcDispatchTouched && nativeDirect && !chk?.checked) {
         chips.push('<span class="text-amber-700">（已手动取消直接执行）</span>');
       }
@@ -1803,22 +1845,41 @@ export function initDraftsModule(ctx) {
     }
   }
 
-  function openQuickCapture() {
+  function openQuickCapture(opts = null) {
+    const explicitWsId =
+      opts && typeof opts === 'object' && typeof opts.workspaceId === 'string'
+        ? opts.workspaceId.trim()
+        : '';
+    const activeCtxWsId =
+      typeof getActiveWorkspaceId === 'function'
+        ? String(getActiveWorkspaceId() || '').trim()
+        : '';
+    const contextWsId = explicitWsId || activeCtxWsId;
+    ds.qcContextWorkspaceId = contextWsId;
     updateBadges();
     setQcError('');
     ds.qcDispatchTouched = false;
     closeQcMentionPopup();
-    renderQcWorkspaceSelector('');
+    renderQcWorkspaceSelector(contextWsId);
     const chk = document.getElementById('qc-dispatch-now');
     if (chk) chk.checked = false;
     const inp = document.getElementById('qc-content');
-    if (inp && !inp.value.trim()) {
-      const saved = loadQcDraftText();
-      if (saved) inp.value = saved;
+    if (inp) {
+      if (!inp.value.trim()) {
+        const saved = loadQcDraftText();
+        if (saved) inp.value = saved;
+      }
+      inp.scrollTop = 0;
     }
     updateQcDirectivePreview();
     openModal('quick-capture-modal');
     setTimeout(() => document.getElementById('qc-content')?.focus(), 40);
+  }
+
+  function onQuickCaptureClosed() {
+    ds.qcContextWorkspaceId = '';
+    closeQcMentionPopup();
+    syncQcWorkspaceContextBadge();
   }
 
   async function submitQuickCapture() {
@@ -1829,10 +1890,15 @@ export function initDraftsModule(ctx) {
       setQcError('请先填写草案正文或添加至少一个附件');
       return;
     }
-    const wsId = document.getElementById('qc-workspace-sel')?.value || '';
+    const wsId = String(document.getElementById('qc-workspace-sel')?.value || '').trim();
     const chk = document.getElementById('qc-dispatch-now');
     const dispatchOverride = ds.qcDispatchTouched ? Boolean(chk?.checked) : undefined;
     const parsed = parseQcDirectives(txt, allWorkspaces());
+    const isWorkspaceContextAutoBound = Boolean(
+      ds.qcContextWorkspaceId && wsId && wsId === ds.qcContextWorkspaceId
+    );
+    const defaultProjectDomain =
+      isWorkspaceContextAutoBound && !parsed.explicitDomain ? 'WORK' : null;
     if (dispatchOverride === true && !wsId && !parsed.resolvedWorkspace) {
       setQcError(
         parsed.notices[0] ||
@@ -1874,6 +1940,7 @@ export function initDraftsModule(ctx) {
         fd.append('auto_triage', 'true');
         fd.append('async_triage', 'true');
         if (wsId) fd.append('workspace_id', wsId);
+        if (defaultProjectDomain) fd.append('domain', defaultProjectDomain);
         if (typeof dispatchOverride === 'boolean') {
           fd.append('dispatch_immediately', dispatchOverride ? 'true' : 'false');
         }
@@ -1887,13 +1954,16 @@ export function initDraftsModule(ctx) {
           async_triage: true,
         };
         if (wsId) payload.workspace_id = wsId;
+        if (defaultProjectDomain) payload.domain = defaultProjectDomain;
         if (typeof dispatchOverride === 'boolean') {
           payload.dispatch_immediately = dispatchOverride;
         }
         created = await api.createDraftJson(payload);
       }
+      const wasContextAutoBound = isWorkspaceContextAutoBound;
       ds.qcFiles = [];
       ds.qcDispatchTouched = false;
+      ds.qcContextWorkspaceId = '';
       renderQcAttachments();
       const inp = document.getElementById('qc-content');
       if (inp) inp.value = '';
@@ -1902,6 +1972,7 @@ export function initDraftsModule(ctx) {
       if (chk) chk.checked = false;
       saveQcDraftText('');
       setQcError('');
+      syncQcWorkspaceContextBadge();
       updateQcDirectivePreview();
       closeModal('quick-capture-modal');
       if (created.status === 'DISPATCHED') {
@@ -1912,10 +1983,15 @@ export function initDraftsModule(ctx) {
       } else if (created.submit_notice) {
         toast(`已保存 ${created.draft_id}：${created.submit_notice}`, true);
       } else if (created.matched_workspace_id && (created.user_locked_fields || []).includes('matched_workspace_id')) {
-        toast(`已保存 ${created.draft_id} 并锁定工作区 ${created.matched_workspace_id}，正在后台整理…`);
+        if (wasContextAutoBound) {
+          toast(`已登记为工作区 ${created.matched_workspace_id} 的项目草案 ${created.draft_id}，正在后台整理…`);
+        } else {
+          toast(`已保存 ${created.draft_id} 并锁定工作区 ${created.matched_workspace_id}，正在后台整理…`);
+        }
       } else {
         toast(`已保存 ${created.draft_id}，正在后台自动整理…`);
       }
+      notifyDraftsMutated(created.dispatched_workspace_id || created.matched_workspace_id || wsId || null);
       if (created.status === 'DISPATCHED' && typeof refreshData === 'function') {
         await Promise.all([loadDraftsView(), refreshData()]);
       } else {
@@ -3830,7 +3906,7 @@ export function initDraftsModule(ctx) {
   }
 
   // ---------- Bind Static Events ----------
-  document.getElementById('open-quick-capture-btn')?.addEventListener('click', openQuickCapture);
+  document.getElementById('open-quick-capture-btn')?.addEventListener('click', () => openQuickCapture());
   document.getElementById('open-draft-cleanup-btn')?.addEventListener('click', openCleanupModal);
   document.getElementById('open-draft-triage-settings-btn')?.addEventListener('click', openTriageSettings);
   document.getElementById('open-draft-webhook-btn')?.addEventListener('click', openWebhookDrawer);
@@ -4028,6 +4104,11 @@ export function initDraftsModule(ctx) {
       return;
     }
     e.preventDefault();
+    const qcModal = document.getElementById('quick-capture-modal');
+    if (qcModal && !qcModal.classList.contains('hidden')) {
+      document.getElementById('qc-content')?.focus();
+      return;
+    }
     openQuickCapture();
   });
 
@@ -4704,6 +4785,7 @@ export function initDraftsModule(ctx) {
     openTriageSettings,
     refreshDraftsBadge,
     openQuickCapture,
+    onQuickCaptureClosed,
     cleanupModal,
     stopTriagePolling,
   };

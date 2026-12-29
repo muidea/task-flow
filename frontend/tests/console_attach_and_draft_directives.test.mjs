@@ -461,3 +461,335 @@ test('triage settings drawer exposes #ts-enable-vision and submitQuickCapture sh
   await customSandbox.__h.submitQuickCapture();
   assert.equal(seenBtnText, '提交并分派中...');
 });
+
+test('workspace top-bar quick capture auto-associates project draft while keeping Draft Inbox unchanged', async () => {
+  // 1. Static wiring checks
+  assert.match(indexHtmlRaw, /id="qc-workspace-context-badge"/);
+  assert.match(appCodeRaw, /function getActiveWorkspaceContextIdForQuickCapture\(\)/);
+  assert.match(appCodeRaw, /if\s*\(\s*state\.activeTab\s*===\s*'drafts'\s*\)\s*return\s*''/);
+  assert.match(appCodeRaw, /state\.activeTab\s*===\s*'workspace-console'/);
+  assert.match(appCodeRaw, /state\.activeTab\s*===\s*'workspace-files'/);
+  assert.match(appCodeRaw, /getActiveWorkspaceId:\s*getActiveWorkspaceContextIdForQuickCapture/);
+  assert.match(appCodeRaw, /wc-act-quick-capture[\s\S]{0,300}openQuickCapture\(/);
+  assert.match(
+    appCodeRaw,
+    /id === 'quick-capture-modal'[\s\S]{0,100}onQuickCaptureClosed\?\.\(\)/
+  );
+
+  // 2. VM-based behavioral tests against initDraftsModule
+  const domById = new Map();
+  const makeClassList = el => ({
+    add(...cls) {
+      const s = new Set((el.className || '').split(/\s+/).filter(Boolean));
+      cls.forEach(c => c && s.add(c));
+      el.className = Array.from(s).join(' ');
+    },
+    remove(...cls) {
+      const rm = new Set(cls);
+      el.className = (el.className || '')
+        .split(/\s+/)
+        .filter(c => c && !rm.has(c))
+        .join(' ');
+    },
+    contains(c) {
+      return (el.className || '').split(/\s+/).includes(c);
+    },
+    toggle(c, force) {
+      if (force === undefined) {
+        if (this.contains(c)) {
+          this.remove(c);
+          return false;
+        }
+        this.add(c);
+        return true;
+      }
+      if (force) {
+        this.add(c);
+        return true;
+      }
+      this.remove(c);
+      return false;
+    },
+  });
+  const mkEl = (id, props = {}) => {
+    const listeners = new Map();
+    const el = {
+      id,
+      value: '',
+      checked: false,
+      disabled: false,
+      textContent: '',
+      innerHTML: '',
+      className: '',
+      scrollTop: 0,
+      style: {},
+      setAttribute() {},
+      getAttribute() {
+        return null;
+      },
+      focus() {},
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, ev = {}) {
+        (listeners.get(type) || []).forEach(fn => fn(ev));
+      },
+      querySelector() {
+        return null;
+      },
+      querySelectorAll() {
+        return [];
+      },
+      ...props,
+    };
+    el.classList = makeClassList(el);
+    return el;
+  };
+
+  class MockFormData {
+    constructor() {
+      this.entriesList = [];
+    }
+    append(k, v, name) {
+      this.entriesList.push([k, v, name]);
+    }
+    get(k) {
+      const found = this.entriesList.find(([key]) => key === k);
+      return found ? found[1] : undefined;
+    }
+    has(k) {
+      return this.entriesList.some(([key]) => key === k);
+    }
+  }
+
+  domById.set('quick-capture-modal', mkEl('quick-capture-modal', { className: 'hidden' }));
+  domById.set('qc-workspace-sel', mkEl('qc-workspace-sel'));
+  domById.set(
+    'qc-workspace-context-badge',
+    mkEl('qc-workspace-context-badge', { className: 'hidden' })
+  );
+  domById.set('qc-dispatch-now', mkEl('qc-dispatch-now'));
+  domById.set('qc-content', mkEl('qc-content'));
+  domById.set('qc-directive-preview', mkEl('qc-directive-preview', { className: 'hidden' }));
+  domById.set('qc-submit-btn', mkEl('qc-submit-btn'));
+  domById.set('qc-error-bar', mkEl('qc-error-bar', { className: 'hidden' }));
+  domById.set('qc-error-text', mkEl('qc-error-text'));
+  domById.set('qc-att-preview', mkEl('qc-att-preview'));
+  domById.set('qc-mention-popup', mkEl('qc-mention-popup', { className: 'hidden' }));
+  domById.set('open-quick-capture-btn', mkEl('open-quick-capture-btn'));
+
+  let activeWs = 'WS-A';
+  let jsonCalls = [];
+  let multipartCalls = [];
+  let mutatedWsIds = [];
+  let failNextJson = false;
+  const mockState = {
+    allWorkspaces: [
+      { workspace_id: 'WS-A', name: '项目 Alpha', status: 'IDLE' },
+      { workspace_id: 'WS-B', name: '项目 Beta', status: 'ACTIVE' },
+    ],
+    liveConsole: null,
+    wsDetail: null,
+  };
+
+  const sandbox = {
+    console,
+    Math,
+    Date,
+    JSON,
+    Set,
+    Map,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    Promise,
+    URLSearchParams,
+    FormData: MockFormData,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    localStorage: {
+      _m: new Map(),
+      getItem(k) {
+        return this._m.get(k) ?? null;
+      },
+      setItem(k, v) {
+        this._m.set(k, String(v));
+      },
+      removeItem(k) {
+        this._m.delete(k);
+      },
+    },
+    document: {
+      body: mkEl('body'),
+      getElementById: id => domById.get(id) || null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: t => mkEl(t),
+      addEventListener() {},
+    },
+    window: null,
+    TaskFlowApiClient: class MockApi {},
+  };
+  sandbox.window = sandbox;
+  sandbox.window.addEventListener = () => {};
+  vm.createContext(sandbox);
+  vm.runInContext(
+    draftsCodeRaw
+      .replace(/export\s+function\s+initDraftsModule/, 'function initDraftsModule')
+      .replace(
+        /return\s*\{\s*loadDraftsView,/,
+        'globalThis.__qc = { ds, openQuickCapture, onQuickCaptureClosed, submitQuickCapture, updateQcDirectivePreview };\n  return {\n    loadDraftsView,'
+      ),
+    sandbox
+  );
+
+  const mod = sandbox.initDraftsModule({
+    api: {
+      listDrafts: async () => ({ entries: [], counts: {} }),
+      createDraftJson: async payload => {
+        jsonCalls.push(payload);
+        if (failNextJson) {
+          failNextJson = false;
+          throw new Error('network down');
+        }
+        return {
+          draft_id: `DRF-${jsonCalls.length}`,
+          status: 'TRIAGED',
+          matched_workspace_id: payload.workspace_id || null,
+          user_locked_fields: payload.workspace_id ? ['matched_workspace_id', 'domain'] : [],
+        };
+      },
+      createDraftMultipart: async fd => {
+        multipartCalls.push(fd);
+        return {
+          draft_id: `DRF-MP-${multipartCalls.length}`,
+          status: 'TRIAGED',
+          matched_workspace_id: fd.get('workspace_id') || null,
+          user_locked_fields: fd.get('workspace_id') ? ['matched_workspace_id', 'domain'] : [],
+        };
+      },
+    },
+    state: mockState,
+    toast: () => {},
+    esc: s => String(s ?? ''),
+    openModal: id => domById.get(id)?.classList.remove('hidden'),
+    closeModal: id => {
+      domById.get(id)?.classList.add('hidden');
+      if (id === 'quick-capture-modal') sandbox.__qc.onQuickCaptureClosed();
+    },
+    getActiveWorkspaceId: () => activeWs,
+    onDraftsMutated: wsId => mutatedWsIds.push(wsId),
+  });
+
+  const sel = domById.get('qc-workspace-sel');
+  const badge = domById.get('qc-workspace-context-badge');
+  const chk = domById.get('qc-dispatch-now');
+  const content = domById.get('qc-content');
+  const preview = domById.get('qc-directive-preview');
+
+  // A. Open from workspace console top bar (explicit workspaceId)
+  mod.openQuickCapture({ workspaceId: 'WS-A' });
+  assert.equal(sel.value, 'WS-A');
+  assert.equal(badge.classList.contains('hidden'), false);
+  assert.equal(chk.checked, false);
+  assert.match(preview.innerHTML, /已关联当前工作区/);
+  assert.match(preview.innerHTML, /项目草案/);
+
+  // B. Submission failure retains qcContextWorkspaceId so retry sends workspace_id + domain=WORK
+  content.value = '整理本轮发布复盘笔记';
+  failNextJson = true;
+  await sandbox.__qc.submitQuickCapture();
+  assert.equal(sandbox.__qc.ds.qcContextWorkspaceId, 'WS-A');
+  assert.equal(jsonCalls.length, 1);
+  assert.equal(jsonCalls[0].workspace_id, 'WS-A');
+  assert.equal(jsonCalls[0].domain, 'WORK');
+  assert.equal(jsonCalls[0].dispatch_immediately, undefined);
+
+  // Retry succeeds, clears context, fires onDraftsMutated('WS-A')
+  await sandbox.__qc.submitQuickCapture();
+  assert.equal(jsonCalls.length, 2);
+  assert.equal(jsonCalls[1].workspace_id, 'WS-A');
+  assert.equal(jsonCalls[1].domain, 'WORK');
+  assert.equal(sandbox.__qc.ds.qcContextWorkspaceId, '');
+  assert.equal(badge.classList.contains('hidden'), true);
+  assert.equal(mutatedWsIds.at(-1), 'WS-A');
+
+  // C. Multipart submission with attachment appends workspace_id + domain=WORK
+  mod.openQuickCapture({ workspaceId: 'WS-A' });
+  content.value = '附截图说明';
+  sandbox.__qc.ds.qcFiles = [{ name: 'shot.png' }];
+  await sandbox.__qc.submitQuickCapture();
+  assert.equal(multipartCalls.length, 1);
+  assert.equal(multipartCalls[0].get('workspace_id'), 'WS-A');
+  assert.equal(multipartCalls[0].get('domain'), 'WORK');
+
+  // D. Explicit @个人 does NOT force domain=WORK
+  mod.openQuickCapture({ workspaceId: 'WS-A' });
+  content.value = '@个人 整理学习笔记';
+  await sandbox.__qc.submitQuickCapture();
+  assert.equal(jsonCalls.at(-1).workspace_id, 'WS-A');
+  assert.equal(jsonCalls.at(-1).domain, undefined);
+
+  // E. Close resets context; switching WS-A -> WS-B binds WS-B with zero stale WS-A
+  mod.openQuickCapture({ workspaceId: 'WS-A' });
+  assert.equal(badge.classList.contains('hidden'), false);
+  mod.onQuickCaptureClosed();
+  assert.equal(sandbox.__qc.ds.qcContextWorkspaceId, '');
+  assert.equal(badge.classList.contains('hidden'), true);
+  activeWs = 'WS-B';
+  // Event safety: MouseEvent-like argument ignored, falls back to getActiveWorkspaceId()
+  mod.openQuickCapture({ preventDefault() {}, target: {} });
+  assert.equal(sel.value, 'WS-B');
+  assert.equal(badge.classList.contains('hidden'), false);
+
+  // F. Manual dropdown change hides badge & omits auto-bound domain=WORK
+  sel.value = '';
+  sel.dispatch('change');
+  assert.equal(badge.classList.contains('hidden'), true);
+  content.value = '手动改为自动匹配';
+  await sandbox.__qc.submitQuickCapture();
+  assert.equal(jsonCalls.at(-1).workspace_id, undefined);
+  assert.equal(jsonCalls.at(-1).domain, undefined);
+
+  mod.openQuickCapture({ workspaceId: 'WS-A' });
+  sel.value = 'WS-B';
+  sel.dispatch('change');
+  assert.equal(badge.classList.contains('hidden'), true);
+  content.value = '手动切到其他工作区';
+  await sandbox.__qc.submitQuickCapture();
+  assert.equal(jsonCalls.at(-1).workspace_id, 'WS-B');
+  assert.equal(jsonCalls.at(-1).domain, undefined);
+
+  // G. Cold deep-link where allWorkspaces() is empty retains fallback option & selection
+  mockState.allWorkspaces = [];
+  mockState.liveConsole = {
+    wsId: 'WS-COLD',
+    detail: { workspace: { workspace_id: 'WS-COLD', name: '冷启动项目', status: 'ACTIVE' } },
+  };
+  activeWs = 'WS-COLD';
+  mod.openQuickCapture({ workspaceId: 'WS-COLD' });
+  assert.equal(sel.value, 'WS-COLD');
+  assert.match(sel.innerHTML, /value="WS-COLD"/);
+  assert.match(sel.innerHTML, /冷启动项目/);
+  assert.equal(badge.classList.contains('hidden'), false);
+  content.value = '冷启动项目问题记录';
+  await sandbox.__qc.submitQuickCapture();
+  assert.equal(jsonCalls.at(-1).workspace_id, 'WS-COLD');
+  assert.equal(jsonCalls.at(-1).domain, 'WORK');
+
+  // H. Draft Inbox isolation (getActiveWorkspaceId returns '')
+  mockState.allWorkspaces = [{ workspace_id: 'WS-A', name: '项目 Alpha', status: 'IDLE' }];
+  activeWs = '';
+  mod.openQuickCapture();
+  assert.equal(sel.value, '');
+  assert.equal(badge.classList.contains('hidden'), true);
+  content.value = '普通随手记';
+  await sandbox.__qc.submitQuickCapture();
+  assert.equal(jsonCalls.at(-1).workspace_id, undefined);
+  assert.equal(jsonCalls.at(-1).domain, undefined);
+});

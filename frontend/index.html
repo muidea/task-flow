@@ -776,7 +776,7 @@
               <div class="flex flex-wrap items-center gap-1.5 shrink-0">
                 <span id="wc-lifecycle-actions" class="inline-flex items-center gap-1.5 empty:hidden"></span>
                 <button id="wc-act-todo-drawer" type="button" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold" title="跨工作区待办列表 (Alt+T)"><span>待办</span><span id="wc-todo-count" class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-indigo-600 text-white leading-none">0</span></button>
-                <button id="wc-act-quick-capture" type="button" class="px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 font-semibold" title="快速记录灵感草案 (Alt+N)">+ 随手记</button>
+                <button id="wc-act-quick-capture" type="button" class="px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 font-semibold" title="快速记录当前工作区项目草案 (Alt+N)">+ 随手记</button>
                 <button id="wc-act-files" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">文件浏览</button>
                 <button id="wc-act-context" type="button" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-medium">上下文</button>
                 <button id="wc-act-detail" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">任务编排</button>
@@ -2910,6 +2910,7 @@
         <div class="flex flex-wrap items-center justify-between gap-2 bg-slate-50 px-3 py-2 rounded-xl border border-slate-200">
           <div class="flex items-center gap-2 min-w-0 flex-1">
             <label for="qc-workspace-sel" class="text-[11px] font-semibold text-slate-700 shrink-0">归属工作区</label>
+            <span id="qc-workspace-context-badge" class="hidden px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-semibold shrink-0">当前工作区</span>
             <select id="qc-workspace-sel" class="flex-1 min-w-[160px] px-2.5 py-1 border border-slate-200 rounded-lg bg-white text-slate-800">
               <option value="">自动匹配（后台整理推荐）</option>
             </select>

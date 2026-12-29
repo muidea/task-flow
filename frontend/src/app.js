@@ -1169,6 +1169,8 @@ function closeModal(id) {
     closeQuickFilePreview();
   } else if (id === 'ws-git-diff-modal') {
     closeWorkspaceGitDiffModal();
+  } else if (id === 'quick-capture-modal') {
+    draftsMod?.onQuickCaptureClosed?.();
   } else if (id === 'self-inspection-modal') {
     resetSelfInspectionModalState();
   } else if (id === 'gk-proposal-modal') {
@@ -25579,7 +25581,12 @@ document.getElementById('wc-act-detail')?.addEventListener('click', () => {
   if (state.liveConsole.wsId) openWsDetail(state.liveConsole.wsId);
 });
 document.getElementById('wc-act-quick-capture')?.addEventListener('click', () => {
-  document.getElementById('open-quick-capture-btn')?.click();
+  const ctxWsId = getActiveWorkspaceContextIdForQuickCapture();
+  if (draftsMod && typeof draftsMod.openQuickCapture === 'function') {
+    draftsMod.openQuickCapture(ctxWsId ? { workspaceId: ctxWsId } : undefined);
+  } else {
+    document.getElementById('open-quick-capture-btn')?.click();
+  }
 });
 document.getElementById('wc-act-files')?.addEventListener('click', () => {
   if (state.liveConsole.wsId) openWorkspaceFilesView(state.liveConsole.wsId);
@@ -40751,6 +40758,17 @@ document.getElementById('qfp-body')?.addEventListener('change', e => {
   }
 });
 
+function getActiveWorkspaceContextIdForQuickCapture() {
+  if (state.activeTab === 'drafts') return '';
+  if (state.activeTab === 'workspace-console') {
+    return String(state.liveConsole?.wsId || '').trim();
+  }
+  if (state.activeTab === 'workspace-files') {
+    return String((typeof feState !== 'undefined' && feState?.wsId) || '').trim();
+  }
+  return '';
+}
+
 draftsMod = initDraftsModule({
   api,
   state,
@@ -40761,6 +40779,7 @@ draftsMod = initDraftsModule({
   openConfirm,
   copyTextWithFallback,
   refreshData,
+  getActiveWorkspaceId: getActiveWorkspaceContextIdForQuickCapture,
   openWorkspaceFiles: (wsId, path) => openWorkspaceFilesView(wsId, { path }),
   openLiveConsole,
   openCreateWorkspacePrefill,

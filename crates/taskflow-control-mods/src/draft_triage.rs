@@ -782,9 +782,18 @@ pub fn run_l1_rules_triage(
     let explicit_domain = parsed.explicit_domain;
     let explicit_prio = parsed.explicit_priority;
     let plus_tags = parsed.plus_tags;
+    let locked_ws_id = locked_matched_workspace_id(draft);
+    let locked_domain = draft
+        .user_locked_fields
+        .iter()
+        .any(|f| f == "domain")
+        .then_some(draft.domain)
+        .flatten();
 
-    let domain = explicit_domain.unwrap_or_else(|| {
-        if contains_any(
+    let domain = explicit_domain.or(locked_domain).unwrap_or_else(|| {
+        if locked_ws_id.is_some() {
+            DraftDomain::Work
+        } else if contains_any(
             &lower,
             &[
                 "净水器",
@@ -1056,7 +1065,6 @@ pub fn run_l1_rules_triage(
             .unwrap_or_else(|| "临时草案记录".to_string());
     }
 
-    let locked_ws_id = locked_matched_workspace_id(draft);
     let locked_ws_entry =
         locked_ws_id.and_then(|lid| workspaces.iter().find(|w| w.workspace_id == lid));
 
@@ -5936,6 +5944,43 @@ mod tests {
             life_upd.suggested_dispatch_mode,
             Some(DraftDispatchMode::KeepNote)
         );
+    }
+
+    #[test]
+    fn l1_triage_defaults_locked_workspace_draft_to_work_while_preserving_explicit_and_unbound_domains()
+     {
+        let workspaces = vec![mk_ws("WS-A", "task-flow", vec![], vec![])];
+
+        // 1. Locked workspace + personal/review keywords without explicit directive => WORK
+        let mut locked_default = mk_draft("整理本轮发布复盘笔记");
+        locked_default.matched_workspace_id = Some("WS-A".into());
+        locked_default.user_locked_fields = vec!["matched_workspace_id".into()];
+        let upd_locked = run_l1_rules_triage(&locked_default, &workspaces, None);
+        assert_eq!(upd_locked.domain, Some(DraftDomain::Work));
+        assert_eq!(
+            upd_locked.suggested_dispatch_mode,
+            Some(DraftDispatchMode::WorkTask)
+        );
+
+        // 2. Locked workspace + explicit @个人 => respects PERSONAL
+        let mut locked_explicit = mk_draft("@个人 整理本轮发布复盘笔记");
+        locked_explicit.matched_workspace_id = Some("WS-A".into());
+        locked_explicit.user_locked_fields = vec!["matched_workspace_id".into()];
+        let upd_explicit = run_l1_rules_triage(&locked_explicit, &workspaces, None);
+        assert_eq!(upd_explicit.domain, Some(DraftDomain::Personal));
+
+        // 3. Locked workspace + pre-locked domain=LIFE => preserves LIFE
+        let mut locked_domain = mk_draft("整理本轮发布复盘笔记");
+        locked_domain.matched_workspace_id = Some("WS-A".into());
+        locked_domain.domain = Some(DraftDomain::Life);
+        locked_domain.user_locked_fields = vec!["matched_workspace_id".into(), "domain".into()];
+        let upd_domain = run_l1_rules_triage(&locked_domain, &workspaces, None);
+        assert_eq!(upd_domain.domain, Some(DraftDomain::Life));
+
+        // 4. Unbound Draft Inbox entry => still classifies as PERSONAL
+        let unbound = mk_draft("整理本轮发布复盘笔记");
+        let upd_unbound = run_l1_rules_triage(&unbound, &workspaces, None);
+        assert_eq!(upd_unbound.domain, Some(DraftDomain::Personal));
     }
 
     #[test]

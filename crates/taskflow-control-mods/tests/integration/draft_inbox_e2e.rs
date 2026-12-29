@@ -16756,3 +16756,210 @@ async fn e2e_rcy_1792_f01_f02_f03_concurrent_age_gate_optimistic_base_and_cold_m
     shutdown_app(agent_a_h).await;
     shutdown_app(ctrl_h).await;
 }
+
+#[tokio::test]
+async fn e2e_workspace_top_bar_quick_capture_auto_binds_project_draft_without_altering_inbox() {
+    use taskflow_proto::{DraftSource, DraftStatus};
+
+    let dir = TempDir::new().unwrap();
+    let ctrl_root = dir.path().join("ctrl");
+    let adm = "adm-ws-qc-1";
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), None).await;
+    let client = no_proxy_client();
+
+    let ws_val: Value = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: Some("ws-topbar-qc".into()),
+            name: "TopBar QC Project".into(),
+            owner_group: "platform".into(),
+            common_goal: "Verify workspace top-bar quick capture auto association".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec!["rust".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-topbar-qc".into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_id = ws_val["workspace_id"].as_str().unwrap().to_string();
+
+    // 1. JSON workspace top-bar quick capture (auto-bound workspace_id + domain=WORK, no direct dispatch)
+    let json_draft: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "整理发布复盘笔记并排查超时".into(),
+            source: Some(DraftSource::WebQuick),
+            workspace_id: Some(ws_id.clone()),
+            domain: Some(DraftDomain::Work),
+            auto_triage: Some(true),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(json_draft.status, DraftStatus::Triaged);
+    assert_eq!(
+        json_draft.matched_workspace_id.as_deref(),
+        Some(ws_id.as_str())
+    );
+    assert_eq!(json_draft.domain, Some(DraftDomain::Work));
+    assert!(
+        json_draft
+            .user_locked_fields
+            .iter()
+            .any(|f| f == "matched_workspace_id")
+    );
+    assert!(json_draft.user_locked_fields.iter().any(|f| f == "domain"));
+    assert_eq!(
+        json_draft.suggested_dispatch_mode,
+        Some(DraftDispatchMode::WorkTask)
+    );
+
+    // 2. Multipart workspace top-bar quick capture with attachment
+    let boundary = "----TaskFlowWsTopBarQcBound1234";
+    let mut mp_body = Vec::new();
+    for (k, v) in [
+        ("raw_content", "附日志整理发布复盘笔记"),
+        ("source", "WEB_QUICK"),
+        ("workspace_id", ws_id.as_str()),
+        ("domain", "WORK"),
+        ("auto_triage", "true"),
+        ("async_triage", "false"),
+    ] {
+        mp_body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
+                .as_bytes(),
+        );
+    }
+    mp_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"trace.log\"\r\nContent-Type: text/plain\r\n\r\ntimeout after 30s\r\n--{boundary}--\r\n"
+        )
+        .as_bytes(),
+    );
+    let mp_draft: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(mp_body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mp_draft.status, DraftStatus::Triaged);
+    assert_eq!(
+        mp_draft.matched_workspace_id.as_deref(),
+        Some(ws_id.as_str())
+    );
+    assert_eq!(mp_draft.domain, Some(DraftDomain::Work));
+    assert!(
+        mp_draft
+            .user_locked_fields
+            .iter()
+            .any(|f| f == "matched_workspace_id")
+    );
+    assert!(mp_draft.user_locked_fields.iter().any(|f| f == "domain"));
+    assert_eq!(mp_draft.attachments.len(), 1);
+
+    // 3. Workspace-bound capture without explicit domain field still triages as WORK
+    let locked_no_domain: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "本轮发布复盘笔记".into(),
+            source: Some(DraftSource::WebQuick),
+            workspace_id: Some(ws_id.clone()),
+            domain: None,
+            auto_triage: Some(true),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(locked_no_domain.status, DraftStatus::Triaged);
+    assert_eq!(
+        locked_no_domain.matched_workspace_id.as_deref(),
+        Some(ws_id.as_str())
+    );
+    assert_eq!(locked_no_domain.domain, Some(DraftDomain::Work));
+
+    // 4. Draft Inbox unbound capture stays unchanged (no lock, classifies as PERSONAL)
+    let inbox_draft: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "周末复盘学习笔记".into(),
+            source: Some(DraftSource::WebQuick),
+            workspace_id: None,
+            domain: None,
+            auto_triage: Some(true),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inbox_draft.status, DraftStatus::Triaged);
+    assert!(
+        !inbox_draft
+            .user_locked_fields
+            .iter()
+            .any(|f| f == "matched_workspace_id")
+    );
+    assert!(!inbox_draft.user_locked_fields.iter().any(|f| f == "domain"));
+    assert_eq!(inbox_draft.domain, Some(DraftDomain::Personal));
+
+    shutdown_app(ctrl_h).await;
+}
