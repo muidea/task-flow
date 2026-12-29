@@ -11309,6 +11309,59 @@ impl TaskFlowRepo {
         context_digest_sha256: &str,
         commit_reason: CommitReason,
     ) -> TaskFlowResult<Workspace> {
+        self.reconcile_orphan_builtin_git_head_inner(
+            workspace_id,
+            expected_epoch,
+            expected_head_commit_sha,
+            new_rev,
+            git_branch,
+            git_commit_sha,
+            context_digest_sha256,
+            commit_reason,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reconcile_orphan_builtin_git_head_during_migration(
+        &self,
+        workspace_id: &str,
+        expected_epoch: i64,
+        expected_head_commit_sha: Option<&str>,
+        new_rev: i64,
+        git_branch: &str,
+        git_commit_sha: &str,
+        context_digest_sha256: &str,
+        commit_reason: CommitReason,
+    ) -> TaskFlowResult<Workspace> {
+        self.reconcile_orphan_builtin_git_head_inner(
+            workspace_id,
+            expected_epoch,
+            expected_head_commit_sha,
+            new_rev,
+            git_branch,
+            git_commit_sha,
+            context_digest_sha256,
+            commit_reason,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reconcile_orphan_builtin_git_head_inner(
+        &self,
+        workspace_id: &str,
+        expected_epoch: i64,
+        expected_head_commit_sha: Option<&str>,
+        new_rev: i64,
+        git_branch: &str,
+        git_commit_sha: &str,
+        context_digest_sha256: &str,
+        commit_reason: CommitReason,
+        allow_migrating: bool,
+    ) -> TaskFlowResult<Workspace> {
         if git_commit_sha.len() != 40 {
             return Err(TaskFlowError::InvalidRequest(
                 "git_commit_sha must be a 40-char hex hash".into(),
@@ -11359,9 +11412,14 @@ impl TaskFlowRepo {
             TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
         })?;
 
-        if status == WorkspaceStatus::Migrating.as_str() {
+        if !allow_migrating && status == WorkspaceStatus::Migrating.as_str() {
             return Err(TaskFlowError::MigrationInProgress(format!(
                 "workspace {workspace_id} is migrating; orphan git head reconcile deferred"
+            )));
+        }
+        if allow_migrating && status != WorkspaceStatus::Migrating.as_str() {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} is not MIGRATING (status={status}); migration-scoped orphan reconcile rejected"
             )));
         }
         if current_epoch != expected_epoch {

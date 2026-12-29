@@ -741,6 +741,84 @@ async fn run_migration_workflow(
                                 sealed_rev = q_resp.final_context_revision;
                                 sealed_sha = Some(q_resp.final_commit_sha);
                                 sealed_digest = Some(q_resp.context_digest_sha256);
+                                if q_resp.final_state_id.is_none()
+                                    && matches!(
+                                        ws_before.git_source,
+                                        GitRepoSource::BuiltinManaged { .. }
+                                    )
+                                    && let Ok(gl) = git_handle.acquire()
+                                    && let Ok(fresh_ws) =
+                                        lease.get_workspace(&order.workspace_id).await
+                                    && fresh_ws.head_commit_sha.as_deref() != sealed_sha.as_deref()
+                                {
+                                    let branch = {
+                                        let b = q_resp.git_branch.trim();
+                                        if !b.is_empty() {
+                                            b.to_string()
+                                        } else {
+                                            format!(
+                                                "ws/{}/epoch-{}",
+                                                fresh_ws.workspace_id, fresh_ws.current_epoch
+                                            )
+                                        }
+                                    };
+                                    match gl
+                                        .inspect_orphan_branch_advance(
+                                            &fresh_ws.workspace_id,
+                                            &branch,
+                                            fresh_ws.current_epoch,
+                                            fresh_ws.head_commit_sha.as_deref(),
+                                            fresh_ws.context_revision,
+                                        )
+                                        .await
+                                    {
+                                        Ok(Some(cand)) => {
+                                            match lease
+                                                .reconcile_orphan_builtin_git_head_during_migration(
+                                                    &fresh_ws.workspace_id,
+                                                    fresh_ws.current_epoch,
+                                                    fresh_ws.head_commit_sha.as_deref(),
+                                                    cand.context_revision,
+                                                    &cand.git_branch,
+                                                    &cand.commit_sha,
+                                                    &cand.context_digest_sha256,
+                                                    cand.commit_reason,
+                                                )
+                                                .await
+                                            {
+                                                Ok(_) => {
+                                                    tracing::warn!(
+                                                        workspace_id = %fresh_ws.workspace_id,
+                                                        order_id = %order.order_id,
+                                                        branch = %cand.git_branch,
+                                                        prev_commit = ?fresh_ws.head_commit_sha,
+                                                        prev_rev = fresh_ws.context_revision,
+                                                        reconciled_commit = %cand.commit_sha,
+                                                        reconciled_rev = cand.context_revision,
+                                                        "reconciled orphaned BuiltinGit advance after quiesce returned final_state_id=None"
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    tracing::warn!(
+                                                        workspace_id = %fresh_ws.workspace_id,
+                                                        order_id = %order.order_id,
+                                                        error = %err,
+                                                        "migration-scoped orphan BuiltinGit reconcile failed after quiesce; continuing with sealed values"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                workspace_id = %fresh_ws.workspace_id,
+                                                order_id = %order.order_id,
+                                                error = %err,
+                                                "orphan BuiltinGit inspect failed after quiesce; continuing with sealed values"
+                                            );
+                                        }
+                                    }
+                                }
                                 if !q_resp.sealed_data_repos.is_empty()
                                     || q_resp.data_repo_branch.is_some()
                                 {

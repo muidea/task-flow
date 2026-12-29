@@ -32036,7 +32036,26 @@ async fn reconcile_orphan_builtin_git_head_advances_ledger_idempotently_and_enfo
         2
     );
 
-    // 4. Migrating status rejects reconciliation.
+    // 4. Non-Migrating status rejects migration-scoped reconciliation.
+    let non_mig_err = repo
+        .reconcile_orphan_builtin_git_head_during_migration(
+            &ws.workspace_id,
+            0,
+            Some(&sha2),
+            3,
+            "main",
+            &sha3,
+            &dig3,
+            CommitReason::PreMigrateFinal,
+        )
+        .await
+        .expect_err("non-Migrating workspace must reject migration-scoped orphan reconcile");
+    assert!(matches!(
+        non_mig_err,
+        taskflow_proto::TaskFlowError::Conflict(_)
+    ));
+
+    // 5. Migrating status rejects standard reconciliation, while migration-scoped reconciliation succeeds.
     repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Migrating, None)
         .await
         .unwrap();
@@ -32057,6 +32076,36 @@ async fn reconcile_orphan_builtin_git_head_advances_ledger_idempotently_and_enfo
         mig_err,
         taskflow_proto::TaskFlowError::MigrationInProgress(_)
     ));
+
+    let ws_rev3 = repo
+        .reconcile_orphan_builtin_git_head_during_migration(
+            &ws.workspace_id,
+            0,
+            Some(&sha2),
+            3,
+            "main",
+            &sha3,
+            &dig3,
+            CommitReason::PreMigrateFinal,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_rev3.status, WorkspaceStatus::Migrating);
+    assert_eq!(ws_rev3.context_revision, 3);
+    assert_eq!(ws_rev3.head_commit_sha.as_deref(), Some(sha3.as_str()));
+    assert_eq!(
+        ws_rev3.context_digest_sha256.as_deref(),
+        Some(dig3.as_str())
+    );
+    let states_after_mig = repo.list_workspace_states(&ws.workspace_id).await.unwrap();
+    assert_eq!(states_after_mig.len(), 3);
+    assert_eq!(states_after_mig[0].context_revision, 3);
+    assert_eq!(states_after_mig[0].git_commit_sha, sha3);
+    assert_eq!(states_after_mig[0].commit_reason, "PRE_MIGRATE_FINAL");
+    assert_eq!(
+        states_after_mig[0].committed_by_node.as_deref(),
+        Some("control-reconcile")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

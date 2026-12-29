@@ -734,9 +734,7 @@ impl PortabilityCoordinator {
             }
             ws = lease.get_workspace(ws_id).await?;
         }
-        if (!node_quiesced || agent_quiesce_unloaded)
-            && let Ok(gl) = self.git_handle.acquire()
-        {
+        if let Ok(gl) = self.git_handle.acquire() {
             match crate::state_ledger::reconcile_orphan_builtin_git_head_if_needed(
                 lease,
                 &gl,
@@ -777,7 +775,47 @@ impl PortabilityCoordinator {
             .git_handle
             .acquire()
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        let ws = lease.get_workspace(ws_id).await?;
+        let mut ws = lease.get_workspace(ws_id).await?;
+        if export_mode == WorkspaceExportMode::Clone && ws.status != WorkspaceStatus::Migrating {
+            let has_live_online_agent = match ws.assigned_node_id.as_deref() {
+                Some(node_id) => match lease.get_node(node_id).await.ok() {
+                    Some(ref nv) => {
+                        !taskflow_proto::is_sim_endpoint(&nv.node.endpoint)
+                            && nv.node.admin_status == NodeAdminStatus::Online
+                            && nv.node.health_status != NodeHealthStatus::Unreachable
+                            && self.transport.is_tunnel_connected(node_id).await
+                    }
+                    None => false,
+                },
+                None => false,
+            };
+            let trigger =
+                if matches!(
+                    ws.status,
+                    WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
+                ) || (matches!(ws.status, WorkspaceStatus::Idle | WorkspaceStatus::Blocked)
+                    && has_live_online_agent)
+                {
+                    crate::state_ledger::ReconcileTrigger::ConcurrentWriteRetry
+                } else {
+                    crate::state_ledger::ReconcileTrigger::ReattachOrOffline
+                };
+            match crate::state_ledger::reconcile_orphan_builtin_git_head_if_needed(
+                &lease, &git, &ws, None, trigger,
+            )
+            .await
+            {
+                Ok(Some(reconciled)) => ws = reconciled,
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        workspace_id = %ws.workspace_id,
+                        error = %err,
+                        "orphan BuiltinGit head reconcile failed before clone export; continuing with current ledger"
+                    );
+                }
+            }
+        }
         let (mut snapshot, mut dep_manifest, source_secrets, _) =
             lease.export_workspace_portability_data(ws_id).await?;
         let secrets = self

@@ -3497,3 +3497,499 @@ async fn f07_direct_credential_rebind_draft_fk_nullify_and_digest_recompute() {
     a.shutdown().await;
     b.shutdown().await;
 }
+
+#[tokio::test]
+async fn f01_rcy_f417_migrate_quiesce_without_state_commit_and_clone_orphan_reconcile_roundtrip() {
+    fn run_git_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> String {
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(dir).args(args);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed in {}: {}\n{}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    let a = TestCluster::start("v214-f417-a").await;
+    let b = TestCluster::start("v214-f417-b").await;
+    let work_tmp = TempDir::new().unwrap();
+
+    async fn seed_epoch1_rev1(
+        cluster_repo: &TaskFlowRepo,
+        cluster_git: &BuiltinGitService,
+        ws_id: &str,
+        branch: &str,
+        epoch: i64,
+    ) -> taskflow_control_mods::builtin_git::ControlContextCommitOutput {
+        cluster_git
+            .ensure_repo_with_branch(ws_id, branch)
+            .await
+            .unwrap();
+        let c1 = cluster_git
+            .commit_workspace_files(
+                ws_id,
+                branch,
+                None,
+                epoch,
+                1,
+                "goal for f417",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[WorkspaceSeedFile {
+                    path: "docs/state.md".into(),
+                    content: "rev1\n".into(),
+                }],
+                &[],
+                "seed rev1",
+            )
+            .await
+            .unwrap();
+        cluster_repo
+            .record_workspace_file_commit(
+                ws_id,
+                epoch,
+                None,
+                c1.context_revision,
+                &c1.git_branch,
+                &c1.commit_sha,
+                &c1.context_digest_sha256,
+                CommitReason::ManualEdit,
+            )
+            .await
+            .unwrap();
+        c1
+    }
+
+    // Case 1: MIGRATE export where Agent /quiesce pushes rev 2 to BuiltinGit,
+    // fails POST /states, and still returns 200 with final_state_id = None.
+    let ws_mig_id = "WS-F417-MIG";
+    let mig_branch = format!("ws/{ws_mig_id}/epoch-1");
+    a.repo
+        .create_workspace(base_create_ws_req(ws_mig_id, "F417 Migrate"), None)
+        .await
+        .unwrap();
+    let ws_mig_bound = a
+        .bind_ws_to_node(ws_mig_id, "node-f417-live", WorkspaceStatus::Active)
+        .await;
+    let c1_mig = seed_epoch1_rev1(
+        &a.repo,
+        &a.git,
+        ws_mig_id,
+        &mig_branch,
+        ws_mig_bound.current_epoch,
+    )
+    .await;
+
+    let pushed_mig: Arc<tokio::sync::Mutex<Option<(String, String)>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+    let pushed_mig_cb = pushed_mig.clone();
+    let git_cb = Arc::new(
+        BuiltinGitService::new(BuiltinGitConfig {
+            repos_dir: a.repos_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let mig_branch_cb = mig_branch.clone();
+    let c1_mig_sha = c1_mig.commit_sha.clone();
+    let mock_router = Router::new().route(
+        "/agent/v1/workspaces/{ws_id}/quiesce",
+        post(move || {
+            let git = git_cb.clone();
+            let br = mig_branch_cb.clone();
+            let parent = c1_mig_sha.clone();
+            let slot = pushed_mig_cb.clone();
+            async move {
+                let c2 = git
+                    .commit_workspace_files(
+                        ws_mig_id,
+                        &br,
+                        Some(&parent),
+                        1,
+                        2,
+                        "goal for f417",
+                        &WorkspaceRetentionPolicy::ContextOnly,
+                        &[WorkspaceSeedFile {
+                            path: "docs/state.md".into(),
+                            content: "rev2-quiesce-orphan\n".into(),
+                        }],
+                        &[],
+                        &format!("checkpoint(PRE_MIGRATE_FINAL): ws={ws_mig_id} epoch=1 rev=2"),
+                    )
+                    .await
+                    .unwrap();
+                *slot.lock().await =
+                    Some((c2.commit_sha.clone(), c2.context_digest_sha256.clone()));
+                Json(QuiesceWorkspaceResponse {
+                    workspace_id: ws_mig_id.into(),
+                    epoch: 1,
+                    git_branch: br,
+                    final_commit_sha: c2.commit_sha,
+                    context_digest_sha256: c2.context_digest_sha256,
+                    final_context_revision: 2,
+                    final_state_id: None,
+                    purged_ephemeral_count: 0,
+                    data_repo_branch: None,
+                    final_data_commit_sha: None,
+                    data_repo_auto_committed: false,
+                    sealed_data_repos: vec![],
+                })
+            }
+        }),
+    );
+    let cancel = CancellationToken::new();
+    let cfg = AgentTunnelClientConfig {
+        control_url: a.base_url.clone(),
+        node_id: "node-f417-live".into(),
+        cluster_token: CLUSTER_TOKEN.into(),
+        agent_version: "0.2.0-test".into(),
+    };
+    let cancel_child = cancel.clone();
+    let tunnel_task = tokio::spawn(async move {
+        run_tunnel_client_loop(cfg, mock_router, cancel_child).await;
+    });
+    for _ in 0..100 {
+        if let Ok(resp) = a
+            .client
+            .get(format!("{}/api/v1/nodes", a.base_url))
+            .header("Authorization", a.auth())
+            .send()
+            .await
+            && let Ok(nodes) = resp.json::<Vec<taskflow_proto::WorkerNodeView>>().await
+            && nodes
+                .iter()
+                .any(|n| n.node.node_id == "node-f417-live" && n.tunnel_connected)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (mig_bundle, _, _) = a
+        .export_bundle(
+            ws_mig_id,
+            &WorkspaceExportRequest {
+                export_mode: WorkspaceExportMode::Migrate,
+                git_history_mode: WorkspaceGitHistoryMode::HeadSnapshot,
+                auto_pause: true,
+                target_cluster_label: Some("cluster-b".into()),
+            },
+        )
+        .await;
+    let (c2_mig_sha, c2_mig_dig) = pushed_mig
+        .lock()
+        .await
+        .clone()
+        .expect("quiesce mock must run");
+    let mig_after = a.repo.get_workspace(ws_mig_id).await.unwrap();
+    assert_eq!(mig_after.status, WorkspaceStatus::Paused);
+    assert!(mig_after.assigned_node_id.is_none());
+    assert_eq!(mig_after.context_revision, 2);
+    assert_eq!(
+        mig_after.head_commit_sha.as_deref(),
+        Some(c2_mig_sha.as_str())
+    );
+    assert_eq!(
+        mig_after.context_digest_sha256.as_deref(),
+        Some(c2_mig_dig.as_str())
+    );
+
+    let mig_ins = b.inspect_ok(mig_bundle).await;
+    let mig_imp_resp = b
+        .apply_raw(
+            &mig_ins.staging_id,
+            &WorkspaceImportApplyRequest {
+                id_strategy: WorkspaceImportIdStrategy::KeepIds,
+                ..Default::default()
+            },
+        )
+        .await;
+    let mig_imp_status = mig_imp_resp.status();
+    let mig_imp_body = mig_imp_resp.text().await.unwrap();
+    assert_eq!(
+        mig_imp_status,
+        reqwest::StatusCode::OK,
+        "migrate import failed: {mig_imp_body}"
+    );
+    let mig_imp: WorkspaceImportApplyResponse = serde_json::from_str(&mig_imp_body).unwrap();
+    assert_eq!(mig_imp.workspace.context_revision, 2);
+    assert_eq!(
+        mig_imp.workspace.context_digest_sha256.as_deref(),
+        Some(c2_mig_dig.as_str())
+    );
+    let mig_imp_head = mig_imp.workspace.head_commit_sha.as_deref().unwrap();
+    let mig_imp_file = b
+        .git
+        .read_file_at_commit(ws_mig_id, mig_imp_head, "docs/state.md")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mig_imp_file, b"rev2-quiesce-orphan\n");
+    let mig_clone = work_tmp.path().join("mig-b-clone");
+    run_git_env(
+        work_tmp.path(),
+        &[
+            "clone",
+            b.repos_dir
+                .join(format!("{ws_mig_id}.git"))
+                .to_str()
+                .unwrap(),
+            mig_clone.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(
+        taskflow_agent_mods::git_workspace::compute_context_digest(&mig_clone).unwrap(),
+        c2_mig_dig
+    );
+
+    // Case 2: CLONE export on PAUSED workspace with fresh (0s) orphan TASK_OUTCOME reconciles immediately.
+    let ws_cp_id = "WS-F417-CLONE-PAUSED";
+    let cp_branch = format!("ws/{ws_cp_id}/epoch-1");
+    a.repo
+        .create_workspace(base_create_ws_req(ws_cp_id, "F417 Clone Paused"), None)
+        .await
+        .unwrap();
+    let ws_cp_bound = a
+        .bind_ws_to_node(ws_cp_id, "node-f417-off", WorkspaceStatus::Paused)
+        .await;
+    let c1_cp = seed_epoch1_rev1(
+        &a.repo,
+        &a.git,
+        ws_cp_id,
+        &cp_branch,
+        ws_cp_bound.current_epoch,
+    )
+    .await;
+    let c2_cp = a
+        .git
+        .commit_workspace_files(
+            ws_cp_id,
+            &cp_branch,
+            Some(&c1_cp.commit_sha),
+            1,
+            2,
+            "goal for f417",
+            &WorkspaceRetentionPolicy::ContextOnly,
+            &[WorkspaceSeedFile {
+                path: "docs/state.md".into(),
+                content: "rev2-clone-paused\n".into(),
+            }],
+            &[],
+            &format!("checkpoint(TASK_OUTCOME): ws={ws_cp_id} epoch=1 rev=2"),
+        )
+        .await
+        .unwrap();
+
+    let (cp_bundle, _, _) = a
+        .export_bundle(
+            ws_cp_id,
+            &WorkspaceExportRequest {
+                export_mode: WorkspaceExportMode::Clone,
+                git_history_mode: WorkspaceGitHistoryMode::HeadSnapshot,
+                ..Default::default()
+            },
+        )
+        .await;
+    let cp_after = a.repo.get_workspace(ws_cp_id).await.unwrap();
+    assert_eq!(cp_after.context_revision, 2);
+    assert_eq!(
+        cp_after.head_commit_sha.as_deref(),
+        Some(c2_cp.commit_sha.as_str())
+    );
+    assert_eq!(
+        cp_after.context_digest_sha256.as_deref(),
+        Some(c2_cp.context_digest_sha256.as_str())
+    );
+    let cp_ins = b.inspect_ok(cp_bundle).await;
+    let cp_imp_resp = b
+        .apply_raw(
+            &cp_ins.staging_id,
+            &WorkspaceImportApplyRequest {
+                id_strategy: WorkspaceImportIdStrategy::KeepIds,
+                ..Default::default()
+            },
+        )
+        .await;
+    let cp_imp_status = cp_imp_resp.status();
+    let cp_imp_body = cp_imp_resp.text().await.unwrap();
+    assert_eq!(
+        cp_imp_status,
+        reqwest::StatusCode::OK,
+        "clone paused import failed: {cp_imp_body}"
+    );
+    let cp_imp: WorkspaceImportApplyResponse = serde_json::from_str(&cp_imp_body).unwrap();
+    assert_eq!(cp_imp.workspace.context_revision, 2);
+    assert_eq!(
+        cp_imp.workspace.context_digest_sha256.as_deref(),
+        Some(c2_cp.context_digest_sha256.as_str())
+    );
+    let cp_imp_file = b
+        .git
+        .read_file_at_commit(
+            ws_cp_id,
+            cp_imp.workspace.head_commit_sha.as_deref().unwrap(),
+            "docs/state.md",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cp_imp_file, b"rev2-clone-paused\n");
+
+    // Case 3a: CLONE export on ACTIVE workspace defers fresh (<10s) orphan TASK_OUTCOME.
+    let ws_ca_id = "WS-F417-CLONE-ACTIVE";
+    let ca_branch = format!("ws/{ws_ca_id}/epoch-1");
+    a.repo
+        .create_workspace(base_create_ws_req(ws_ca_id, "F417 Clone Active"), None)
+        .await
+        .unwrap();
+    let ws_ca_bound = a
+        .bind_ws_to_node(ws_ca_id, "node-f417-live", WorkspaceStatus::Active)
+        .await;
+    let c1_ca = seed_epoch1_rev1(
+        &a.repo,
+        &a.git,
+        ws_ca_id,
+        &ca_branch,
+        ws_ca_bound.current_epoch,
+    )
+    .await;
+    let _c2_ca = a
+        .git
+        .commit_workspace_files(
+            ws_ca_id,
+            &ca_branch,
+            Some(&c1_ca.commit_sha),
+            1,
+            2,
+            "goal for f417",
+            &WorkspaceRetentionPolicy::ContextOnly,
+            &[WorkspaceSeedFile {
+                path: "docs/state.md".into(),
+                content: "rev2-clone-active-fresh\n".into(),
+            }],
+            &[],
+            &format!("checkpoint(TASK_OUTCOME): ws={ws_ca_id} epoch=1 rev=2"),
+        )
+        .await
+        .unwrap();
+    let _ = a
+        .export_bundle(
+            ws_ca_id,
+            &WorkspaceExportRequest {
+                export_mode: WorkspaceExportMode::Clone,
+                git_history_mode: WorkspaceGitHistoryMode::HeadSnapshot,
+                ..Default::default()
+            },
+        )
+        .await;
+    let ca_after = a.repo.get_workspace(ws_ca_id).await.unwrap();
+    assert_eq!(
+        ca_after.context_revision, 1,
+        "fresh TASK_OUTCOME on ACTIVE workspace must stay deferred during CLONE export"
+    );
+    assert_eq!(
+        ca_after.head_commit_sha.as_deref(),
+        Some(c1_ca.commit_sha.as_str())
+    );
+
+    // Case 3b: CLONE export on ACTIVE workspace reconciles aged (>10s) orphan TASK_OUTCOME.
+    let ws_cag_id = "WS-F417-CLONE-AGED";
+    let cag_branch = format!("ws/{ws_cag_id}/epoch-1");
+    a.repo
+        .create_workspace(base_create_ws_req(ws_cag_id, "F417 Clone Aged"), None)
+        .await
+        .unwrap();
+    let ws_cag_bound = a
+        .bind_ws_to_node(ws_cag_id, "node-f417-live", WorkspaceStatus::Active)
+        .await;
+    let _c1_cag = seed_epoch1_rev1(
+        &a.repo,
+        &a.git,
+        ws_cag_id,
+        &cag_branch,
+        ws_cag_bound.current_epoch,
+    )
+    .await;
+    let cag_bare = a.repos_dir.join(format!("{ws_cag_id}.git"));
+    let cag_clone = work_tmp.path().join("cag-orphan");
+    run_git_env(
+        work_tmp.path(),
+        &[
+            "clone",
+            "-b",
+            &cag_branch,
+            cag_bare.to_str().unwrap(),
+            cag_clone.to_str().unwrap(),
+        ],
+        &[],
+    );
+    run_git_env(&cag_clone, &["config", "user.name", "TaskFlow Agent"], &[]);
+    run_git_env(
+        &cag_clone,
+        &["config", "user.email", "agent@localhost"],
+        &[],
+    );
+    let ctx_path = cag_clone.join(".taskflow/context.json");
+    let mut ctx_val: Value = serde_json::from_slice(&fs::read(&ctx_path).unwrap()).unwrap();
+    ctx_val["epoch"] = json!(1);
+    ctx_val["context_revision"] = json!(2);
+    ctx_val["updated_at"] = json!("2026-12-29T14:00:00Z");
+    fs::write(&ctx_path, serde_json::to_vec_pretty(&ctx_val).unwrap()).unwrap();
+    fs::write(cag_clone.join("docs/state.md"), "rev2-clone-aged\n").unwrap();
+    run_git_env(&cag_clone, &["add", "-A"], &[]);
+    let aged_ts = Utc::now().timestamp() - 30;
+    let aged_date = format!("{aged_ts} +0000");
+    run_git_env(
+        &cag_clone,
+        &[
+            "commit",
+            "-m",
+            &format!("checkpoint(TASK_OUTCOME): ws={ws_cag_id} epoch=1 rev=2"),
+        ],
+        &[
+            ("GIT_AUTHOR_DATE", aged_date.as_str()),
+            ("GIT_COMMITTER_DATE", aged_date.as_str()),
+        ],
+    );
+    let cag_orphan_sha = run_git_env(&cag_clone, &["rev-parse", "HEAD"], &[]);
+    let cag_orphan_dig =
+        taskflow_agent_mods::git_workspace::compute_context_digest(&cag_clone).unwrap();
+    run_git_env(
+        &cag_clone,
+        &["push", "origin", &format!("HEAD:refs/heads/{cag_branch}")],
+        &[],
+    );
+    let _ = a
+        .export_bundle(
+            ws_cag_id,
+            &WorkspaceExportRequest {
+                export_mode: WorkspaceExportMode::Clone,
+                git_history_mode: WorkspaceGitHistoryMode::HeadSnapshot,
+                ..Default::default()
+            },
+        )
+        .await;
+    let cag_after = a.repo.get_workspace(ws_cag_id).await.unwrap();
+    assert_eq!(cag_after.context_revision, 2);
+    assert_eq!(
+        cag_after.head_commit_sha.as_deref(),
+        Some(cag_orphan_sha.as_str())
+    );
+    assert_eq!(
+        cag_after.context_digest_sha256.as_deref(),
+        Some(cag_orphan_dig.as_str())
+    );
+
+    cancel.cancel();
+    let _ = tunnel_task.await;
+    a.shutdown().await;
+    b.shutdown().await;
+}

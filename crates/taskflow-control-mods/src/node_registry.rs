@@ -532,6 +532,27 @@ impl SerialHandler for NodeRegistryHandler {
                                             Some("hosted node set to OFFLINE"),
                                         )
                                         .await;
+                                    if let Some(ref gh) = git_handle
+                                        && let Ok(gl) = gh.acquire()
+                                        && let Ok(fresh_ws) =
+                                            lease.get_workspace(&ws.workspace_id).await
+                                    {
+                                        if let Err(err) = crate::state_ledger::reconcile_orphan_builtin_git_head_if_needed(
+                                            &lease,
+                                            &gl,
+                                            &fresh_ws,
+                                            None,
+                                            crate::state_ledger::ReconcileTrigger::ReattachOrOffline,
+                                        )
+                                        .await
+                                        {
+                                            tracing::warn!(
+                                                workspace_id = %ws.workspace_id,
+                                                error = %err,
+                                                "orphan BuiltinGit head reconcile failed after node OFFLINE quiesce"
+                                            );
+                                        }
+                                    }
                                     pause_quiesce_guards.remove(&ws.workspace_id);
                                 }
                                 Ok(())
