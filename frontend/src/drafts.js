@@ -475,6 +475,7 @@ export function initDraftsModule(ctx) {
       RULES_ONLY: '规则保底 (RULES_ONLY)',
       LLM_API: 'LLM API (共享资源)',
       ACP_AGENT: 'ACP Agent (只读沙箱)',
+      SELF_INSPECTION: '平台自检 (SELF_INSPECTION)',
     };
     const pill = document.getElementById('draft-triage-mode-pill');
     if (pill) pill.textContent = `整理引擎：${modeLabelMap[mode] || mode}`;

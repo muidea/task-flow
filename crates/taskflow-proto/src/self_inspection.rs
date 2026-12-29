@@ -770,6 +770,38 @@ pub struct SelfInspectionRunSummary {
     pub finished_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfInspectionLiveProgress {
+    pub run_id: String,
+    /// STAGE1_AGGREGATING | STAGE2_STARTING | STAGE2_EXPLORING | STAGE2_SYNTHESIZING
+    /// | STAGE2_VERIFYING_REFS | APPLYING_AUTO_ACTIONS | CANCELLING | YIELDING
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub started_at: String,
+    pub stage_started_at: String,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub stage1_findings_count: usize,
+    #[serde(default)]
+    pub stage2_candidate_count: usize,
+    #[serde(default)]
+    pub tool_calls_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heartbeat_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub stage2_mode: SelfInspectionStage2Mode,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SelfInspectionRunDetail {
     pub run_id: String,
@@ -802,6 +834,8 @@ pub struct SelfInspectionRunDetail {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_progress: Option<SelfInspectionLiveProgress>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -834,6 +868,8 @@ pub struct SelfInspectionSummaryResponse {
     pub stage2_idle_reason: String,
     pub auto_drafts_created_24h: i64,
     pub auto_todos_created_24h: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_progress: Option<SelfInspectionLiveProgress>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -950,6 +986,8 @@ pub struct AgentSelfInspectionAuditStartResponse {
     pub job_id: String,
     pub status: SelfInspectionAuditJobStatus,
     pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_agent_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -961,6 +999,10 @@ pub struct AgentSelfInspectionAuditStatusResponse {
     pub phase: String,
     #[serde(default)]
     pub tool_calls_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_agent_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inspected_git_head_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1121,5 +1163,73 @@ mod tests {
         );
         assert_eq!(def.auto_min_config_occurrences, 3);
         assert_eq!(def.idle_quiet_mins, 15);
+    }
+
+    #[test]
+    fn self_inspection_live_progress_and_legacy_json_compat() {
+        let lp = SelfInspectionLiveProgress {
+            run_id: "SIR-1".into(),
+            stage: "STAGE2_EXPLORING".into(),
+            detail: Some("正在只读检索平台源码".into()),
+            started_at: "2026-12-29T01:00:00.000Z".into(),
+            stage_started_at: "2026-12-29T01:00:02.000Z".into(),
+            elapsed_ms: 2500,
+            timeout_secs: Some(300),
+            stage1_findings_count: 12,
+            stage2_candidate_count: 8,
+            tool_calls_count: 5,
+            recent_steps: vec!["read self_inspection.rs".into()],
+            last_heartbeat_at: Some("2026-12-29T01:00:02.500Z".into()),
+            agent_profile: Some("agy".into()),
+            model_id: None,
+            stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+        };
+        let encoded = serde_json::to_value(&lp).unwrap();
+        let decoded: SelfInspectionLiveProgress = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, lp);
+
+        let legacy_lp: SelfInspectionLiveProgress = serde_json::from_value(serde_json::json!({
+            "run_id": "SIR-LEGACY",
+            "stage": "STAGE1_AGGREGATING",
+            "started_at": "2026-12-29T01:00:00.000Z",
+            "stage_started_at": "2026-12-29T01:00:00.000Z"
+        }))
+        .unwrap();
+        assert_eq!(legacy_lp.elapsed_ms, 0);
+        assert!(legacy_lp.recent_steps.is_empty());
+        assert_eq!(legacy_lp.stage2_mode, SelfInspectionStage2Mode::Off);
+
+        let legacy_summary: SelfInspectionSummaryResponse =
+            serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "is_running": false,
+                "schedule_mode": "DAILY_TIME",
+                "stage2_mode": "OFF",
+                "auto_action_mode": "SUGGEST_ONLY",
+                "health_score": 90,
+                "open_findings_total": 0,
+                "open_by_dimension": {
+                    "exec_runtime": 0,
+                    "governance": 0,
+                    "knowledge": 0,
+                    "platform_code": 0
+                },
+                "stage2_idle_ready": true,
+                "stage2_idle_reason": "ok",
+                "auto_drafts_created_24h": 0,
+                "auto_todos_created_24h": 0
+            }))
+            .unwrap();
+        assert!(legacy_summary.live_progress.is_none());
+
+        let legacy_audit: AgentSelfInspectionAuditStatusResponse =
+            serde_json::from_value(serde_json::json!({
+                "job_id": "SIA-1",
+                "workspace_id": "WS-1",
+                "status": "RUNNING"
+            }))
+            .unwrap();
+        assert!(legacy_audit.recent_steps.is_empty());
+        assert!(legacy_audit.resolved_agent_profile.is_none());
     }
 }

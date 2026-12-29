@@ -221,6 +221,7 @@ impl RunRow {
             created_at: self.created_at,
             updated_at: self.updated_at,
             finished_at: self.finished_at,
+            live_progress: None,
         }
     }
 
@@ -1138,9 +1139,12 @@ impl TaskFlowRepo {
         Ok(row.and_then(|(ts,)| ts))
     }
 
-    pub async fn count_recent_self_inspection_drafts_24h(&self) -> TaskFlowResult<i64> {
-        let cutoff =
-            (Utc::now() - Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    pub async fn count_recent_self_inspection_drafts_within_mins(
+        &self,
+        window_mins: i64,
+    ) -> TaskFlowResult<i64> {
+        let cutoff = (Utc::now() - Duration::minutes(window_mins.max(1)))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         sqlx::query_scalar(
             "SELECT COUNT(*) FROM draft_entries WHERE source = 'SELF_INSPECTION' AND created_at >= ?",
         )
@@ -1150,9 +1154,17 @@ impl TaskFlowRepo {
         .map_err(db_err)
     }
 
-    pub async fn count_recent_self_inspection_todos_24h(&self) -> TaskFlowResult<i64> {
-        let cutoff =
-            (Utc::now() - Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    pub async fn count_recent_self_inspection_drafts_24h(&self) -> TaskFlowResult<i64> {
+        self.count_recent_self_inspection_drafts_within_mins(24 * 60)
+            .await
+    }
+
+    pub async fn count_recent_self_inspection_todos_within_mins(
+        &self,
+        window_mins: i64,
+    ) -> TaskFlowResult<i64> {
+        let cutoff = (Utc::now() - Duration::minutes(window_mins.max(1)))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         sqlx::query_scalar(
             "SELECT COUNT(*) FROM workspace_todos WHERE created_by = 'SELF_INSPECTION' AND created_at >= ?",
         )
@@ -1160,6 +1172,11 @@ impl TaskFlowRepo {
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)
+    }
+
+    pub async fn count_recent_self_inspection_todos_24h(&self) -> TaskFlowResult<i64> {
+        self.count_recent_self_inspection_todos_within_mins(24 * 60)
+            .await
     }
 
     pub async fn create_self_inspection_run(

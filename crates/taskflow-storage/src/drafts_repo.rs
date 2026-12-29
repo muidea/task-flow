@@ -3895,6 +3895,11 @@ impl TaskFlowRepo {
         &self,
         req: UpdateDraftTriageSettingsRequest,
     ) -> TaskFlowResult<DraftTriageSettings> {
+        if !req.mode.is_configurable_engine() {
+            return Err(TaskFlowError::InvalidRequest(
+                "SELF_INSPECTION cannot be configured as draft triage engine mode".into(),
+            ));
+        }
         let mut tx = self.begin_write().await?;
         let cur_row: Option<DraftTriageSettingsRow> = sqlx::query_as(
             r#"

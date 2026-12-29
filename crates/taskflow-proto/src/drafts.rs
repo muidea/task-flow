@@ -184,6 +184,7 @@ pub enum DraftTriageMode {
     RulesOnly,
     LlmApi,
     AcpAgent,
+    SelfInspection,
 }
 
 impl DraftTriageMode {
@@ -192,6 +193,7 @@ impl DraftTriageMode {
             Self::RulesOnly => "RULES_ONLY",
             Self::LlmApi => "LLM_API",
             Self::AcpAgent => "ACP_AGENT",
+            Self::SelfInspection => "SELF_INSPECTION",
         }
     }
 
@@ -200,8 +202,13 @@ impl DraftTriageMode {
             "RULES_ONLY" => Some(Self::RulesOnly),
             "LLM_API" => Some(Self::LlmApi),
             "ACP_AGENT" => Some(Self::AcpAgent),
+            "SELF_INSPECTION" => Some(Self::SelfInspection),
             _ => None,
         }
+    }
+
+    pub fn is_configurable_engine(&self) -> bool {
+        !matches!(self, Self::SelfInspection)
     }
 }
 
@@ -1414,6 +1421,15 @@ mod tests {
             DraftTriageMode::parse("llm_api"),
             Some(DraftTriageMode::LlmApi)
         );
+        assert_eq!(
+            DraftTriageMode::parse("self_inspection"),
+            Some(DraftTriageMode::SelfInspection)
+        );
+        assert_eq!(DraftTriageMode::SelfInspection.as_str(), "SELF_INSPECTION");
+        assert!(DraftTriageMode::RulesOnly.is_configurable_engine());
+        assert!(DraftTriageMode::LlmApi.is_configurable_engine());
+        assert!(DraftTriageMode::AcpAgent.is_configurable_engine());
+        assert!(!DraftTriageMode::SelfInspection.is_configurable_engine());
         assert_eq!(
             AttachmentHandoverStatus::parse("handed_over"),
             Some(AttachmentHandoverStatus::HandedOver)

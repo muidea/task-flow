@@ -29,13 +29,13 @@ use taskflow_proto::{
     PatchSelfInspectionFindingRequest, SelfInspectionAuditJobStatus, SelfInspectionAutoActionMode,
     SelfInspectionClassification, SelfInspectionDimension, SelfInspectionDimensionCounts,
     SelfInspectionFinding, SelfInspectionFindingStateRecord, SelfInspectionFindingStatus,
-    SelfInspectionRunDetail, SelfInspectionRunStage2Directive, SelfInspectionRunStatus,
-    SelfInspectionScheduleMode, SelfInspectionSettings, SelfInspectionSeverity,
-    SelfInspectionStage2Mode, SelfInspectionStage2Status, SelfInspectionSummaryResponse,
-    SelfInspectionTriggerKind, SharedPackOriginMetadata, Stage2AssessmentItem, Stage2ReportSummary,
-    TaskFlowError, TaskFlowResult, TaskPriority, TodoCreatedBy, TodoKind,
-    TriggerSelfInspectionRunRequest, TriggerSelfInspectionRunResponse, TurnTelemetryEventRecord,
-    UpdateSelfInspectionSettingsRequest, Workspace, truncate_utf8_bytes,
+    SelfInspectionLiveProgress, SelfInspectionRunDetail, SelfInspectionRunStage2Directive,
+    SelfInspectionRunStatus, SelfInspectionScheduleMode, SelfInspectionSettings,
+    SelfInspectionSeverity, SelfInspectionStage2Mode, SelfInspectionStage2Status,
+    SelfInspectionSummaryResponse, SelfInspectionTriggerKind, SharedPackOriginMetadata,
+    Stage2AssessmentItem, Stage2ReportSummary, TaskFlowError, TaskFlowResult, TaskPriority,
+    TodoCreatedBy, TodoKind, TriggerSelfInspectionRunRequest, TriggerSelfInspectionRunResponse,
+    TurnTelemetryEventRecord, UpdateSelfInspectionSettingsRequest, Workspace, truncate_utf8_bytes,
 };
 use taskflow_storage::{
     CreateWorkspaceTodoInput, TaskFlowRepo,
@@ -109,6 +109,12 @@ const STAGE2_MAX_PENDING_HOURS: i64 = 12;
 const STAGE2_NO_REF_CONFIDENCE_CAP: f64 = 0.60;
 const STAGE2_VERIFY_PATHS_BATCH: usize = 256;
 const STAGE2_POLL_INTERVAL_MS: u64 = 1000;
+const STAGE2_LIVE_RECENT_STEPS_MAX: usize = 6;
+const DEFAULT_QUOTA_WINDOW_MINS: i64 = 24 * 60;
+/// 15-minute grace window so a DAILY_TIME run starting at the same HH:MM does not collide
+/// with drafts/todos created near the end of the previous day's Stage 2 run.
+const DAILY_SCHEDULED_QUOTA_WINDOW_MINS: i64 = 24 * 60 - 15;
+const MAX_SKIP_WARNINGS_PER_REASON: usize = 3;
 
 #[derive(Debug, Default, Clone)]
 struct HourlyAnomalyBucket {
@@ -2366,15 +2372,71 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
     }
 }
 
+struct LiveProgressState {
+    progress: SelfInspectionLiveProgress,
+    started_instant: Instant,
+}
+
+fn quota_window_mins_for_run(
+    trigger_kind: SelfInspectionTriggerKind,
+    settings: &SelfInspectionSettings,
+) -> i64 {
+    if trigger_kind == SelfInspectionTriggerKind::Scheduled
+        && settings.schedule_mode == SelfInspectionScheduleMode::DailyTime
+    {
+        DAILY_SCHEDULED_QUOTA_WINDOW_MINS
+    } else {
+        DEFAULT_QUOTA_WINDOW_MINS
+    }
+}
+
+fn map_agent_phase_to_live_stage(phase: &str) -> (&'static str, &'static str) {
+    match phase.trim().to_ascii_uppercase().as_str() {
+        "STARTING" => ("STAGE2_STARTING", "正在只读沙箱中启动 ACP 源码核验..."),
+        "EXPLORING" | "INSPECTING" => ("STAGE2_EXPLORING", "正在只读检索平台源码并交叉比对根因..."),
+        "SYNTHESIZING" | "WRAPPING_UP" => {
+            ("STAGE2_SYNTHESIZING", "正在汇总诊断结论并生成结构化报告...")
+        }
+        "CANCELLING" => ("CANCELLING", "正在取消巡检并终止只读任务..."),
+        "YIELDING_TO_USER_WORK" => ("YIELDING", "检测到业务任务，正在抢占让渡 Stage 2..."),
+        _ => ("STAGE2_EXPLORING", "正在只读检索平台源码并交叉比对根因..."),
+    }
+}
+
+fn flush_skip_warning_bucket(warnings: &mut Vec<String>, prefix: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    let shown: Vec<&str> = items
+        .iter()
+        .take(MAX_SKIP_WARNINGS_PER_REASON)
+        .map(String::as_str)
+        .collect();
+    if items.len() > MAX_SKIP_WARNINGS_PER_REASON {
+        let extra = items.len() - MAX_SKIP_WARNINGS_PER_REASON;
+        warnings.push(redact_tfo_tokens(&format!(
+            "{prefix}：{}（及另外 {extra} 项）",
+            shown.join("；")
+        )));
+    } else {
+        warnings.push(redact_tfo_tokens(&format!(
+            "{prefix}：{}",
+            shown.join("；")
+        )));
+    }
+}
+
 struct RunLockGuard {
     lock: Arc<std::sync::Mutex<Option<String>>>,
     cancel_slot: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+    live_progress: Arc<std::sync::Mutex<Option<LiveProgressState>>>,
 }
 
 impl Drop for RunLockGuard {
     fn drop(&mut self) {
         *self.lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.cancel_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.live_progress.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -3004,11 +3066,34 @@ pub async fn apply_auto_actions_for_run(
     stage2_verified_by_readonly_acp: bool,
     warnings: &mut Vec<String>,
 ) -> TaskFlowResult<Vec<Value>> {
+    apply_auto_actions_for_run_with_window(
+        repo,
+        settings,
+        findings,
+        stage2_verified_by_readonly_acp,
+        DEFAULT_QUOTA_WINDOW_MINS,
+        warnings,
+    )
+    .await
+}
+
+pub async fn apply_auto_actions_for_run_with_window(
+    repo: &TaskFlowRepo,
+    settings: &SelfInspectionSettings,
+    findings: &mut [SelfInspectionFinding],
+    stage2_verified_by_readonly_acp: bool,
+    quota_window_mins: i64,
+    warnings: &mut Vec<String>,
+) -> TaskFlowResult<Vec<Value>> {
     if settings.auto_action_mode != SelfInspectionAutoActionMode::AutoCreateDraftsAndTodos {
         return Ok(Vec::new());
     }
-    let mut drafts_24h = repo.count_recent_self_inspection_drafts_24h().await?;
-    let mut todos_24h = repo.count_recent_self_inspection_todos_24h().await?;
+    let mut drafts_24h = repo
+        .count_recent_self_inspection_drafts_within_mins(quota_window_mins)
+        .await?;
+    let mut todos_24h = repo
+        .count_recent_self_inspection_todos_within_mins(quota_window_mins)
+        .await?;
     let active_cluster_ws = repo.count_active_cluster_workspaces().await?;
     let states = repo.list_all_self_inspection_finding_states().await?;
     let state_map: HashMap<&str, SelfInspectionFindingStatus> = states
@@ -3017,6 +3102,11 @@ pub async fn apply_auto_actions_for_run(
         .collect();
     let mut actions = Vec::new();
     let mut warned_missing_target_ws = false;
+    let mut skip_draft_quota: Vec<String> = Vec::new();
+    let mut skip_draft_stage2_or_conf: Vec<String> = Vec::new();
+    let mut skip_draft_ws_scope: Vec<String> = Vec::new();
+    let mut skip_todo_quota: Vec<String> = Vec::new();
+    let mut skip_todo_occ: Vec<String> = Vec::new();
 
     for f in findings.iter_mut() {
         let live_status = state_map
@@ -3045,10 +3135,12 @@ pub async fn apply_auto_actions_for_run(
                 SelfInspectionClassification::ConfigOrOps
             }
         });
+        let short_title = truncate_utf8_bytes(f.title.trim(), 72).to_string();
         match eff_class {
             SelfInspectionClassification::ExternalOrEnv => continue,
             SelfInspectionClassification::PlatformCodeImprovement => {
                 if drafts_24h >= i64::from(settings.auto_max_drafts_per_24h) {
+                    skip_draft_quota.push(short_title);
                     continue;
                 }
                 let Some(target_ws) = settings
@@ -3071,17 +3163,24 @@ pub async fn apply_auto_actions_for_run(
                         || f.evidence_refs.is_empty()
                         || f.confidence.unwrap_or(0.0) < settings.auto_min_confidence
                     {
+                        skip_draft_stage2_or_conf.push(short_title);
                         continue;
                     }
                 } else if let Some(conf) = f.confidence
                     && conf < settings.auto_min_confidence
                 {
+                    skip_draft_stage2_or_conf.push(short_title);
                     continue;
                 }
                 let scope_ok = (f.affected_workspace_ids.len() as u32)
                     >= settings.auto_min_affected_workspaces
                     || (active_cluster_ws == 1 && f.occurrences >= settings.auto_min_occurrences);
                 if !scope_ok {
+                    skip_draft_ws_scope.push(format!(
+                        "{short_title} ({}/{})",
+                        f.affected_workspace_ids.len(),
+                        settings.auto_min_affected_workspaces
+                    ));
                     continue;
                 }
                 let suggested_title = f
@@ -3175,9 +3274,15 @@ pub async fn apply_auto_actions_for_run(
                 }
             }
             SelfInspectionClassification::ConfigOrOps => {
-                if todos_24h >= i64::from(settings.auto_max_todos_per_24h)
-                    || f.occurrences < settings.auto_min_config_occurrences
-                {
+                if todos_24h >= i64::from(settings.auto_max_todos_per_24h) {
+                    skip_todo_quota.push(short_title);
+                    continue;
+                }
+                if f.occurrences < settings.auto_min_config_occurrences {
+                    skip_todo_occ.push(format!(
+                        "{short_title} ({}/{})",
+                        f.occurrences, settings.auto_min_config_occurrences
+                    ));
                     continue;
                 }
                 let Some(ws_id) = f.affected_workspace_ids.first() else {
@@ -3249,6 +3354,46 @@ pub async fn apply_auto_actions_for_run(
             }
         }
     }
+    flush_skip_warning_bucket(
+        warnings,
+        &format!(
+            "自动建草案跳过（已达 24h 配额上限 {drafts_24h}/{}）",
+            settings.auto_max_drafts_per_24h
+        ),
+        &skip_draft_quota,
+    );
+    flush_skip_warning_bucket(
+        warnings,
+        &format!(
+            "自动建草案跳过（未满足 Stage 2b 核验/引用路径或置信度 >= {:.2} 门槛）",
+            settings.auto_min_confidence
+        ),
+        &skip_draft_stage2_or_conf,
+    );
+    flush_skip_warning_bucket(
+        warnings,
+        &format!(
+            "自动建草案跳过（影响工作区数 < 阈值 {}）",
+            settings.auto_min_affected_workspaces
+        ),
+        &skip_draft_ws_scope,
+    );
+    flush_skip_warning_bucket(
+        warnings,
+        &format!(
+            "自动建待办跳过（已达 24h 配额上限 {todos_24h}/{}）",
+            settings.auto_max_todos_per_24h
+        ),
+        &skip_todo_quota,
+    );
+    flush_skip_warning_bucket(
+        warnings,
+        &format!(
+            "自动建待办跳过（出现次数 < 阈值 {}）",
+            settings.auto_min_config_occurrences
+        ),
+        &skip_todo_occ,
+    );
     Ok(actions)
 }
 
@@ -3274,6 +3419,7 @@ pub struct SelfInspectionCoordinator {
     run_lock: Arc<std::sync::Mutex<Option<String>>>,
     active_cancel: Arc<std::sync::Mutex<Option<CancellationToken>>>,
     active_stage2: Arc<std::sync::Mutex<Option<ActiveStage2Handle>>>,
+    live_progress: Arc<std::sync::Mutex<Option<LiveProgressState>>>,
     pub counters: Arc<ControlRuntimeAnomalyCounters>,
     last_dispatch_by_node: Arc<RwLock<HashMap<String, DateTime<Utc>>>>,
     yield_count_total: Arc<std::sync::atomic::AtomicU64>,
@@ -3292,10 +3438,103 @@ impl SelfInspectionCoordinator {
             run_lock: Arc::new(std::sync::Mutex::new(None)),
             active_cancel: Arc::new(std::sync::Mutex::new(None)),
             active_stage2: Arc::new(std::sync::Mutex::new(None)),
+            live_progress: Arc::new(std::sync::Mutex::new(None)),
             counters: Arc::new(ControlRuntimeAnomalyCounters::new()),
             last_dispatch_by_node: Arc::new(RwLock::new(HashMap::new())),
             yield_count_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    fn init_live_progress_slot(
+        slot: &std::sync::Mutex<Option<LiveProgressState>>,
+        run_id: &str,
+        stage: &str,
+        detail: &str,
+        stage2_mode: SelfInspectionStage2Mode,
+    ) {
+        let now = fmt_rfc3339_ms(Utc::now());
+        let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(LiveProgressState {
+            progress: SelfInspectionLiveProgress {
+                run_id: run_id.to_string(),
+                stage: stage.to_string(),
+                detail: Some(detail.to_string()),
+                started_at: now.clone(),
+                stage_started_at: now.clone(),
+                elapsed_ms: 0,
+                timeout_secs: None,
+                stage1_findings_count: 0,
+                stage2_candidate_count: 0,
+                tool_calls_count: 0,
+                recent_steps: Vec::new(),
+                last_heartbeat_at: Some(now),
+                agent_profile: None,
+                model_id: None,
+                stage2_mode,
+            },
+            started_instant: Instant::now(),
+        });
+    }
+
+    fn update_live_progress_slot<F: FnOnce(&mut SelfInspectionLiveProgress)>(
+        slot: &std::sync::Mutex<Option<LiveProgressState>>,
+        run_id: &str,
+        f: F,
+    ) {
+        let now = fmt_rfc3339_ms(Utc::now());
+        let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = g.as_mut()
+            && st.progress.run_id == run_id
+        {
+            let prev_stage = st.progress.stage.clone();
+            f(&mut st.progress);
+            if st.progress.stage != prev_stage {
+                st.progress.stage_started_at = now.clone();
+            }
+            st.progress.last_heartbeat_at = Some(now);
+            st.progress.elapsed_ms = st
+                .started_instant
+                .elapsed()
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+        }
+    }
+
+    fn snapshot_live_progress_slot(
+        slot: &std::sync::Mutex<Option<LiveProgressState>>,
+    ) -> Option<SelfInspectionLiveProgress> {
+        let g = slot.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|st| {
+            let mut p = st.progress.clone();
+            p.elapsed_ms = st
+                .started_instant
+                .elapsed()
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            p
+        })
+    }
+
+    fn init_live_progress(
+        &self,
+        run_id: &str,
+        stage: &str,
+        detail: &str,
+        stage2_mode: SelfInspectionStage2Mode,
+    ) {
+        Self::init_live_progress_slot(&self.live_progress, run_id, stage, detail, stage2_mode);
+    }
+
+    fn update_live_progress<F: FnOnce(&mut SelfInspectionLiveProgress)>(&self, run_id: &str, f: F) {
+        Self::update_live_progress_slot(&self.live_progress, run_id, f);
+    }
+
+    fn snapshot_live_progress(&self) -> Option<SelfInspectionLiveProgress> {
+        Self::snapshot_live_progress_slot(&self.live_progress)
+    }
+
+    fn snapshot_live_progress_for(&self, run_id: &str) -> Option<SelfInspectionLiveProgress> {
+        self.snapshot_live_progress().filter(|p| p.run_id == run_id)
     }
 
     pub async fn record_node_dispatch(&self, node_id: &str) {
@@ -3353,6 +3592,10 @@ impl SelfInspectionCoordinator {
             return;
         }
         record_stage2_yield_once(&yielded, &self.yield_count_total);
+        self.update_live_progress(&run_id, |p| {
+            p.stage = "YIELDING".into();
+            p.detail = Some("检测到业务任务，正在抢占让渡 Stage 2...".into());
+        });
         cancel.cancel();
         if let (Some(ws_id), Some(job_id)) = (ws_opt, job_opt) {
             let path =
@@ -3545,10 +3788,17 @@ impl SelfInspectionCoordinator {
                             let guard = RunLockGuard {
                                 lock: self.run_lock.clone(),
                                 cancel_slot: self.active_cancel.clone(),
+                                live_progress: self.live_progress.clone(),
                             };
                             let cancel = CancellationToken::new();
                             *self.active_cancel.lock().unwrap_or_else(|e| e.into_inner()) =
                                 Some(cancel.clone());
+                            self.init_live_progress(
+                                pending_id,
+                                "STAGE2_STARTING",
+                                "正在恢复挂起的 Stage 2 只读源码核验...",
+                                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+                            );
                             let _ = repo.set_pending_stage2_run_id(None).await;
                             self.resume_pending_stage2_run(&repo, pending_run, &settings, cancel)
                                 .await;
@@ -3580,6 +3830,7 @@ impl SelfInspectionCoordinator {
         let guard = RunLockGuard {
             lock: self.run_lock.clone(),
             cancel_slot: self.active_cancel.clone(),
+            live_progress: self.live_progress.clone(),
         };
         let run = match repo
             .create_self_inspection_run(
@@ -3599,6 +3850,12 @@ impl SelfInspectionCoordinator {
         let cancel = CancellationToken::new();
         *self.run_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(run.run_id.clone());
         *self.active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+        self.init_live_progress(
+            &run.run_id,
+            "STAGE1_AGGREGATING",
+            "正在增量聚合工作区轮次遥测与四维规则...",
+            settings.stage2_mode,
+        );
 
         self.execute_stage1_run(
             run.run_id,
@@ -3634,6 +3891,7 @@ impl SelfInspectionCoordinator {
         let guard = RunLockGuard {
             lock: self.run_lock.clone(),
             cancel_slot: self.active_cancel.clone(),
+            live_progress: self.live_progress.clone(),
         };
         let now = Utc::now();
         let lookback_hours = req
@@ -3655,6 +3913,12 @@ impl SelfInspectionCoordinator {
         let cancel = CancellationToken::new();
         *self.run_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(run.run_id.clone());
         *self.active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+        self.init_live_progress(
+            &run.run_id,
+            "STAGE1_AGGREGATING",
+            "正在增量聚合工作区轮次遥测与四维规则...",
+            settings.stage2_mode,
+        );
 
         let coord = self.clone();
         let run_id = run.run_id.clone();
@@ -3735,6 +3999,18 @@ impl SelfInspectionCoordinator {
         cancel: CancellationToken,
     ) {
         let started = Instant::now();
+        if self.snapshot_live_progress_for(&run.run_id).is_none() {
+            self.init_live_progress(
+                &run.run_id,
+                "STAGE2_STARTING",
+                "正在恢复挂起的 Stage 2 只读源码核验...",
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            );
+        }
+        let resumed_findings_len = run.findings.len();
+        self.update_live_progress(&run.run_id, |p| {
+            p.stage1_findings_count = resumed_findings_len;
+        });
         let mut secret_ws_ids = run.inspected_workspace_ids.clone();
         if let Some(ref self_ws) = settings.self_dev_workspace_id
             && !secret_ws_ids.iter().any(|w| w == self_ws)
@@ -3800,11 +4076,16 @@ impl SelfInspectionCoordinator {
         let should_run_auto_actions = !(cancel.is_cancelled()
             && stage2_status != SelfInspectionStage2Status::YieldedToUserWork);
         let auto_actions = if should_run_auto_actions {
-            match apply_auto_actions_for_run(
+            self.update_live_progress(&run.run_id, |p| {
+                p.stage = "APPLYING_AUTO_ACTIONS".into();
+                p.detail = Some("正在评估自动创建草案/待办门禁并落库...".into());
+            });
+            match apply_auto_actions_for_run_with_window(
                 repo,
                 settings,
                 &mut run.findings,
                 verified_acp,
+                quota_window_mins_for_run(run.trigger_kind, settings),
                 &mut run.warnings,
             )
             .await
@@ -3822,6 +4103,9 @@ impl SelfInspectionCoordinator {
         } else {
             vec![]
         };
+        for w in &mut run.warnings {
+            *w = redact_self_inspection_text(w, &secrets);
+        }
         let final_status = match stage2_status {
             SelfInspectionStage2Status::Completed => SelfInspectionRunStatus::Completed,
             _ if cancel.is_cancelled()
@@ -3862,6 +4146,7 @@ impl SelfInspectionCoordinator {
 
     #[allow(clippy::too_many_arguments)]
     async fn run_stage2_llm_api(
+        coord: Option<&Self>,
         repo: &TaskFlowRepo,
         run_id: &str,
         window_from: &str,
@@ -3924,6 +4209,16 @@ impl SelfInspectionCoordinator {
             updated_at: String::new(),
         };
         let s2_started = Instant::now();
+        if let Some(c) = coord {
+            c.update_live_progress(run_id, |p| {
+                p.stage = "STAGE2_SYNTHESIZING".into();
+                p.detail = Some("正在调用共享 LLM API 进行 Stage 2a 归因分析...".into());
+                p.stage2_candidate_count = selected.len();
+                p.timeout_secs = Some(triage_cfg.llm_timeout_secs);
+                p.model_id = settings.stage2_model_id.clone();
+                p.stage2_mode = SelfInspectionStage2Mode::LlmApi;
+            });
+        }
         let resp = tokio::select! {
             _ = cancel.cancelled() => {
                 warnings.push("Stage 2a LLM_API 已被取消。".into());
@@ -4142,6 +4437,16 @@ impl SelfInspectionCoordinator {
             "/agent/v1/workspaces/{}/self-inspection/audit",
             ws.workspace_id
         );
+        self.update_live_progress(run_id, |p| {
+            p.stage = "STAGE2_STARTING".into();
+            p.detail = Some("正在只读沙箱中启动 ACP 源码核验...".into());
+            p.stage2_candidate_count = selected.len();
+            p.timeout_secs = Some(timeout_secs);
+            p.agent_profile = start_req.agent_profile.clone();
+            p.model_id = start_req.model_id.clone();
+            p.stage2_mode = SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs;
+        });
+        let mut resolved_profile_opt: Option<String> = None;
         match self
             .transport
             .post_json(
@@ -4153,7 +4458,16 @@ impl SelfInspectionCoordinator {
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                let _ = resp.json::<AgentSelfInspectionAuditStartResponse>().await;
+                if let Ok(started_resp) = resp.json::<AgentSelfInspectionAuditStartResponse>().await
+                    && let Some(rp) = started_resp
+                        .resolved_agent_profile
+                        .filter(|s| !s.trim().is_empty())
+                {
+                    resolved_profile_opt = Some(rp.clone());
+                    self.update_live_progress(run_id, |p| {
+                        p.agent_profile = Some(rp);
+                    });
+                }
             }
             Ok(resp) => {
                 let status_u16 = resp.status().as_u16();
@@ -4263,7 +4577,39 @@ impl SelfInspectionCoordinator {
                 }
             };
             match st_resp.status {
-                SelfInspectionAuditJobStatus::Running => continue,
+                SelfInspectionAuditJobStatus::Running => {
+                    if let Some(rp) = st_resp
+                        .resolved_agent_profile
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        resolved_profile_opt = Some(rp);
+                    }
+                    let (next_stage, next_detail) = map_agent_phase_to_live_stage(&st_resp.phase);
+                    let safe_steps: Vec<String> = st_resp
+                        .recent_steps
+                        .iter()
+                        .rev()
+                        .take(STAGE2_LIVE_RECENT_STEPS_MAX)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .map(|s| redact_tfo_tokens(&redact_self_inspection_text(s, secrets)))
+                        .collect();
+                    let next_profile = resolved_profile_opt.clone();
+                    let next_tools = st_resp.tool_calls_count;
+                    self.update_live_progress(run_id, |p| {
+                        if !matches!(p.stage.as_str(), "CANCELLING" | "YIELDING") {
+                            p.stage = next_stage.to_string();
+                            p.detail = Some(next_detail.to_string());
+                        }
+                        p.tool_calls_count = next_tools;
+                        p.recent_steps = safe_steps;
+                        if next_profile.is_some() {
+                            p.agent_profile = next_profile;
+                        }
+                    });
+                    continue;
+                }
                 SelfInspectionAuditJobStatus::Yielded => {
                     record_stage2_yield_once(&yielded, &self.yield_count_total);
                     warnings.push(
@@ -4323,11 +4669,25 @@ impl SelfInspectionCoordinator {
                     if st_resp.is_dirty.is_some() {
                         report.is_dirty = st_resp.is_dirty;
                     }
+                    if let Some(rp) = st_resp
+                        .resolved_agent_profile
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        resolved_profile_opt = Some(rp);
+                    }
                     let total_refs: u32 = report
                         .assessments
                         .iter()
                         .map(|a| (a.evidence_refs.len() + a.suggested_fix_scope.len()) as u32)
                         .sum();
+                    self.update_live_progress(run_id, |p| {
+                        p.stage = "STAGE2_VERIFYING_REFS".into();
+                        p.detail = Some(format!("正在物理核验 {total_refs} 条源码引用路径..."));
+                        p.tool_calls_count = st_resp.tool_calls_count.max(p.tool_calls_count);
+                        if resolved_profile_opt.is_some() {
+                            p.agent_profile = resolved_profile_opt.clone();
+                        }
+                    });
                     verify_stage2_evidence_refs(
                         &self.transport,
                         &node_id,
@@ -4343,7 +4703,9 @@ impl SelfInspectionCoordinator {
                         .sum();
                     report.duration_ms =
                         Some(s2_started.elapsed().as_millis().min(u64::MAX as u128) as u64);
-                    report.agent_profile = Some(s2_profile_label.clone());
+                    report.agent_profile = resolved_profile_opt
+                        .or_else(|| start_req.agent_profile.clone())
+                        .or(Some(s2_profile_label.clone()));
                     report.model_id = s2_model_label.clone();
                     report.total_refs_count = Some(total_refs);
                     report.verified_refs_count = Some(verified_refs);
@@ -4602,6 +4964,17 @@ impl SelfInspectionCoordinator {
         let stale_cutoff = fmt_rfc3339_ms(Utc::now() - ChronoDuration::hours(2));
         let all_recent_from = fmt_rfc3339_ms(Utc::now() - ChronoDuration::days(60));
 
+        if let Some(c) = coord
+            && c.snapshot_live_progress_for(run_id).is_none()
+        {
+            c.init_live_progress(
+                run_id,
+                "STAGE1_AGGREGATING",
+                "正在增量聚合工作区轮次遥测与四维规则...",
+                settings.stage2_mode,
+            );
+        }
+
         if cancel.is_cancelled() {
             Self::finish_run_cancelled(
                 repo,
@@ -4732,6 +5105,17 @@ impl SelfInspectionCoordinator {
             compiled_gov_by_ws: &compiled_gov_by_ws,
         });
 
+        if let Some(c) = coord
+            && c.snapshot_live_progress_for(run_id).is_none()
+        {
+            c.init_live_progress(
+                run_id,
+                "STAGE1_AGGREGATING",
+                "正在增量聚合工作区轮次遥测与四维规则...",
+                settings.stage2_mode,
+            );
+        }
+
         if cancel.is_cancelled() {
             Self::finish_run_cancelled(
                 repo,
@@ -4757,6 +5141,17 @@ impl SelfInspectionCoordinator {
         let (health_score, health_score_breakdown) =
             compute_stage1_health_score_breakdown(&output.findings);
         let mut warnings = Vec::new();
+
+        if let Some(c) = coord
+            && c.snapshot_live_progress_for(run_id).is_none()
+        {
+            c.init_live_progress(
+                run_id,
+                "STAGE1_AGGREGATING",
+                "正在增量聚合工作区轮次遥测与四维规则...",
+                settings.stage2_mode,
+            );
+        }
 
         if cancel.is_cancelled() {
             Self::finish_run_cancelled(
@@ -4815,6 +5210,23 @@ impl SelfInspectionCoordinator {
                 warnings: warnings.clone(),
             })
             .await?;
+        if let Some(c) = coord {
+            let f_len = output.findings.len();
+            c.update_live_progress(run_id, |p| {
+                p.stage1_findings_count = f_len;
+            });
+        }
+
+        if let Some(c) = coord
+            && c.snapshot_live_progress_for(run_id).is_none()
+        {
+            c.init_live_progress(
+                run_id,
+                "STAGE1_AGGREGATING",
+                "正在增量聚合工作区轮次遥测与四维规则...",
+                settings.stage2_mode,
+            );
+        }
 
         if cancel.is_cancelled() {
             let _ = repo
@@ -4853,6 +5265,7 @@ impl SelfInspectionCoordinator {
         let mut stage2_job_id = None;
         let mut stage2_summary = None;
         let mut deferred_pending = false;
+        let mut stage_secrets: Option<Vec<String>> = None;
 
         if want_stage2 {
             // Supersede any older DEFERRED_BUSY single-slot run when a newer scheduled run triggers Stage 2.
@@ -4880,6 +5293,7 @@ impl SelfInspectionCoordinator {
                 SelfInspectionStage2Mode::Off => {}
                 SelfInspectionStage2Mode::LlmApi => {
                     let (st, sum) = Self::run_stage2_llm_api(
+                        coord,
                         repo,
                         run_id,
                         &from_str,
@@ -4938,6 +5352,7 @@ impl SelfInspectionCoordinator {
             for w in &mut warnings {
                 *w = redact_self_inspection_text(w, &secrets);
             }
+            stage_secrets = Some(secrets);
         }
 
         let stage2_verified_by_readonly_acp = settings.stage2_mode
@@ -4948,11 +5363,18 @@ impl SelfInspectionCoordinator {
         let should_run_auto_actions =
             !run_cancelled && stage2_status != SelfInspectionStage2Status::DeferredBusy;
         let auto_actions = if should_run_auto_actions {
-            match apply_auto_actions_for_run(
+            if let Some(c) = coord {
+                c.update_live_progress(run_id, |p| {
+                    p.stage = "APPLYING_AUTO_ACTIONS".into();
+                    p.detail = Some("正在评估自动创建草案/待办门禁并落库...".into());
+                });
+            }
+            match apply_auto_actions_for_run_with_window(
                 repo,
                 &settings,
                 &mut output.findings,
                 stage2_verified_by_readonly_acp,
+                quota_window_mins_for_run(trigger_kind, &settings),
                 &mut warnings,
             )
             .await
@@ -4967,6 +5389,23 @@ impl SelfInspectionCoordinator {
         } else {
             vec![]
         };
+        if !warnings.is_empty() {
+            let post_secrets = match stage_secrets {
+                Some(s) => s,
+                None => {
+                    let mut secret_ws_ids = output.inspected_workspace_ids.clone();
+                    if let Some(ref self_ws) = settings.self_dev_workspace_id
+                        && !secret_ws_ids.iter().any(|w| w == self_ws)
+                    {
+                        secret_ws_ids.push(self_ws.clone());
+                    }
+                    collect_all_self_inspection_redaction_secrets(repo, &secret_ws_ids).await
+                }
+            };
+            for w in &mut warnings {
+                *w = redact_self_inspection_text(w, &post_secrets);
+            }
+        }
 
         let final_status = if run_cancelled {
             SelfInspectionRunStatus::Cancelled
@@ -5044,6 +5483,10 @@ impl SelfInspectionCoordinator {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
         {
+            self.update_live_progress(run_id, |p| {
+                p.stage = "CANCELLING".into();
+                p.detail = Some("正在取消巡检并终止只读任务...".into());
+            });
             tok.cancel();
         }
         // Do NOT cancel `h.cancel` on `active_stage2` (that token denotes business Preemptive Yield).
@@ -5195,6 +5638,7 @@ impl SelfInspectionCoordinator {
             finished_at: d.finished_at,
         });
 
+        let live_progress = self.snapshot_live_progress();
         Ok(SelfInspectionSummaryResponse {
             enabled: settings.enabled,
             is_running: active_run_id.is_some(),
@@ -5212,6 +5656,7 @@ impl SelfInspectionCoordinator {
             stage2_idle_reason,
             auto_drafts_created_24h,
             auto_todos_created_24h,
+            live_progress,
         })
     }
 }
@@ -5306,6 +5751,7 @@ pub(crate) async fn get_self_inspection_run(
             f.occurrence_count = st.occurrence_count;
         }
     }
+    detail.live_progress = s.self_inspection.snapshot_live_progress_for(&run_id);
     Ok(Json(detail))
 }
 
@@ -5431,7 +5877,8 @@ pub(crate) async fn post_create_self_inspection_draft(
             "workspace_id": ws_id,
             "finding_fingerprint": fingerprint,
             "source": "SELF_INSPECTION",
-            "status": "TRIAGED"
+            "status": "TRIAGED",
+            "triage_provider": "SELF_INSPECTION"
         })),
     ))
 }
@@ -6993,6 +7440,7 @@ mod tests {
         .await;
         let mut warnings = Vec::new();
         let (st, sum_opt) = SelfInspectionCoordinator::run_stage2_llm_api(
+            None,
             &repo,
             &run.run_id,
             "2026-12-27T00:00:00.000Z",
@@ -7864,5 +8312,201 @@ mod tests {
         let run2_yielded = AtomicBool::new(false);
         assert_eq!(u32::from(run2_yielded.load(Ordering::SeqCst)), 0);
         assert_eq!(total.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn v2201_live_progress_lifecycle_quota_grace_and_skip_warnings() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let make_req = |name: &str| taskflow_proto::CreateWorkspaceRequest {
+            workspace_id: None,
+            name: name.into(),
+            owner_group: "default".into(),
+            common_goal: "g".into(),
+            retention_policy: Default::default(),
+            git_source: taskflow_proto::GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 1024,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            governance_bindings: vec![],
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            auto_review_override: None,
+        };
+        let (ws_a, _) = repo.create_workspace(make_req("ws-a"), None).await.unwrap();
+        let (ws_b, _) = repo.create_workspace(make_req("ws-b"), None).await.unwrap();
+
+        // 1. Live progress lifecycle & RunLockGuard drop cleanup.
+        let lock_slot = Arc::new(std::sync::Mutex::new(None));
+        let cancel_slot = Arc::new(std::sync::Mutex::new(None));
+        let lp_slot = Arc::new(std::sync::Mutex::new(None));
+        {
+            let _guard = RunLockGuard {
+                lock: lock_slot.clone(),
+                cancel_slot: cancel_slot.clone(),
+                live_progress: lp_slot.clone(),
+            };
+            SelfInspectionCoordinator::init_live_progress_slot(
+                &lp_slot,
+                "SIR-LP-1",
+                "STAGE1_AGGREGATING",
+                "聚合中",
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            );
+            let p1 = SelfInspectionCoordinator::snapshot_live_progress_slot(&lp_slot).unwrap();
+            assert_eq!(p1.run_id, "SIR-LP-1");
+            assert_eq!(p1.stage, "STAGE1_AGGREGATING");
+
+            let (stage, _) = map_agent_phase_to_live_stage("EXPLORING");
+            SelfInspectionCoordinator::update_live_progress_slot(&lp_slot, "SIR-LP-1", |p| {
+                p.stage = stage.into();
+                p.tool_calls_count = 4;
+                p.recent_steps = vec![redact_tfo_tokens("call token=tfo_secret_12345678")];
+                p.agent_profile = Some("agy".into());
+            });
+            let p2 = SelfInspectionCoordinator::snapshot_live_progress_slot(&lp_slot).unwrap();
+            assert_eq!(p2.stage, "STAGE2_EXPLORING");
+            assert_eq!(p2.tool_calls_count, 4);
+            assert_eq!(p2.agent_profile.as_deref(), Some("agy"));
+            assert!(!p2.recent_steps[0].contains("tfo_secret_12345678"));
+        }
+        assert!(
+            SelfInspectionCoordinator::snapshot_live_progress_slot(&lp_slot).is_none(),
+            "RunLockGuard drop must clear live_progress"
+        );
+
+        // 2. DAILY_TIME scheduled run uses 23h45m grace window.
+        let mut settings = repo.get_or_init_self_inspection_settings().await.unwrap();
+        settings.schedule_mode = SelfInspectionScheduleMode::DailyTime;
+        assert_eq!(
+            quota_window_mins_for_run(SelfInspectionTriggerKind::Scheduled, &settings),
+            DAILY_SCHEDULED_QUOTA_WINDOW_MINS
+        );
+        assert_eq!(
+            quota_window_mins_for_run(SelfInspectionTriggerKind::Manual, &settings),
+            DEFAULT_QUOTA_WINDOW_MINS
+        );
+
+        // 3. Auto-action skip reasons go into warnings while auto_actions stays empty.
+        settings.auto_action_mode = SelfInspectionAutoActionMode::AutoCreateDraftsAndTodos;
+        settings.auto_min_severity = SelfInspectionSeverity::P1;
+        settings.auto_min_affected_workspaces = 2;
+        settings.auto_max_drafts_per_24h = 0;
+        settings.auto_target_dev_workspace_id = Some(ws_a.workspace_id.clone());
+        let mut findings = vec![SelfInspectionFinding {
+            finding_fingerprint: "fp-skip-quota".into(),
+            dimension: SelfInspectionDimension::PlatformCode,
+            code: "PLAT_Q".into(),
+            severity: SelfInspectionSeverity::P1,
+            title: "配额跳过样本".into(),
+            summary: "s".into(),
+            affected_workspace_ids: vec![ws_a.workspace_id.clone(), ws_b.workspace_id.clone()],
+            occurrences: 5,
+            classification: Some(SelfInspectionClassification::PlatformCodeImprovement),
+            confidence: Some(0.95),
+            evidence_refs: vec!["crates/a.rs:1".into()],
+            recommended_action: None,
+            evidence: json!({}),
+            status: SelfInspectionFindingStatus::Open,
+            snoozed_until: None,
+            note: None,
+            linked_draft_id: None,
+            linked_todo_id: None,
+            reopened_from_draft_id: None,
+            occurrence_count: 5,
+        }];
+        let mut warnings = Vec::new();
+        let act_q = apply_auto_actions_for_run_with_window(
+            &repo,
+            &settings,
+            &mut findings,
+            true,
+            DEFAULT_QUOTA_WINDOW_MINS,
+            &mut warnings,
+        )
+        .await
+        .unwrap();
+        assert!(act_q.is_empty());
+        assert!(
+            warnings.iter().any(|w| w.contains("已达 24h 配额上限 0/0")),
+            "warnings={warnings:?}"
+        );
+
+        settings.auto_max_drafts_per_24h = 3;
+        findings[0].affected_workspace_ids = vec![ws_a.workspace_id.clone()];
+        warnings.clear();
+        let act_ws = apply_auto_actions_for_run_with_window(
+            &repo,
+            &settings,
+            &mut findings,
+            true,
+            DEFAULT_QUOTA_WINDOW_MINS,
+            &mut warnings,
+        )
+        .await
+        .unwrap();
+        assert!(act_ws.is_empty());
+        assert!(
+            warnings.iter().any(|w| w.contains("影响工作区数 < 阈值 2")),
+            "warnings={warnings:?}"
+        );
+
+        // 4. DraftTriageMode::SelfInspection roundtrips from SQLite and cannot be saved as triage engine.
+        let run = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-28T00:00:00.000Z",
+                "2026-12-29T00:00:00.000Z",
+                SelfInspectionStage2Mode::Off,
+            )
+            .await
+            .unwrap();
+        repo.reconcile_self_inspection_finding_states_after_run(
+            &run.run_id,
+            SelfInspectionTriggerKind::Manual,
+            "2026-12-29T00:00:00.000Z",
+            std::slice::from_ref(&ws_a.workspace_id),
+            &mut findings,
+        )
+        .await
+        .unwrap();
+        let did = repo
+            .create_self_inspection_draft_atomic(CreateSelfInspectionDraftInput {
+                finding_fingerprint: "fp-skip-quota".into(),
+                workspace_id: ws_a.workspace_id.clone(),
+                title: "自检草案".into(),
+                summary: "s".into(),
+                raw_content: "r".into(),
+                priority: TaskPriority::P1,
+                kind: DraftKind::Issue,
+                tags: vec![],
+            })
+            .await
+            .unwrap();
+        let draft = repo.get_draft(&did).await.unwrap();
+        assert_eq!(draft.triage_provider, Some(DraftTriageMode::SelfInspection));
+
+        let err = repo
+            .update_draft_triage_settings(taskflow_proto::UpdateDraftTriageSettingsRequest {
+                mode: DraftTriageMode::SelfInspection,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TaskFlowError::InvalidRequest(_)));
     }
 }

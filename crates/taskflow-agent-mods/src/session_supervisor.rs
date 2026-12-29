@@ -25335,12 +25335,15 @@ async fn run_context_refresh_audit_sidecar_with_steer_bounds(
 const MAX_SELF_INSPECTION_AUDITS: usize = 8;
 const SELF_INSPECTION_AUDIT_GC_SECS: u64 = 1800;
 const MAX_SELF_INSPECTION_AUDIT_OUTPUT_BYTES: usize = 128 * 1024;
+const MAX_SELF_INSPECTION_AUDIT_STEPS: usize = 8;
 
 struct AgentSelfInspectionAuditRecord {
     workspace_id: String,
     status: taskflow_proto::SelfInspectionAuditJobStatus,
     phase: String,
     tool_calls_count: u32,
+    recent_steps: VecDeque<String>,
+    resolved_agent_profile: Option<String>,
     inspected_git_head_sha: Option<String>,
     is_dirty: Option<bool>,
     raw_output_redacted: Option<String>,
@@ -25432,6 +25435,8 @@ async fn get_self_inspection_audit_status(
         status: rec.status,
         phase: rec.phase.clone(),
         tool_calls_count: rec.tool_calls_count,
+        recent_steps: rec.recent_steps.iter().cloned().collect(),
+        resolved_agent_profile: rec.resolved_agent_profile.clone(),
         inspected_git_head_sha: rec.inspected_git_head_sha.clone(),
         is_dirty: rec.is_dirty,
         raw_output_redacted: rec.raw_output_redacted.clone(),
@@ -25724,6 +25729,7 @@ async fn handle_start_self_inspection_audit(
         context_refresh_audits,
     )
     .await?;
+    let resolved_profile_id = profile.info.id.clone();
     {
         let mut guard = audits.lock().await;
         gc_self_inspection_audits(&mut guard);
@@ -25743,6 +25749,8 @@ async fn handle_start_self_inspection_audit(
                 status: taskflow_proto::SelfInspectionAuditJobStatus::Running,
                 phase: "STARTING".into(),
                 tool_calls_count: 0,
+                recent_steps: VecDeque::new(),
+                resolved_agent_profile: Some(resolved_profile_id.clone()),
                 inspected_git_head_sha: head_sha,
                 is_dirty,
                 raw_output_redacted: None,
@@ -25811,6 +25819,7 @@ async fn handle_start_self_inspection_audit(
         job_id,
         status: taskflow_proto::SelfInspectionAuditJobStatus::Running,
         phase: "STARTING".into(),
+        resolved_agent_profile: Some(resolved_profile_id),
     })
 }
 
@@ -26119,26 +26128,60 @@ async fn run_self_inspection_audit_sidecar(
                 && rec.phase != "CANCELLING"
                 && rec.phase != "YIELDING_TO_USER_WORK"
             {
-                rec.phase = "INSPECTING".into();
+                rec.phase = "EXPLORING".into();
             }
         }
         let audits_col = audits.clone();
         let job_col = job_id.clone();
+        let redactor_col = redactor.clone();
         let collector = tokio::spawn(async move {
             let mut chunks = String::new();
+            let mut marked_synthesizing = false;
             while let Some(ev) = event_rx.recv().await {
                 match ev.kind {
                     SessionUpdateKind::AgentMessageChunk => {
-                        if let Some(txt) = extract_acp_update_text(&ev.payload)
-                            && chunks.len() < MAX_SELF_INSPECTION_AUDIT_OUTPUT_BYTES
-                        {
-                            chunks.push_str(&txt);
+                        if let Some(txt) = extract_acp_update_text(&ev.payload) {
+                            if chunks.len() < MAX_SELF_INSPECTION_AUDIT_OUTPUT_BYTES {
+                                chunks.push_str(&txt);
+                            }
+                            if !marked_synthesizing && !txt.trim().is_empty() {
+                                let mut guard = audits_col.lock().await;
+                                if let Some(rec) = guard.get_mut(&job_col)
+                                    && rec.status
+                                        == taskflow_proto::SelfInspectionAuditJobStatus::Running
+                                    && (rec.tool_calls_count > 0 || chunks.len() >= 128)
+                                    && !matches!(
+                                        rec.phase.as_str(),
+                                        "WRAPPING_UP" | "CANCELLING" | "YIELDING_TO_USER_WORK"
+                                    )
+                                {
+                                    rec.phase = "SYNTHESIZING".into();
+                                    marked_synthesizing = true;
+                                }
+                            }
                         }
                     }
                     SessionUpdateKind::ToolCall => {
+                        let raw_title = ev
+                            .payload
+                            .get("title")
+                            .or_else(|| ev.payload.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool");
+                        let safe_step = redactor_col.redact_str(raw_title);
+                        let clipped: String = safe_step.chars().take(120).collect();
                         let mut guard = audits_col.lock().await;
-                        if let Some(rec) = guard.get_mut(&job_col) {
+                        if let Some(rec) = guard.get_mut(&job_col)
+                            && rec.status == taskflow_proto::SelfInspectionAuditJobStatus::Running
+                        {
+                            if rec.phase == "STARTING" {
+                                rec.phase = "EXPLORING".into();
+                            }
                             rec.tool_calls_count = rec.tool_calls_count.saturating_add(1);
+                            if rec.recent_steps.len() >= MAX_SELF_INSPECTION_AUDIT_STEPS {
+                                rec.recent_steps.pop_front();
+                            }
+                            rec.recent_steps.push_back(clipped);
                         }
                     }
                     _ => {}
@@ -48716,6 +48759,10 @@ for line in sys.stdin:
                 status: taskflow_proto::SelfInspectionAuditJobStatus::Running,
                 phase: "INSPECTING".into(),
                 tool_calls_count: 1,
+                recent_steps: std::collections::VecDeque::from(vec![
+                    "read self_inspection.rs".into(),
+                ]),
+                resolved_agent_profile: Some("agy".into()),
                 inspected_git_head_sha: head2,
                 is_dirty: dirty2,
                 raw_output_redacted: None,
@@ -48735,6 +48782,34 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(st.phase, "YIELDING_TO_USER_WORK");
         assert_eq!(st.is_dirty, Some(true));
+        assert_eq!(st.resolved_agent_profile.as_deref(), Some("agy"));
+        assert_eq!(st.recent_steps, vec!["read self_inspection.rs"]);
+    }
+
+    #[tokio::test]
+    async fn self_inspection_audit_recent_steps_redacts_and_caps() {
+        let secret = "sk-si-step-secret-99999";
+        let redactor = Arc::new(
+            super::SecretRedactor::default().with_extra_secret(Some(secret), "[REDACTED:test]"),
+        );
+        let mut steps = std::collections::VecDeque::new();
+        for i in 0..12 {
+            let raw = if i == 11 {
+                format!("read file token={secret}")
+            } else {
+                format!("step-{i}")
+            };
+            let clipped: String = redactor.redact_str(&raw).chars().take(120).collect();
+            if steps.len() >= super::MAX_SELF_INSPECTION_AUDIT_STEPS {
+                steps.pop_front();
+            }
+            steps.push_back(clipped);
+        }
+        assert_eq!(steps.len(), super::MAX_SELF_INSPECTION_AUDIT_STEPS);
+        assert_eq!(steps.front().map(String::as_str), Some("step-4"));
+        let last = steps.back().unwrap();
+        assert!(!last.contains(secret));
+        assert!(last.contains("[REDACTED:test]"));
     }
 
     #[tokio::test]

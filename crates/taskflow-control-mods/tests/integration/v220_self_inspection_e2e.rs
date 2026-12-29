@@ -593,6 +593,29 @@ async fn v220_self_inspection_phase1_e2e() {
         .unwrap();
     assert_eq!(draft_resp["source"], "SELF_INSPECTION");
     assert_eq!(draft_resp["status"], "TRIAGED");
+    assert_eq!(draft_resp["triage_provider"], "SELF_INSPECTION");
+    let created_draft_id = draft_resp["draft_id"].as_str().unwrap();
+    let draft_detail: Value = client
+        .get(format!("{base_url}/api/v1/drafts/{created_draft_id}"))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(draft_detail["triage_provider"], "SELF_INSPECTION");
+    let bad_triage_status = client
+        .put(format!("{base_url}/api/v1/drafts/triage-settings"))
+        .header("Authorization", &auth)
+        .json(&json!({ "mode": "SELF_INSPECTION" }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(bad_triage_status.as_u16(), 400);
     let dup_draft_status = client
         .post(format!(
             "{base_url}/api/v1/self-inspection/findings/{fp_draft}/create-draft"

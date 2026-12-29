@@ -4095,7 +4095,7 @@ pub(crate) async fn execute_draft_triage_with_context(
         let mut l1 = run_l1_rules_triage(&draft, &workspaces, workspace_hint);
         l1.matched_catalog_rev = Some(catalog_rev);
         let mut final_update = match settings.mode {
-            DraftTriageMode::RulesOnly => l1,
+            DraftTriageMode::RulesOnly | DraftTriageMode::SelfInspection => l1,
             DraftTriageMode::LlmApi => {
                 let extra_secrets = collect_catalog_redaction_secrets(repo, &workspaces).await;
                 let shared_links =
@@ -4536,6 +4536,9 @@ pub async fn test_triage_settings(
         None => saved,
     };
     match settings.mode {
+        DraftTriageMode::SelfInspection => Err(TaskFlowError::InvalidRequest(
+            "SELF_INSPECTION cannot be configured as draft triage engine mode".into(),
+        )),
         DraftTriageMode::RulesOnly => Ok(TestDraftTriageSettingsResponse {
             ok: true,
             mode: DraftTriageMode::RulesOnly,

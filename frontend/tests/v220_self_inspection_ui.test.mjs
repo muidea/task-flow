@@ -973,3 +973,319 @@ test('v2.20 Batch 1+2 UX: trigger directive, cancel button, quick-nav targets, b
   assert.deepEqual(calls.find(c => c[0] === 'open-draft'), ['open-draft', 'DRF-1']);
   assert.deepEqual(calls.find(c => c[0] === 'open-todo'), ['open-todo']);
 });
+
+test('v2.20.1 P0+P1+P2: live progress banner, polling lifecycle, settings preservation, budget badge, and attribution', async () => {
+  assert.ok(indexHtml.includes('id="si-modal-live-banner"'));
+  assert.ok(draftsSrc.includes("SELF_INSPECTION: '平台自检 (SELF_INSPECTION)'"));
+  assert.equal(/\son(click|change|input|submit|keydown)\s*=/i.test(indexHtml), false);
+
+  const start = appSrc.indexOf('const SI_DIM_LABELS = {');
+  const end = appSrc.indexOf("document.addEventListener('submit', async e => {", start);
+  assert.ok(start > 0 && end > start);
+  const snippet = appSrc.slice(start, end);
+
+  const domById = new Map();
+  const makeEl = (id, props = {}) => {
+    const cls = new Set(['hidden']);
+    const el = {
+      id,
+      value: 'FORCE',
+      textContent: '',
+      innerHTML: '',
+      outerHTML: '',
+      disabled: false,
+      scrollTop: 0,
+      classList: {
+        add: (...c) => c.forEach(x => cls.add(x)),
+        remove: (...c) => c.forEach(x => cls.delete(x)),
+        contains: c => cls.has(c),
+      },
+      querySelectorAll: () => [],
+      ...props,
+    };
+    domById.set(id, el);
+    return el;
+  };
+  const bannerEl = makeEl('si-modal-live-banner');
+  makeEl('si-modal-stage2-badge');
+  makeEl('si-trigger-btn');
+  const trigSel = makeEl('si-trigger-stage2-select', { value: 'FORCE' });
+  makeEl('si-cancel-btn');
+  makeEl('si-modal-health-badge');
+  const bodyEl = makeEl('si-modal-body');
+  makeEl('si-modal-error');
+  makeEl('si-modal-tabs');
+  const ovCard = makeEl('overview-self-inspection-card');
+
+  const toasts = [];
+  let scheduledTimers = [];
+  let clearedTimers = [];
+  let nextTimerId = 1;
+  let summaryStep = 0;
+  let runFetches = 0;
+  const listeners = {};
+  let closeCalls = 0;
+
+  const liveSummary = {
+    is_running: true,
+    active_run_id: 'SIR-LIVE',
+    health_score: 64,
+    stage2_mode: 'READONLY_ACP_ON_SELF_WS',
+    open_findings_total: 2,
+    open_by_dimension: { exec_runtime: 1, governance: 1, knowledge: 0, platform_code: 0 },
+    latest_run: {
+      run_id: 'SIR-LIVE',
+      inspected_workspace_count: 5,
+      active_turns_count: 109,
+      stage1_health_score: 64,
+      stage2_status: 'RUNNING',
+      status: 'RUNNING_STAGE2',
+    },
+    live_progress: {
+      run_id: 'SIR-LIVE',
+      stage: 'STAGE2_EXPLORING',
+      detail: '正在只读检索平台源码并交叉比对根因...',
+      started_at: new Date(Date.now() - 134_000).toISOString(),
+      stage_started_at: new Date(Date.now() - 120_000).toISOString(),
+      elapsed_ms: 134_000,
+      timeout_secs: 300,
+      stage1_findings_count: 2,
+      stage2_candidate_count: 8,
+      tool_calls_count: 14,
+      recent_steps: ['read self_inspection.rs', 'grep stage2_skipped_budget'],
+      last_heartbeat_at: new Date().toISOString(),
+      agent_profile: 'agy',
+      model_id: 'm1',
+      stage2_mode: 'READONLY_ACP_ON_SELF_WS',
+    },
+  };
+  const finishedSummary = {
+    ...liveSummary,
+    is_running: false,
+    active_run_id: null,
+    live_progress: null,
+    latest_run: {
+      run_id: 'SIR-LIVE',
+      inspected_workspace_count: 5,
+      active_turns_count: 109,
+      stage1_health_score: 68,
+      stage2_status: 'COMPLETED',
+      status: 'COMPLETED',
+    },
+  };
+
+  const sandbox = {
+    state: {
+      activeTab: 'overview',
+      allWorkspaces: [],
+      nodes: [],
+      resources: [],
+      selfInspectionSummary: liveSummary,
+      selfInspection: {
+        open: true,
+        tab: 'findings',
+        dimFilter: 'all',
+        statusFilter: 'open',
+        classFilter: 'all',
+        loading: false,
+        triggering: false,
+        cancelling: false,
+        saving: false,
+        error: null,
+        runs: [],
+        selectedRun: {
+          run_id: 'SIR-HIST',
+          trigger_kind: 'SCHEDULED',
+          active_turns_count: 10,
+          duration_ms: 240000,
+          stage1_health_score: 64,
+          stage2_status: 'DEFERRED_BUSY',
+          stage2_summary: null,
+          auto_actions: [{ action: 'DRAFT_CREATED', draft_id: 'DRF-THIS' }],
+          findings: [
+            {
+              finding_fingerprint: 'fp-this',
+              dimension: 'PLATFORM_CODE',
+              code: 'CODE_A',
+              severity: 'P1',
+              title: 'This run draft',
+              summary: 's',
+              affected_workspace_ids: ['WS-1'],
+              occurrences: 1,
+              status: 'DRAFT_CREATED',
+              linked_draft_id: 'DRF-THIS',
+              evidence: {},
+            },
+            {
+              finding_fingerprint: 'fp-other',
+              dimension: 'GOVERNANCE',
+              code: 'GOV_B',
+              severity: 'P2',
+              title: 'Budget skipped + other run draft',
+              summary: 's',
+              affected_workspace_ids: ['WS-1'],
+              occurrences: 1,
+              status: 'OPEN',
+              linked_draft_id: 'DRF-OTHER',
+              evidence: { stage2_skipped_budget: true },
+            },
+          ],
+        },
+        settings: { enabled: true },
+        loadSeq: 0,
+        stepsExpanded: false,
+        livePollTimer: null,
+        liveElapsedTimer: null,
+        livePollSeq: 0,
+        livePollInFlight: false,
+        lastSummaryFetchedAt: Date.now(),
+        liveRunStage1HydratedId: null,
+        wasRunning: false,
+        actionInFlight: new Set(),
+      },
+    },
+    api: {
+      triggerSelfInspectionRun: async () => ({ run_id: 'SIR-LIVE', status: 'RUNNING_STAGE1' }),
+      getSelfInspectionRun: async id => {
+        runFetches++;
+        return {
+          ...sandbox.state.selfInspection.selectedRun,
+          run_id: id,
+          status: 'RUNNING_STAGE2',
+        };
+      },
+      getSelfInspectionSummary: async () => {
+        summaryStep++;
+        return summaryStep >= 3 ? finishedSummary : liveSummary;
+      },
+      listSelfInspectionRuns: async () => ({ runs: [finishedSummary.latest_run] }),
+      getSelfInspectionSettings: async () => ({ enabled: true }),
+    },
+    document: {
+      getElementById: id => domById.get(id) || null,
+      querySelectorAll: () => [],
+      addEventListener: (ev, fn) => {
+        listeners[ev] = fn;
+      },
+    },
+    setModalBusyUi: () => {},
+    openModal: () => {},
+    closeModal: () => {
+      closeCalls++;
+      sandbox.resetSelfInspectionModalState();
+    },
+    renderOverview: () => {},
+    toast: (msg, isErr) => toasts.push({ msg, isErr }),
+    esc: s =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;'),
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++;
+      scheduledTimers.push({ id, fn, ms, type: 'timeout' });
+      return id;
+    },
+    clearTimeout: id => {
+      clearedTimers.push(id);
+    },
+    setInterval: (fn, ms) => {
+      const id = nextTimerId++;
+      scheduledTimers.push({ id, fn, ms, type: 'interval' });
+      return id;
+    },
+    clearInterval: id => {
+      clearedTimers.push(id);
+    },
+    Date,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(snippet, sandbox);
+
+  // 1. Live banner + overview card + findings badges (DEFERRED_BUSY, budget skip, attribution).
+  sandbox.renderSelfInspectionModal();
+  assert.equal(bannerEl.classList.contains('hidden'), false);
+  assert.equal(trigSel.disabled, true);
+  assert.ok(bannerEl.innerHTML.includes('① Stage 1 增量聚合'));
+  assert.ok(bannerEl.innerHTML.includes('已运行 02:14 / 超时上限 05:00'));
+  assert.ok(bannerEl.innerHTML.includes('已执行 14 次只读工具'));
+  assert.ok(bannerEl.innerHTML.includes('查看实时步骤 (2)'));
+  assert.ok(bannerEl.innerHTML.includes('后台继续'));
+  assert.ok(!bannerEl.innerHTML.includes('read self_inspection.rs'));
+
+  // Toggle live steps expands recent_steps without overwriting #si-modal-body.
+  const prevBody = bodyEl.innerHTML;
+  await listeners.click({
+    target: { closest: () => ({ getAttribute: k => (k === 'data-si-action' ? 'toggle-live-steps' : null) }) },
+  });
+  assert.ok(bannerEl.innerHTML.includes('read self_inspection.rs'));
+  assert.ok(bannerEl.innerHTML.includes('收起步骤'));
+  assert.equal(bodyEl.innerHTML, prevBody);
+
+  // Findings badges.
+  assert.ok(prevBody.includes('Stage 2 深度诊断因目标工作区繁忙已顺延等待空闲窗口'));
+  assert.ok(prevBody.includes('超出 Top-8 核验预算'));
+  assert.ok(prevBody.includes('本轮创建草案: DRF-THIS'));
+  assert.ok(prevBody.includes('关联草案(他轮/手动): DRF-OTHER'));
+
+  // Overview card shows live indicator & CTA.
+  const ovHtml = sandbox.renderOverviewSelfInspectionCardHtml();
+  assert.ok(ovHtml.includes('Stage 2 只读源码核验'));
+  assert.ok(ovHtml.includes('14 次工具'));
+  assert.ok(ovHtml.includes('查看进度'));
+
+  // 2. Trigger FORCE emits long-running toast and starts 2s live poll instead of abandoning after 3s.
+  sandbox.state.selfInspectionSummary = { is_running: false, health_score: 64 };
+  await sandbox.handleSelfInspectionTriggerNow(true);
+  assert.ok(toasts.some(t => t.msg.includes('2–5 分钟')));
+  assert.ok(scheduledTimers.some(t => t.type === 'timeout' && t.ms === 2000));
+
+  // 3. Running poll transitions to terminal on summaryStep >= 3 while user is editing settings:
+  //    preserves settings DOM (does NOT overwrite bodyEl.innerHTML), stops timers, and emits terminal toast.
+  sandbox.state.selfInspection.tab = 'settings';
+  bodyEl.innerHTML = '<form id="unsaved-settings">user edits</form>';
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+  const pollEntry = scheduledTimers.findLast(t => t.type === 'timeout' && t.ms === 2000);
+  assert.ok(pollEntry, 'must schedule 2000ms poll timer');
+  pollEntry.fn();
+  await flushMicrotasks();
+  assert.equal(sandbox.state.selfInspectionSummary.is_running, false);
+  assert.equal(sandbox.state.selfInspection.wasRunning, false);
+  assert.equal(bodyEl.innerHTML, '<form id="unsaved-settings">user edits</form>');
+  assert.ok(toasts.some(t => t.msg.includes('SIR-LIVE 已完成') && t.msg.includes('健康分 68')));
+  assert.ok(runFetches >= 1);
+
+  // 4. Continue in background keeps polling if still running.
+  sandbox.state.selfInspectionSummary = liveSummary;
+  sandbox.state.selfInspection.open = true;
+  sandbox.syncSelfInspectionLivePollingFromSummary(liveSummary, false);
+  await listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: k => (k === 'data-si-action' ? 'continue-in-background' : null),
+      }),
+    },
+  });
+  assert.equal(closeCalls, 1);
+  assert.ok(ovCard.outerHTML.includes('Stage 2 只读源码核验'));
+  assert.ok(toasts.some(t => t.msg.includes('后台运行')));
+  assert.ok(sandbox.state.selfInspection.livePollTimer !== null);
+
+  // 5. External refreshData finish transition (notifyOnFinish: true) stops timers, emits toast, and refreshes health badge.
+  toasts.length = 0;
+  sandbox.state.selfInspection.open = true;
+  sandbox.state.selfInspection.tab = 'settings';
+  sandbox.state.selfInspection.wasRunning = true;
+  const extFinished = { ...finishedSummary, health_score: 79 };
+  sandbox.state.selfInspectionSummary = extFinished;
+  sandbox.syncSelfInspectionLivePollingFromSummary(extFinished, true, { notifyOnFinish: true });
+  await flushMicrotasks();
+  assert.equal(sandbox.state.selfInspection.wasRunning, false);
+  assert.equal(sandbox.state.selfInspection.livePollTimer, null);
+  assert.ok(toasts.some(t => t.msg.includes('SIR-LIVE 已完成')));
+  assert.ok(domById.get('si-modal-health-badge').textContent.includes('79'));
+  sandbox.stopSiLiveTimers();
+});

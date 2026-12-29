@@ -767,6 +767,14 @@ const state = {
     selectedRun: null,
     settings: null,
     loadSeq: 0,
+    stepsExpanded: false,
+    livePollTimer: null,
+    liveElapsedTimer: null,
+    livePollSeq: 0,
+    livePollInFlight: false,
+    lastSummaryFetchedAt: 0,
+    liveRunStage1HydratedId: null,
+    wasRunning: false,
     actionInFlight: new Set(),
   },
   wsExport: {
@@ -6150,7 +6158,15 @@ async function refreshData(opts = {}) {
           state.sharedKnowledgePacksLoaded = true;
         }
         if (siSummary && typeof siSummary === 'object') {
+          const prevSiRunning = Boolean(
+            state.selfInspection?.wasRunning || state.selfInspectionSummary?.is_running
+          );
           state.selfInspectionSummary = siSummary;
+          if (typeof syncSelfInspectionLivePollingFromSummary === 'function') {
+            syncSelfInspectionLivePollingFromSummary(siSummary, prevSiRunning, {
+              notifyOnFinish: true,
+            });
+          }
         }
         if (
           fedConfig &&
@@ -6699,6 +6715,12 @@ function renderOverview() {
       </div>
       ${renderOverviewSelfInspectionCardHtml()}
     `;
+  }
+  if (
+    state.selfInspectionSummary?.is_running &&
+    typeof ensureSiElapsedTimer === 'function'
+  ) {
+    ensureSiElapsedTimer();
   }
 
   renderCharts(ov);
@@ -49399,19 +49421,499 @@ function getSiHealthBadgeMeta(score) {
   return { text: `告警 ${n}`, cls: 'bg-rose-50 text-rose-700 border-rose-200' };
 }
 
+const SI_LIVE_STAGE_META = {
+  STAGE1_AGGREGATING: {
+    step: 1,
+    label: 'Stage 1 增量聚合',
+    desc: '正在增量聚合工作区轮次遥测与四维规则...',
+    tone: 'indigo',
+  },
+  STAGE2_STARTING: {
+    step: 2,
+    label: 'Stage 2 启动只读沙箱',
+    desc: '正在只读沙箱中启动 ACP 源码核验...',
+    tone: 'indigo',
+  },
+  STAGE2_EXPLORING: {
+    step: 2,
+    label: 'Stage 2 只读源码核验',
+    desc: '正在只读检索平台源码并交叉比对根因...',
+    tone: 'indigo',
+  },
+  STAGE2_SYNTHESIZING: {
+    step: 2,
+    label: 'Stage 2 汇总诊断结论',
+    desc: '正在汇总诊断结论并生成结构化报告...',
+    tone: 'indigo',
+  },
+  STAGE2_VERIFYING_REFS: {
+    step: 3,
+    label: '物理核验引用路径',
+    desc: '正在核验报告引用的源码路径是否存在...',
+    tone: 'sky',
+  },
+  APPLYING_AUTO_ACTIONS: {
+    step: 4,
+    label: '评估自动动作与落库',
+    desc: '正在评估自动创建草案/待办门禁并落库...',
+    tone: 'emerald',
+  },
+  CANCELLING: {
+    step: 2,
+    label: '正在取消巡检',
+    desc: '正在取消巡检并终止只读任务...',
+    tone: 'rose',
+  },
+  YIELDING: {
+    step: 2,
+    label: '抢占让渡给业务任务',
+    desc: '检测到业务任务，正在抢占让渡 Stage 2...',
+    tone: 'amber',
+  },
+};
+
+function getSiLiveStageMeta(stage) {
+  const key = String(stage || 'STAGE1_AGGREGATING').toUpperCase();
+  return (
+    SI_LIVE_STAGE_META[key] || {
+      step: 2,
+      label: key || '巡检执行中',
+      desc: '正在执行平台自检任务...',
+      tone: 'indigo',
+    }
+  );
+}
+
+function formatSiElapsedSec(ms) {
+  const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function computeSiLiveElapsedMs(lp) {
+  if (!lp) return 0;
+  const base = Number(lp.elapsed_ms);
+  const fetchedAt = Number(state.selfInspection?.lastSummaryFetchedAt || 0);
+  if (Number.isFinite(base) && base >= 0) {
+    const delta = fetchedAt > 0 ? Math.max(0, Date.now() - fetchedAt) : 0;
+    return base + delta;
+  }
+  const startedMs = lp.started_at ? Date.parse(lp.started_at) : NaN;
+  if (Number.isFinite(startedMs)) {
+    return Math.max(0, Date.now() - startedMs);
+  }
+  return 0;
+}
+
+function computeSiHeartbeatText(lp) {
+  if (!lp?.last_heartbeat_at) return '';
+  const hbMs = Date.parse(lp.last_heartbeat_at);
+  if (!Number.isFinite(hbMs)) return '';
+  const ageSec = Math.max(0, Math.floor((Date.now() - hbMs) / 1000));
+  if (ageSec > 15) {
+    return `最后心跳 ${ageSec}s 前（等待模型响应中，尚未超时）`;
+  }
+  return `最后心跳 ${ageSec}s 前`;
+}
+
+function formatSiTerminalToast(summary) {
+  const latest = summary?.latest_run;
+  if (!latest) return '平台自检已结束';
+  const id = latest.run_id || '';
+  const score =
+    latest.stage1_health_score !== undefined && latest.stage1_health_score !== null
+      ? `健康分 ${latest.stage1_health_score}`
+      : '';
+  const s2Label = SI_STAGE2_LABELS[latest.stage2_status] || latest.stage2_status || '';
+  if (latest.status === 'CANCELLED') {
+    return { msg: `平台自检 ${id} 已取消`, isErr: false };
+  }
+  if (latest.status === 'FAILED') {
+    return { msg: `平台自检 ${id} 执行失败，请打开详情查看原因`, isErr: true };
+  }
+  if (latest.status === 'PARTIAL_STAGE1_ONLY') {
+    if (latest.stage2_status === 'DEFERRED_BUSY') {
+      return {
+        msg: `平台自检 ${id} Stage 1 已完成（${score}），Stage 2 因工作区繁忙已顺延等待空闲窗口`,
+        isErr: false,
+      };
+    }
+    if (latest.stage2_status === 'YIELDED_TO_USER_WORK') {
+      return {
+        msg: `平台自检 ${id} Stage 1 已完成（${score}），Stage 2 已让渡给业务任务`,
+        isErr: false,
+      };
+    }
+    return {
+      msg: `平台自检 ${id} 仅完成 Stage 1（${score} · Stage 2 ${s2Label}）`,
+      isErr: false,
+    };
+  }
+  return {
+    msg: `平台自检 ${id} 已完成：${score}${s2Label ? ` · Stage 2 ${s2Label}` : ''}`,
+    isErr: false,
+  };
+}
+
+function renderSiLiveProgressBannerHtml(summary) {
+  const lp = summary?.live_progress;
+  if (!summary?.is_running && !lp) return '';
+  const stageMeta = getSiLiveStageMeta(lp?.stage);
+  const currentStep = stageMeta.step || 1;
+  const elapsedMs = computeSiLiveElapsedMs(lp);
+  const elapsedText = formatSiElapsedSec(elapsedMs);
+  const timeoutSec = Number(lp?.timeout_secs || 0);
+  const elapsedLabel =
+    timeoutSec > 0
+      ? `已运行 ${elapsedText} / 超时上限 ${formatSiElapsedSec(timeoutSec * 1000)}`
+      : `已运行 ${elapsedText}`;
+  const hbText = computeSiHeartbeatText(lp);
+  const toolCount = Number(lp?.tool_calls_count || 0);
+  const steps = Array.isArray(lp?.recent_steps) ? lp.recent_steps : [];
+  const expanded = Boolean(state.selfInspection?.stepsExpanded);
+  const toneWrap =
+    stageMeta.tone === 'rose'
+      ? 'text-rose-900'
+      : stageMeta.tone === 'amber'
+        ? 'text-amber-900'
+        : 'text-indigo-950';
+  const dotCls =
+    stageMeta.tone === 'rose'
+      ? 'bg-rose-500'
+      : stageMeta.tone === 'amber'
+        ? 'bg-amber-500'
+        : 'bg-indigo-600';
+  const stepDefs = [
+    [1, '① Stage 1 增量聚合'],
+    [2, '② Stage 2 只读核验'],
+    [3, '③ 引用路径核验'],
+    [4, '④ 自动动作落库'],
+  ];
+  const stepperHtml = stepDefs
+    .map(([idx, label]) => {
+      let cls = 'border-slate-200 bg-white/70 text-slate-400';
+      let prefix = '';
+      if (idx < currentStep) {
+        cls = 'border-emerald-200 bg-emerald-50 text-emerald-700 font-medium';
+        prefix = '✓ ';
+      } else if (idx === currentStep) {
+        cls =
+          stageMeta.tone === 'rose'
+            ? 'border-rose-300 bg-rose-100 text-rose-800 font-semibold'
+            : stageMeta.tone === 'amber'
+              ? 'border-amber-300 bg-amber-100 text-amber-800 font-semibold'
+              : 'border-indigo-300 bg-indigo-100 text-indigo-800 font-semibold';
+      }
+      return `<span class="px-2 py-0.5 rounded-full border text-[10px] ${cls}">${prefix}${esc(label)}</span>`;
+    })
+    .join('');
+  const metaParts = [
+    `<span id="si-live-elapsed-text" class="badge-mono font-medium">${esc(elapsedLabel)}</span>`,
+  ];
+  if (toolCount > 0 || currentStep >= 2) {
+    metaParts.push(`<span>已执行 ${esc(toolCount)} 次只读工具</span>`);
+  }
+  if (lp?.stage2_candidate_count > 0) {
+    metaParts.push(`<span>核验候选 ${esc(lp.stage2_candidate_count)} 项</span>`);
+  }
+  if (lp?.agent_profile) {
+    const pm = [lp.agent_profile, lp.model_id].filter(Boolean).join('/');
+    metaParts.push(`<span class="badge-mono">${esc(pm)}</span>`);
+  }
+  if (hbText) {
+    metaParts.push(`<span id="si-live-heartbeat-text" class="text-slate-600">${esc(hbText)}</span>`);
+  }
+  const stepsDrawerHtml =
+    expanded && steps.length
+      ? `<div class="mt-2 pt-2 border-t border-indigo-200/70 space-y-1 text-[10.5px] font-mono text-slate-700">${steps.map((st, i) => `<div class="truncate" title="${esc(st)}">${esc(i + 1)}. ${esc(st)}</div>`).join('')}</div>`
+      : '';
+  return `
+    <div class="space-y-1.5 ${toneWrap}">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="inline-block w-2 h-2 rounded-full ${dotCls} animate-pulse shrink-0"></span>
+          <span class="font-semibold truncate">${esc(stageMeta.label)} · ${esc(lp?.detail || stageMeta.desc)}</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+          ${steps.length ? `<button type="button" data-si-action="toggle-live-steps" class="px-2 py-0.5 rounded border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-700 text-[10.5px] font-medium">${expanded ? '收起步骤' : `查看实时步骤 (${esc(steps.length)})`}</button>` : ''}
+          <button type="button" data-si-action="continue-in-background" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-[10.5px] font-medium">后台继续</button>
+        </div>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5">${stepperHtml}</div>
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10.5px]">${metaParts.join('')}</div>
+      ${stepsDrawerHtml}
+    </div>
+  `;
+}
+
+function patchSiOverviewCardInPlace() {
+  if (state.activeTab !== 'overview') return;
+  const card = document.getElementById('overview-self-inspection-card');
+  if (card && typeof card.outerHTML === 'string') {
+    card.outerHTML = renderOverviewSelfInspectionCardHtml();
+  }
+}
+
+function patchSiModalHeaderAndBanner() {
+  const si = state.selfInspection;
+  const s = state.selfInspectionSummary;
+  const badgeEl = document.getElementById('si-modal-health-badge');
+  if (badgeEl) {
+    const m = getSiHealthBadgeMeta(s?.health_score ?? null);
+    badgeEl.className = `px-2 py-0.5 rounded-full border text-[11px] font-semibold ${m.cls}`;
+    badgeEl.textContent = m.text;
+  }
+  const s2El = document.getElementById('si-modal-stage2-badge');
+  if (s2El) {
+    if (s?.is_running) {
+      const meta = getSiLiveStageMeta(s?.live_progress?.stage);
+      s2El.textContent = `进行中 · ${meta.label}`;
+    } else if (s?.pending_stage2_run_id) {
+      s2El.textContent = `Stage 2: 待空闲补跑 (${s.pending_stage2_run_id})`;
+    } else {
+      const modeText = s?.stage2_mode || 'OFF';
+      const readyText = s?.stage2_idle_reason ? ` · ${s.stage2_idle_reason}` : '';
+      s2El.textContent = `Stage 2: ${modeText}${readyText}`;
+    }
+  }
+  const trigBtn = document.getElementById('si-trigger-btn');
+  if (trigBtn) {
+    const busy = Boolean(si.triggering || s?.is_running);
+    trigBtn.disabled = busy;
+    trigBtn.textContent = busy ? '巡检中...' : '立即自检';
+  }
+  const trigSel = document.getElementById('si-trigger-stage2-select');
+  if (trigSel) {
+    trigSel.disabled = Boolean(si.triggering || s?.is_running);
+  }
+  const cancelBtn = document.getElementById('si-cancel-btn');
+  if (cancelBtn) {
+    const canCancel = Boolean(s?.is_running || s?.pending_stage2_run_id);
+    if (canCancel) cancelBtn.classList.remove('hidden');
+    else cancelBtn.classList.add('hidden');
+    cancelBtn.disabled = Boolean(si.cancelling);
+    cancelBtn.textContent = si.cancelling ? '取消中...' : '取消巡检';
+  }
+  const bannerEl = document.getElementById('si-modal-live-banner');
+  if (bannerEl) {
+    if (s?.is_running) {
+      bannerEl.innerHTML = renderSiLiveProgressBannerHtml(s);
+      bannerEl.classList.remove('hidden');
+    } else {
+      bannerEl.innerHTML = '';
+      bannerEl.classList.add('hidden');
+    }
+  }
+}
+
+function patchSiLiveBannerOnly() {
+  if (state.selfInspection?.open) {
+    patchSiModalHeaderAndBanner();
+  }
+  patchSiOverviewCardInPlace();
+}
+
+function tickSiLiveElapsedDom() {
+  const s = state.selfInspectionSummary;
+  if (!s?.is_running || !s?.live_progress) return;
+  const lp = s.live_progress;
+  const elapsedText = formatSiElapsedSec(computeSiLiveElapsedMs(lp));
+  const timeoutSec = Number(lp.timeout_secs || 0);
+  const fullLabel =
+    timeoutSec > 0
+      ? `已运行 ${elapsedText} / 超时上限 ${formatSiElapsedSec(timeoutSec * 1000)}`
+      : `已运行 ${elapsedText}`;
+  const el = document.getElementById('si-live-elapsed-text');
+  if (el) el.textContent = fullLabel;
+  const hbEl = document.getElementById('si-live-heartbeat-text');
+  if (hbEl) hbEl.textContent = computeSiHeartbeatText(lp);
+  const ovEl = document.getElementById('overview-si-live-elapsed');
+  if (ovEl) ovEl.textContent = elapsedText;
+}
+
+function stopSiLiveTimers(opts = {}) {
+  const si = state.selfInspection;
+  if (!si) return;
+  if (si.livePollTimer && typeof clearTimeout === 'function' && !opts.keepPoll) {
+    clearTimeout(si.livePollTimer);
+    si.livePollTimer = null;
+  }
+  if (!opts.keepPoll) {
+    si.livePollSeq = (si.livePollSeq || 0) + 1;
+    si.livePollInFlight = false;
+  }
+  if (si.liveElapsedTimer && typeof clearInterval === 'function' && !opts.keepElapsed) {
+    clearInterval(si.liveElapsedTimer);
+    si.liveElapsedTimer = null;
+  }
+}
+
+function ensureSiElapsedTimer() {
+  const si = state.selfInspection;
+  if (!si || typeof setInterval !== 'function') return;
+  if (!si.open && state.activeTab !== 'overview') {
+    if (si.liveElapsedTimer && typeof clearInterval === 'function') {
+      clearInterval(si.liveElapsedTimer);
+      si.liveElapsedTimer = null;
+    }
+    return;
+  }
+  if (si.liveElapsedTimer) return;
+  si.liveElapsedTimer = setInterval(() => {
+    if (!state.selfInspectionSummary?.is_running) {
+      stopSiLiveTimers({ keepPoll: true });
+      return;
+    }
+    tickSiLiveElapsedDom();
+  }, 1000);
+}
+
+function scheduleNextSiLivePoll(seq) {
+  const si = state.selfInspection;
+  if (!si || typeof setTimeout !== 'function') return;
+  if (seq !== si.livePollSeq) return;
+  if (!state.selfInspectionSummary?.is_running) return;
+  const delayMs = si.open ? 2000 : 4000;
+  if (si.livePollTimer && typeof clearTimeout === 'function') {
+    clearTimeout(si.livePollTimer);
+  }
+  si.livePollTimer = setTimeout(() => {
+    si.livePollTimer = null;
+    pollSelfInspectionLiveOnce(seq);
+  }, delayMs);
+}
+
+async function pollSelfInspectionLiveOnce(seq) {
+  const si = state.selfInspection;
+  if (!si || seq !== si.livePollSeq || si.livePollInFlight) return;
+  if (typeof api === 'undefined' || typeof api.getSelfInspectionSummary !== 'function') return;
+  si.livePollInFlight = true;
+  try {
+    const prevRunning = Boolean(si.wasRunning || state.selfInspectionSummary?.is_running);
+    const summary = await api.getSelfInspectionSummary();
+    if (seq !== si.livePollSeq) return;
+    state.selfInspectionSummary = summary;
+    si.lastSummaryFetchedAt = Date.now();
+    if (summary?.is_running) {
+      si.wasRunning = true;
+      patchSiLiveBannerOnly();
+      const lp = summary.live_progress;
+      if (
+        si.open &&
+        !si.saving &&
+        si.tab === 'findings' &&
+        lp &&
+        Number(lp.stage1_findings_count || 0) > 0 &&
+        si.liveRunStage1HydratedId !== lp.run_id &&
+        typeof api.getSelfInspectionRun === 'function'
+      ) {
+        si.liveRunStage1HydratedId = lp.run_id;
+        const runDetail = await api.getSelfInspectionRun(lp.run_id).catch(() => null);
+        if (seq === si.livePollSeq && si.open && si.tab === 'findings' && runDetail) {
+          si.selectedRun = runDetail;
+          renderSelfInspectionModal();
+        }
+      }
+      scheduleNextSiLivePoll(seq);
+      return;
+    }
+    if (prevRunning) {
+      await handleSelfInspectionRunFinished(summary);
+    } else {
+      stopSiLiveTimers();
+    }
+  } catch {
+    if (seq === si.livePollSeq && state.selfInspectionSummary?.is_running) {
+      scheduleNextSiLivePoll(seq);
+    }
+  } finally {
+    if (seq === si.livePollSeq) {
+      si.livePollInFlight = false;
+    }
+  }
+}
+
+async function handleSelfInspectionRunFinished(summary) {
+  const si = state.selfInspection;
+  stopSiLiveTimers();
+  si.wasRunning = false;
+  si.liveRunStage1HydratedId = null;
+  if (typeof toast === 'function') {
+    const t = formatSiTerminalToast(summary);
+    if (typeof t === 'string') toast(t);
+    else toast(t.msg, t.isErr);
+  }
+  const latestRunId = summary?.latest_run?.run_id || null;
+  if (si.open && !si.saving) {
+    if (si.tab !== 'settings') {
+      await refreshSelfInspectionModalData({ preferRunId: latestRunId, selectLatest: true });
+    } else {
+      patchSiModalHeaderAndBanner();
+      if (typeof api.listSelfInspectionRuns === 'function') {
+        const runsResp = await api
+          .listSelfInspectionRuns({ limit: 30, offset: 0 })
+          .catch(() => null);
+        if (Array.isArray(runsResp?.runs)) {
+          si.runs = runsResp.runs;
+        }
+      }
+    }
+  }
+  patchSiOverviewCardInPlace();
+}
+
+function syncSelfInspectionLivePollingFromSummary(summary, prevRunning = false, opts = {}) {
+  const si = state.selfInspection;
+  if (!si || !summary || typeof summary !== 'object') return;
+  si.lastSummaryFetchedAt = Date.now();
+  if (summary.is_running) {
+    si.wasRunning = true;
+    ensureSiElapsedTimer();
+    patchSiLiveBannerOnly();
+    if (!si.livePollTimer && !si.livePollInFlight) {
+      const seq = (si.livePollSeq = (si.livePollSeq || 0) + 1);
+      scheduleNextSiLivePoll(seq);
+    }
+  } else if (prevRunning || si.wasRunning) {
+    if (opts?.notifyOnFinish) {
+      handleSelfInspectionRunFinished(summary);
+    } else {
+      si.wasRunning = false;
+      stopSiLiveTimers();
+      patchSiLiveBannerOnly();
+    }
+  } else {
+    stopSiLiveTimers();
+  }
+}
+
 function renderOverviewSelfInspectionCardHtml() {
   const s = state.selfInspectionSummary;
   const badge = getSiHealthBadgeMeta(s?.health_score ?? null);
   const latest = s?.latest_run || null;
   const dims = s?.open_by_dimension || { exec_runtime: 0, governance: 0, knowledge: 0, platform_code: 0 };
-  const s2Status = latest?.stage2_status
-    ? SI_STAGE2_LABELS[latest.stage2_status] || latest.stage2_status
-    : s?.stage2_mode === 'OFF'
-      ? '已关闭'
-      : s?.stage2_idle_ready
-        ? '空闲就绪'
-        : '待空闲窗口';
   const busy = Boolean(s?.is_running || state.selfInspection?.triggering);
+  const lp = s?.live_progress || null;
+  const s2Status = s?.is_running
+    ? getSiLiveStageMeta(lp?.stage).label
+    : latest?.stage2_status
+      ? SI_STAGE2_LABELS[latest.stage2_status] || latest.stage2_status
+      : s?.stage2_mode === 'OFF'
+        ? '已关闭'
+        : s?.stage2_idle_ready
+          ? '空闲就绪'
+          : '待空闲窗口';
+  const liveRowHtml =
+    s?.is_running && lp
+      ? `<div class="flex flex-wrap items-center gap-1.5 px-2 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-800 text-[10.5px]">
+           <span class="inline-block w-1.5 h-1.5 rounded-full bg-indigo-600 animate-pulse"></span>
+           <span class="font-semibold">${esc(getSiLiveStageMeta(lp.stage).label)}</span>
+           <span>·</span>
+           <span id="overview-si-live-elapsed" class="badge-mono">${esc(formatSiElapsedSec(computeSiLiveElapsedMs(lp)))}</span>
+           ${Number(lp.tool_calls_count || 0) > 0 ? `<span>· ${esc(lp.tool_calls_count)} 次工具</span>` : ''}
+         </div>`
+      : '';
   const subText = latest
     ? `活跃 ${latest.inspected_workspace_count ?? 0} 工作区 · ${latest.active_turns_count ?? 0} 轮 · 未关闭 ${s?.open_findings_total ?? 0}`
     : '尚无巡检记录，可点击立即自检';
@@ -49425,6 +49927,7 @@ function renderOverviewSelfInspectionCardHtml() {
           </div>
           <span class="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 text-slate-600 text-[10px]">${esc(s2Status)}</span>
         </div>
+        ${liveRowHtml}
         <div class="text-slate-500">${esc(subText)}</div>
         <div class="flex flex-wrap gap-1.5 text-[10.5px] text-slate-600">
           <span class="px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200">运行态 ${dims.exec_runtime ?? 0}</span>
@@ -49435,7 +49938,7 @@ function renderOverviewSelfInspectionCardHtml() {
       </div>
       <div class="flex flex-wrap items-center gap-2 pt-1">
         <button type="button" data-si-action="trigger-now" ${busy ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold">${busy ? '巡检中...' : '立即自检'}</button>
-        <button type="button" data-si-action="open-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium">查看详情与策略</button>
+        <button type="button" data-si-action="open-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium">${s?.is_running ? '查看进度' : '查看详情与策略'}</button>
       </div>
     </div>
   `;
@@ -49451,6 +49954,17 @@ function resetSelfInspectionModalState() {
   state.selfInspection.dimFilter = 'all';
   state.selfInspection.statusFilter = 'open';
   state.selfInspection.classFilter = 'all';
+  state.selfInspection.stepsExpanded = false;
+  if (!state.selfInspectionSummary?.is_running) {
+    stopSiLiveTimers();
+  } else if (state.activeTab !== 'overview') {
+    stopSiLiveTimers({ keepPoll: true });
+  }
+  const bannerEl = document.getElementById('si-modal-live-banner');
+  if (bannerEl) {
+    bannerEl.innerHTML = '';
+    bannerEl.classList.add('hidden');
+  }
   const errEl = document.getElementById('si-modal-error');
   if (errEl) {
     errEl.textContent = '';
@@ -49582,12 +50096,14 @@ async function refreshSelfInspectionModalData(opts = {}) {
   state.selfInspection.error = null;
   renderSelfInspectionModal();
   try {
+    const prevRunning = Boolean(state.selfInspection.wasRunning || state.selfInspectionSummary?.is_running);
     const [summary, runsResp, settings] = await Promise.all([
       api.getSelfInspectionSummary(),
       api.listSelfInspectionRuns({ limit: 30, offset: 0 }),
       api.getSelfInspectionSettings(),
     ]);
     state.selfInspectionSummary = summary;
+    syncSelfInspectionLivePollingFromSummary(summary, prevRunning);
     if (reqSeq !== state.selfInspection.loadSeq || !state.selfInspection.open) return;
     state.selfInspection.runs = Array.isArray(runsResp?.runs) ? runsResp.runs : [];
     state.selfInspection.settings = settings;
@@ -49601,6 +50117,15 @@ async function refreshSelfInspectionModalData(opts = {}) {
     const nextRun = targetRunId ? await api.getSelfInspectionRun(targetRunId) : null;
     if (reqSeq !== state.selfInspection.loadSeq || !state.selfInspection.open) return;
     state.selfInspection.selectedRun = nextRun;
+    if (
+      summary?.is_running &&
+      nextRun?.run_id &&
+      nextRun.run_id === summary?.active_run_id &&
+      Array.isArray(nextRun.findings) &&
+      nextRun.findings.length > 0
+    ) {
+      state.selfInspection.liveRunStage1HydratedId = nextRun.run_id;
+    }
   } catch (err) {
     if (reqSeq === state.selfInspection.loadSeq && state.selfInspection.open) {
       state.selfInspection.error = err?.message || '加载自检数据失败';
@@ -49616,33 +50141,7 @@ async function refreshSelfInspectionModalData(opts = {}) {
 
 function renderSelfInspectionModal() {
   const si = state.selfInspection;
-  const s = state.selfInspectionSummary;
-  const badgeEl = document.getElementById('si-modal-health-badge');
-  if (badgeEl) {
-    const m = getSiHealthBadgeMeta(s?.health_score ?? null);
-    badgeEl.className = `px-2 py-0.5 rounded-full border text-[11px] font-semibold ${m.cls}`;
-    badgeEl.textContent = m.text;
-  }
-  const s2El = document.getElementById('si-modal-stage2-badge');
-  if (s2El) {
-    const modeText = s?.stage2_mode || 'OFF';
-    const readyText = s?.stage2_idle_reason ? ` · ${s.stage2_idle_reason}` : '';
-    s2El.textContent = `Stage 2: ${modeText}${readyText}`;
-  }
-  const trigBtn = document.getElementById('si-trigger-btn');
-  if (trigBtn) {
-    const busy = Boolean(si.triggering || s?.is_running);
-    trigBtn.disabled = busy;
-    trigBtn.textContent = busy ? '巡检中...' : '立即自检';
-  }
-  const cancelBtn = document.getElementById('si-cancel-btn');
-  if (cancelBtn) {
-    const canCancel = Boolean(s?.is_running || s?.pending_stage2_run_id);
-    if (canCancel) cancelBtn.classList.remove('hidden');
-    else cancelBtn.classList.add('hidden');
-    cancelBtn.disabled = Boolean(si.cancelling);
-    cancelBtn.textContent = si.cancelling ? '取消中...' : '取消巡检';
-  }
+  patchSiModalHeaderAndBanner();
   const tabsWrap = document.getElementById('si-modal-tabs');
   if (tabsWrap) {
     tabsWrap.querySelectorAll('[data-si-tab]').forEach(btn => {
@@ -49757,9 +50256,31 @@ function renderSiFindingsTabHtml() {
          <span class="font-semibold text-slate-900">= ${esc(scoreBd.score ?? run.stage1_health_score)}</span>
        </div>`
     : '';
-  const autoActionsHtml =
-    Array.isArray(run.auto_actions) && run.auto_actions.length
-      ? `<div class="px-3 py-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px] space-y-0.5">${run.auto_actions.map(a => `<div>• ${esc(formatSiAutoActionLine(a))}</div>`).join('')}</div>`
+  const autoActionsList = Array.isArray(run.auto_actions) ? run.auto_actions : [];
+  const runCreatedDraftIds = new Set(
+    autoActionsList
+      .filter(a => String(a?.action || '').toUpperCase() === 'DRAFT_CREATED' && a?.draft_id)
+      .map(a => String(a.draft_id))
+  );
+  const runCreatedTodoIds = new Set(
+    autoActionsList
+      .filter(a => String(a?.action || '').toUpperCase() === 'TODO_CREATED' && a?.todo_id)
+      .map(a => String(a.todo_id))
+  );
+  const autoActionsHtml = autoActionsList.length
+    ? `<div class="px-3 py-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px] space-y-0.5">${autoActionsList.map(a => `<div>• ${esc(formatSiAutoActionLine(a))}</div>`).join('')}</div>`
+    : '';
+  const isViewingActiveRun = Boolean(
+    state.selfInspectionSummary?.is_running &&
+      state.selfInspectionSummary?.active_run_id &&
+      state.selfInspectionSummary.active_run_id === run.run_id
+  );
+  const preliminaryNoticeHtml = isViewingActiveRun
+    ? '<div class="px-3 py-2 rounded-lg border border-indigo-200 bg-indigo-50/60 text-indigo-800 text-[11px]">以下为 Stage 1 初步聚合结果，Stage 2 只读源码核验完成后将自动刷新分类与引用路径。</div>'
+    : '';
+  const deferredBusyBannerHtml =
+    run.stage2_status === 'DEFERRED_BUSY' && !s2Summary
+      ? '<div class="px-3 py-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[11px]">Stage 2 深度诊断因目标工作区繁忙已顺延等待空闲窗口（最多挂起 12 小时自动补跑，也可点击右上角「取消巡检」放弃本次补跑）。</div>'
       : '';
   const dimChips = ['all', 'EXEC_RUNTIME', 'GOVERNANCE', 'KNOWLEDGE', 'PLATFORM_CODE']
     .map(d => {
@@ -49797,10 +50318,10 @@ function renderSiFindingsTabHtml() {
             .join('');
           const linksHtml = [
             f.linked_draft_id
-              ? `<button type="button" data-si-action="open-draft" data-si-draft-id="${esc(f.linked_draft_id)}" class="badge-mono text-[10px] text-indigo-700 hover:underline">草案: ${esc(f.linked_draft_id)}</button>`
+              ? `<button type="button" data-si-action="open-draft" data-si-draft-id="${esc(f.linked_draft_id)}" class="badge-mono text-[10px] text-indigo-700 hover:underline">${runCreatedDraftIds.has(String(f.linked_draft_id)) ? '本轮创建草案' : '关联草案(他轮/手动)'}: ${esc(f.linked_draft_id)}</button>`
               : '',
             f.linked_todo_id
-              ? `<button type="button" data-si-action="open-todo" data-si-todo-id="${esc(f.linked_todo_id)}" class="badge-mono text-[10px] text-teal-700 hover:underline">待办: ${esc(f.linked_todo_id)}</button>`
+              ? `<button type="button" data-si-action="open-todo" data-si-todo-id="${esc(f.linked_todo_id)}" class="badge-mono text-[10px] text-teal-700 hover:underline">${runCreatedTodoIds.has(String(f.linked_todo_id)) ? '本轮创建待办' : '关联待办(他轮/手动)'}: ${esc(f.linked_todo_id)}</button>`
               : '',
             f.reopened_from_draft_id
               ? `<span class="badge-mono text-[10px] text-rose-700">回归自: ${esc(f.reopened_from_draft_id)}</span>`
@@ -49811,7 +50332,9 @@ function renderSiFindingsTabHtml() {
           const isClosed = ['SNOOZED', 'WONT_FIX', 'RESOLVED'].includes(f.status);
           const classBadgeHtml = f.classification
             ? `<span class="px-1.5 py-0.5 rounded border border-sky-200 bg-sky-50 text-sky-700 text-[10px] font-semibold">${esc(SI_CLASS_LABELS[f.classification] || f.classification)}${Number.isFinite(Number(f.confidence)) ? ` · ${Math.round(Number(f.confidence) * 100)}%` : ''}</span>`
-            : '';
+            : f.evidence?.stage2_skipped_budget
+              ? '<span class="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-100 text-slate-500 text-[10px]" title="本轮仅将优先级最高的 Top-8 发现送入 Stage 2 深度核验，本条保留 Stage 1 聚合结果">超出 Top-8 核验预算</span>'
+              : '';
           const refsHtml =
             Array.isArray(f.evidence_refs) && f.evidence_refs.length
               ? `<div class="flex flex-wrap gap-1 pt-0.5">${f.evidence_refs.map(r => `<span class="badge-mono px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] text-slate-700">${esc(r)}</span>`).join('')}</div>`
@@ -49876,6 +50399,8 @@ function renderSiFindingsTabHtml() {
       <span>${esc((run.window_from || '').slice(0, 16))} ~ ${esc((run.window_to || '').slice(0, 16))}</span>
     </div>
     ${warningsHtml}
+    ${preliminaryNoticeHtml}
+    ${deferredBusyBannerHtml}
     ${breakdownHtml}
     ${stage2BannerHtml}
     ${autoActionsHtml}
@@ -50110,17 +50635,23 @@ async function handleSelfInspectionTriggerNow(fromModal = false) {
   try {
     const triggered = await api.triggerSelfInspectionRun({ run_stage2: directive });
     const newRunId = triggered?.run_id || null;
-    toast('已启动平台自检 Stage 1 增量聚合');
+    if (directive === 'SKIP') {
+      toast('已启动平台自检（仅 Stage 1 增量聚合，通常数秒内完成）');
+    } else {
+      toast('已启动平台自检（含 Stage 2 深度核验，通常耗时 2–5 分钟，可关闭窗口在后台继续）');
+    }
     if (newRunId) {
-      for (let attempt = 0; attempt < 20; attempt++) {
+      for (let attempt = 0; attempt < 8; attempt++) {
         const polled = await api.getSelfInspectionRun(newRunId).catch(() => null);
         if (
           polled &&
-          ['COMPLETED', 'FAILED', 'CANCELLED'].includes(polled.status)
+          ['COMPLETED', 'PARTIAL_STAGE1_ONLY', 'FAILED', 'CANCELLED', 'RUNNING_STAGE2'].includes(
+            polled.status
+          )
         ) {
           break;
         }
-        if (attempt < 19) {
+        if (attempt < 7) {
           await new Promise(r => setTimeout(r, 150));
         }
       }
@@ -50132,6 +50663,9 @@ async function handleSelfInspectionTriggerNow(fromModal = false) {
         state.selfInspection.tab = 'findings';
       }
       await refreshSelfInspectionModalData({ preferRunId: newRunId, selectLatest: true });
+    }
+    if (summary?.is_running) {
+      syncSelfInspectionLivePollingFromSummary(summary, true);
     }
   } catch (err) {
     const msg = err?.message || '触发自检失败';
@@ -50150,6 +50684,17 @@ document.addEventListener('click', async e => {
   const action = btn.getAttribute('data-si-action');
   if (action === 'open-modal') {
     await openSelfInspectionModal();
+    return;
+  }
+  if (action === 'toggle-live-steps') {
+    state.selfInspection.stepsExpanded = !state.selfInspection.stepsExpanded;
+    patchSiLiveBannerOnly();
+    return;
+  }
+  if (action === 'continue-in-background') {
+    if (state.selfInspection.saving) return;
+    closeModal('self-inspection-modal');
+    toast('平台自检继续在后台运行，完成后将自动通知');
     return;
   }
   if (action === 'trigger-now') {
