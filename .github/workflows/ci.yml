@@ -1,6 +1,8 @@
 name: Rust checks
 on:
   push:
+    branches:
+      - master
   pull_request:
 permissions:
   contents: read
@@ -13,20 +15,41 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Exclude workspace and temp dirs from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP, $env:TMP, "$env:USERPROFILE\.cargo") |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            Select-Object -Unique
+          foreach ($p in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              Write-Host "Excluded from Defender: $p"
+            } catch {
+              Write-Warning "Skipping Defender exclusion for ${p}: $_"
+            }
+          }
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: taiki-e/install-action@nextest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "taskflow-rust"
+          cache-on-failure: true
       - name: Format
         run: cargo fmt --all -- --check
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Regression tests (Linux)
         if: runner.os != 'Windows'
-        run: cargo test --workspace --locked -- --test-threads=4
+        run: cargo nextest run --workspace --locked --profile ci --test-threads=4
       - name: Regression tests (Windows)
         if: runner.os == 'Windows'
-        run: cargo test --workspace --locked -- --test-threads=2
+        run: cargo nextest run --workspace --locked --profile ci --test-threads=3
       - name: Frontend JS syntax & regression tests
         run: |
           node --check frontend/src/api.js

@@ -56,3 +56,9 @@ taskflow-storage = { path = "crates/taskflow-storage" }
 taskflow-updater = { path = "crates/taskflow-updater" }
 taskflow-control-mods = { path = "crates/taskflow-control-mods" }
 taskflow-agent-mods = { path = "crates/taskflow-agent-mods" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

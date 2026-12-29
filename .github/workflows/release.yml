@@ -25,6 +25,21 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Exclude workspace and temp dirs from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP, $env:TMP, "$env:USERPROFILE\.cargo") |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            Select-Object -Unique
+          foreach ($p in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              Write-Host "Excluded from Defender: $p"
+            } catch {
+              Write-Warning "Skipping Defender exclusion for ${p}: $_"
+            }
+          }
+
       - name: Resolve and validate release metadata
         shell: pwsh
         run: |
@@ -63,8 +78,16 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "taskflow-rust"
+          cache-on-failure: true
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -73,7 +96,19 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test workspace
-        run: cargo test --workspace --locked -- --test-threads=2
+        run: cargo nextest run --workspace --locked --profile ci --test-threads=3
+
+      - name: Frontend JS syntax & regression tests
+        shell: pwsh
+        run: |
+          node --check frontend/src/api.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check frontend/src/drafts.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check frontend/src/app.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node frontend/tests/run.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build release binaries
         run: cargo build --workspace --release --bins --locked
@@ -115,8 +150,16 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "taskflow-rust"
+          cache-on-failure: true
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -125,7 +168,14 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test workspace
-        run: cargo test --workspace --locked -- --test-threads=4
+        run: cargo nextest run --workspace --locked --profile ci --test-threads=4
+
+      - name: Frontend JS syntax & regression tests
+        run: |
+          node --check frontend/src/api.js
+          node --check frontend/src/drafts.js
+          node --check frontend/src/app.js
+          node frontend/tests/run.mjs
 
       - name: Build and verify Linux release bundle
         run: |
