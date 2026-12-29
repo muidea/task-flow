@@ -669,6 +669,34 @@ fn normalize_override_signature(raw_json: &str) -> Vec<(String, String)> {
     out
 }
 
+fn is_abnormal_session_restart_fallback(t: &taskflow_proto::TurnTelemetry) -> bool {
+    if matches!(
+        t.session_open_kind.as_str(),
+        "reopened_after_close" | "profile_switched_new"
+    ) {
+        return false;
+    }
+    t.session_open_kind == "fallback_session_new"
+        || t.reanchor_reasons
+            .iter()
+            .any(|r| r == "session_new_fallback")
+}
+
+fn collect_resume_error_classes(events: &[&TurnTelemetryEventRecord]) -> BTreeMap<String, u32> {
+    let mut by_class = BTreeMap::new();
+    for e in events {
+        for r in &e.telemetry.reanchor_reasons {
+            if let Some(cls) = r.strip_prefix("resume_err:") {
+                let key = cls.trim();
+                if !key.is_empty() {
+                    *by_class.entry(key.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    by_class
+}
+
 pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
     let mut findings = Vec::new();
     let mut seen_fps = BTreeSet::new();
@@ -2267,30 +2295,18 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
         );
     }
 
-    let restart_fallback_hits = inp
+    let fallback_events: Vec<&TurnTelemetryEventRecord> = inp
         .events
         .iter()
-        .filter(|e| {
-            e.telemetry.session_open_kind == "fallback_session_new"
-                || e.telemetry
-                    .reanchor_reasons
-                    .iter()
-                    .any(|r| r == "session_new_fallback")
-        })
-        .count() as u32;
+        .filter(|e| is_abnormal_session_restart_fallback(&e.telemetry))
+        .collect();
+    let restart_fallback_hits = fallback_events.len() as u32;
     if restart_fallback_hits >= 2 {
-        let ws_ids: Vec<String> = inp
-            .events
+        let ws_ids: Vec<String> = fallback_events
             .iter()
-            .filter(|e| {
-                e.telemetry.session_open_kind == "fallback_session_new"
-                    || e.telemetry
-                        .reanchor_reasons
-                        .iter()
-                        .any(|r| r == "session_new_fallback")
-            })
             .map(|e| e.workspace_id.clone())
             .collect();
+        let resume_error_classes = collect_resume_error_classes(&fallback_events);
         push_finding(
             &mut findings,
             &mut seen_fps,
@@ -2305,7 +2321,10 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
             ws_ids,
             restart_fallback_hits,
             "CREATE_PLATFORM_DRAFT",
-            json!({ "restart_fallback_hits": restart_fallback_hits }),
+            json!({
+                "restart_fallback_hits": restart_fallback_hits,
+                "resume_error_classes": resume_error_classes,
+            }),
         );
     }
 
@@ -8508,5 +8527,111 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, TaskFlowError::InvalidRequest(_)));
+    }
+
+    #[test]
+    fn drf_c8226a_restart_fallback_excludes_normal_reopen_and_groups_error_classes() {
+        let mk_event = |idx: i64, kind: &str, reasons: Vec<&str>| TurnTelemetryEventRecord {
+            event_id: format!("ev-{idx}"),
+            workspace_id: "WS-A".into(),
+            task_id: "TSK-A".into(),
+            item_id: format!("ITM-{idx}"),
+            session_key: "main".into(),
+            turn_index: idx,
+            outcome_status: "COMPLETED".into(),
+            error_class: None,
+            telemetry: taskflow_proto::TurnTelemetry {
+                session_open_kind: kind.into(),
+                reanchor_reasons: reasons.into_iter().map(str::to_string).collect(),
+                ..Default::default()
+            },
+            guard_summaries: Vec::new(),
+            shared_ref_aliases: Vec::new(),
+            recorded_at: "2026-12-29T00:00:00.000Z".into(),
+        };
+        // Normal explicit close reopen & profile switches must NOT trigger regression.
+        let normal_events = vec![
+            mk_event(1, "reopened_after_close", vec!["reopened_after_close"]),
+            mk_event(2, "reopened_after_close", vec!["reopened_after_close"]),
+            mk_event(3, "profile_switched_new", vec!["profile_switched"]),
+            mk_event(4, "profile_switched_new", vec!["profile_switched"]),
+            mk_event(5, "reopened_after_close", vec!["session_new_fallback"]),
+        ];
+        let out_normal = run_stage1_engine(&Stage1Input {
+            now: Utc::now(),
+            window_from: Utc::now() - ChronoDuration::hours(1),
+            window_to: Utc::now(),
+            settings: &SelfInspectionSettings::default(),
+            workspaces: &[],
+            events: &normal_events,
+            all_recent_events: &normal_events,
+            review_cycles: &[],
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &[],
+            exports: &[],
+            packs: &[],
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &AnomalyWindowSnapshot::default(),
+            pack_origin_digests: &BTreeMap::new(),
+            existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &BTreeMap::new(),
+        });
+        assert!(
+            !out_normal
+                .findings
+                .iter()
+                .any(|f| f.code == "PLATFORM_REANCHOR_AFTER_RESTART_REGRESSION")
+        );
+
+        // Abnormal fallback_session_new events trigger and aggregate resume_error_classes.
+        let abnormal_events = vec![
+            mk_event(
+                1,
+                "fallback_session_new",
+                vec!["session_new_fallback", "resume_err:session_not_found"],
+            ),
+            mk_event(
+                2,
+                "fallback_session_new",
+                vec!["session_new_fallback", "resume_err:session_not_found"],
+            ),
+        ];
+        let out_abn = run_stage1_engine(&Stage1Input {
+            now: Utc::now(),
+            window_from: Utc::now() - ChronoDuration::hours(1),
+            window_to: Utc::now(),
+            settings: &SelfInspectionSettings::default(),
+            workspaces: &[],
+            events: &abnormal_events,
+            all_recent_events: &abnormal_events,
+            review_cycles: &[],
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &[],
+            exports: &[],
+            packs: &[],
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &AnomalyWindowSnapshot::default(),
+            pack_origin_digests: &BTreeMap::new(),
+            existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &BTreeMap::new(),
+        });
+        let f = out_abn
+            .findings
+            .iter()
+            .find(|f| f.code == "PLATFORM_REANCHOR_AFTER_RESTART_REGRESSION")
+            .expect("expected regression finding");
+        assert_eq!(f.evidence["restart_fallback_hits"], json!(2));
+        assert_eq!(
+            f.evidence["resume_error_classes"],
+            json!({ "session_not_found": 2 })
+        );
     }
 }

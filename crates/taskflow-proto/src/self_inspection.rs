@@ -17,10 +17,13 @@ pub struct TurnTelemetry {
     #[serde(default)]
     pub reanchor_triggered: bool,
     /// Optional tags: "cold_start" | "t0_drift" | "turn_interval" | "delta_bytes"
-    ///              | "session_new_fallback" | "manual_refresh" | "metadata_sync"
+    ///              | "session_new_fallback" | "resume_err:<class>"
+    ///              | "reopened_after_close" | "profile_switched"
+    ///              | "manual_refresh" | "metadata_sync"
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reanchor_reasons: Vec<String>,
-    /// "reused_live" | "resumed_persisted" | "fresh_session_new" | "fallback_session_new"
+    /// "reused_live" | "resumed_persisted" | "fresh_session_new"
+    /// | "reopened_after_close" | "profile_switched_new" | "fallback_session_new"
     #[serde(default)]
     pub session_open_kind: String,
     #[serde(default)]

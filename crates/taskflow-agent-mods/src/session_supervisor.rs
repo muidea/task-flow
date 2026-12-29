@@ -12497,11 +12497,26 @@ fn collect_reanchor_reasons(
     current_dialog_bytes: u64,
     manifest: &WorkspaceContextManifest,
     cursor: &SessionAnchorCursor,
-    opened_fresh_session: bool,
+    session_open_kind: AcpSessionOpenKind,
+    resume_error_class: Option<&str>,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
-    if opened_fresh_session && turn_index > 1 {
-        reasons.push("session_new_fallback".to_string());
+    match session_open_kind {
+        AcpSessionOpenKind::FallbackSessionNew if turn_index > 1 => {
+            reasons.push("session_new_fallback".to_string());
+            if let Some(cls) = resume_error_class
+                && !cls.trim().is_empty()
+            {
+                reasons.push(format!("resume_err:{}", cls.trim()));
+            }
+        }
+        AcpSessionOpenKind::ReopenedAfterClose if turn_index > 1 => {
+            reasons.push("reopened_after_close".to_string());
+        }
+        AcpSessionOpenKind::ProfileSwitchedNew if turn_index > 1 => {
+            reasons.push("profile_switched".to_string());
+        }
+        _ => {}
     }
     if turn_index <= 1 || has_bootstrap {
         reasons.push("cold_start".to_string());
@@ -13751,6 +13766,29 @@ async fn apply_acp_session_mode_and_model_options(
     Ok(config_update_payload)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcpSessionOpenKind {
+    ReusedLive,
+    ResumedPersisted,
+    FreshSessionNew,
+    ReopenedAfterClose,
+    ProfileSwitchedNew,
+    FallbackSessionNew,
+}
+
+impl AcpSessionOpenKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ReusedLive => "reused_live",
+            Self::ResumedPersisted => "resumed_persisted",
+            Self::FreshSessionNew => "fresh_session_new",
+            Self::ReopenedAfterClose => "reopened_after_close",
+            Self::ProfileSwitchedNew => "profile_switched_new",
+            Self::FallbackSessionNew => "fallback_session_new",
+        }
+    }
+}
+
 struct EnsuredAcpSession {
     client: Arc<AcpProcessClient>,
     acp_session_id: String,
@@ -13758,6 +13796,8 @@ struct EnsuredAcpSession {
     bootstrap_context: Option<String>,
     reused_existing: bool,
     opened_fresh_session: bool,
+    session_open_kind: AcpSessionOpenKind,
+    resume_error_class: Option<&'static str>,
     config_update_payload: Option<Value>,
 }
 
@@ -13977,6 +14017,8 @@ async fn ensure_persistent_acp_session(
                         bootstrap_context: None,
                         reused_existing: true,
                         opened_fresh_session: false,
+                        session_open_kind: AcpSessionOpenKind::ReusedLive,
+                        resume_error_class: None,
                         config_update_payload,
                     });
                 }
@@ -14388,10 +14430,18 @@ async fn ensure_persistent_acp_session(
         let mut persisted_thought_level: Option<String> = None;
         let mut persisted_provider: Option<String> = None;
 
-        let (acp_session_res, server_returned_empty_model_catalog, opened_fresh_session): (
+        let (
+            acp_session_res,
+            server_returned_empty_model_catalog,
+            opened_fresh_session,
+            session_open_kind,
+            resume_error_class,
+        ): (
             TaskFlowResult<AcpSessionOpenResult>,
             bool,
             bool,
+            AcpSessionOpenKind,
+            Option<&'static str>,
         ) = if let Ok(meta_bytes) = tokio::fs::read(&meta_path).await {
             if let Ok(meta) = serde_json::from_slice::<PersistedSessionMeta>(&meta_bytes) {
                 prior_turn_count = meta.turn_count;
@@ -14454,21 +14504,52 @@ async fn ensure_persistent_acp_session(
                     persisted_thought_level = None;
                     persisted_provider = None;
                 }
-                let resumed = if !meta.closed
-                    && meta_profile_matches
-                    && (_init_info.resume_session || _init_info.load_session)
-                {
-                    client
-                        .session_resume_or_load_detailed_with_meta(
-                            &meta.acp_session_id,
-                            _init_info.resume_session,
-                            _init_info.load_session,
-                            session_meta_resume.clone(),
-                        )
-                        .await
-                        .ok()
+                let (resumed, fallback_err_class): (
+                    Option<AcpSessionOpenResult>,
+                    Option<&'static str>,
+                ) = if !meta.closed && meta_profile_matches {
+                    if _init_info.resume_session || _init_info.load_session {
+                        match client
+                            .session_resume_or_load_detailed_with_meta(
+                                &meta.acp_session_id,
+                                _init_info.resume_session,
+                                _init_info.load_session,
+                                session_meta_resume.clone(),
+                            )
+                            .await
+                        {
+                            Ok(opened) => (Some(opened), None),
+                            Err(err) => {
+                                let err_class =
+                                    crate::acp_driver::classify_acp_session_resume_error(&err);
+                                let safe_err = session_redactor.redact_str(&err.to_string());
+                                tracing::warn!(
+                                    workspace_id = %workspace_id,
+                                    session_key = %session_key,
+                                    profile_id = %profile_id,
+                                    acp_session_id = %meta.acp_session_id,
+                                    resume_supported = _init_info.resume_session,
+                                    load_supported = _init_info.load_session,
+                                    error_class = err_class,
+                                    error = %safe_err,
+                                    "ACP persisted session resume/load failed; falling back to session/new"
+                                );
+                                (None, Some(err_class))
+                            }
+                        }
+                    } else {
+                        tracing::warn!(
+                            workspace_id = %workspace_id,
+                            session_key = %session_key,
+                            profile_id = %profile_id,
+                            acp_session_id = %meta.acp_session_id,
+                            error_class = "capability_unsupported",
+                            "ACP profile does not advertise session resume/load capability; falling back to session/new"
+                        );
+                        (None, Some("capability_unsupported"))
+                    }
                 } else {
-                    None
+                    (None, None)
                 };
                 if let Some(mut opened) = resumed {
                     let empty_catalog = opened.runtime_meta.model_id.is_none()
@@ -14478,22 +14559,39 @@ async fn ensure_persistent_acp_session(
                             .runtime_meta
                             .merge_fallback_from(&persisted_fallback_meta);
                     }
-                    (Ok(opened), empty_catalog, false)
+                    (
+                        Ok(opened),
+                        empty_catalog,
+                        false,
+                        AcpSessionOpenKind::ResumedPersisted,
+                        None,
+                    )
                 } else {
                     if !taskflow_proto::is_ephemeral_subsession_key(session_key) || !meta.closed {
                         bootstrap_context = load_session_bootstrap_summary(&jsonl_path).await;
                     }
-                    let fallback_meta = if !meta.closed && meta_profile_matches {
-                        session_meta_resume.clone()
+                    let (fallback_meta, open_kind) = if meta.closed {
+                        (
+                            session_meta_new.clone(),
+                            AcpSessionOpenKind::ReopenedAfterClose,
+                        )
+                    } else if !meta_profile_matches {
+                        (
+                            session_meta_new.clone(),
+                            AcpSessionOpenKind::ProfileSwitchedNew,
+                        )
                     } else {
-                        session_meta_new.clone()
+                        (
+                            session_meta_resume.clone(),
+                            AcpSessionOpenKind::FallbackSessionNew,
+                        )
                     };
                     let res = client.session_new_detailed_with_meta(fallback_meta).await;
                     let empty_catalog = res.as_ref().is_ok_and(|o| {
                         o.runtime_meta.model_id.is_none()
                             && o.runtime_meta.available_models.is_empty()
                     });
-                    (res, empty_catalog, true)
+                    (res, empty_catalog, true, open_kind, fallback_err_class)
                 }
             } else {
                 let res = client
@@ -14502,7 +14600,13 @@ async fn ensure_persistent_acp_session(
                 let empty_catalog = res.as_ref().is_ok_and(|o| {
                     o.runtime_meta.model_id.is_none() && o.runtime_meta.available_models.is_empty()
                 });
-                (res, empty_catalog, true)
+                (
+                    res,
+                    empty_catalog,
+                    true,
+                    AcpSessionOpenKind::FreshSessionNew,
+                    None,
+                )
             }
         } else {
             let res = client
@@ -14511,7 +14615,13 @@ async fn ensure_persistent_acp_session(
             let empty_catalog = res.as_ref().is_ok_and(|o| {
                 o.runtime_meta.model_id.is_none() && o.runtime_meta.available_models.is_empty()
             });
-            (res, empty_catalog, true)
+            (
+                res,
+                empty_catalog,
+                true,
+                AcpSessionOpenKind::FreshSessionNew,
+                None,
+            )
         };
         let AcpSessionOpenResult {
             session_id: acp_session_id,
@@ -14663,6 +14773,8 @@ async fn ensure_persistent_acp_session(
             bootstrap_context,
             reused_existing: false,
             opened_fresh_session,
+            session_open_kind,
+            resume_error_class,
             config_update_payload,
         });
     }
@@ -17124,6 +17236,8 @@ async fn launch_acp_turn(
                 bootstrap_context: bootstrap,
                 reused_existing,
                 opened_fresh_session,
+                session_open_kind,
+                resume_error_class,
                 config_update_payload: startup_config_update_payload,
             } = match startup_res {
                 AcpStartupOutcome::Ready(ensured) => ensured,
@@ -17660,15 +17774,7 @@ async fn launch_acp_turn(
                 .elapsed()
                 .as_millis()
                 .min(u64::MAX as u128) as u64;
-            let acp_session_open_kind = if reused_existing {
-                "reused_live".to_string()
-            } else if opened_fresh_session && has_boot_anchor {
-                "fallback_session_new".to_string()
-            } else if opened_fresh_session {
-                "fresh_session_new".to_string()
-            } else {
-                "resumed_persisted".to_string()
-            };
+            let acp_session_open_kind = session_open_kind.as_str().to_string();
             let acp_t0_folded_count = gov_policy_anchor
                 .as_ref()
                 .map(|p| taskflow_proto::extract_t0_policy_folded_count(&p.t0_compiled_anchor))
@@ -17723,7 +17829,8 @@ async fn launch_acp_turn(
                             cursor_snap.logical_dialog_bytes,
                             &manifest_snap,
                             &cursor_snap,
-                            opened_fresh_session,
+                            session_open_kind,
+                            resume_error_class,
                         );
                         let signals = GoalAnchorRuntimeSignals {
                             dirty_paths: &[],
@@ -22152,6 +22259,76 @@ fn merge_reclaimed_subsession_fact(
     changed
 }
 
+async fn hibernate_idle_persistent_acp_session(
+    git_handle: Option<&ServiceHandle<GitWorkspaceService>>,
+    workspace_id: &str,
+    workspace_dir: &Path,
+    session_key: &str,
+    sess: PersistentAcpSession,
+) {
+    let now_str = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let (_, meta_path, _) = session_files_paths(workspace_dir, session_key);
+    let acp_sid = sess.acp_session_id.clone();
+    let turn_count = sess.turn_count;
+    // Terminate only the local ACP child process; intentionally skip session/close so the
+    // server-side persistent session stays resumable on the next turn.
+    sess.client.terminate().await;
+
+    let _ws_guard = if let Some(gh) = git_handle
+        && let Ok(git_lease) = gh.acquire()
+    {
+        let ws_lock = git_lease.lock_for_workspace(workspace_id).await;
+        Some(ws_lock.lock_owned().await)
+    } else {
+        None
+    };
+
+    if let Ok(raw) = tokio::fs::read(&meta_path).await
+        && let Ok(existing) = serde_json::from_slice::<PersistedSessionMeta>(&raw)
+        && (existing.closed
+            || existing.acp_session_id != acp_sid
+            || existing.turn_count > turn_count)
+    {
+        tracing::debug!(
+            workspace_id = %workspace_id,
+            session_key = %session_key,
+            existing_closed = existing.closed,
+            existing_turn_count = existing.turn_count,
+            reaped_turn_count = turn_count,
+            "skipping idle hibernate meta write because newer or closed session meta exists"
+        );
+        return;
+    }
+
+    let meta = PersistedSessionMeta {
+        session_key: session_key.to_string(),
+        acp_session_id: acp_sid.clone(),
+        agent_profile: sess.profile_id,
+        turn_count,
+        updated_at: now_str,
+        current_model: sess.runtime_meta.model_id,
+        current_model_name: sess.runtime_meta.model_name,
+        current_thought_level: sess.runtime_meta.thought_level,
+        current_thought_level_name: sess.runtime_meta.thought_level_name,
+        available_models: sess.runtime_meta.available_models,
+        available_thought_levels: sess.runtime_meta.available_thought_levels,
+        current_provider: sess.runtime_meta.provider_id,
+        current_provider_name: sess.runtime_meta.provider_name,
+        available_providers: sess.runtime_meta.available_providers,
+        active_provider_capabilities: sess.runtime_meta.active_provider_capabilities,
+        provider_descriptors: sess.runtime_meta.provider_descriptors,
+        closed: false,
+    };
+    write_session_meta_atomic(&meta_path, &meta).await;
+    tracing::info!(
+        workspace_id = %workspace_id,
+        session_key = %session_key,
+        acp_session_id = %acp_sid,
+        turn_count,
+        "hibernated idle persistent ACP process while keeping session resumable (closed=false)"
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn finalize_reclaimed_acp_session(
     git_handle: Option<&ServiceHandle<GitWorkspaceService>>,
@@ -22880,6 +23057,7 @@ async fn reap_idle_acp_sessions(
         runtime_seq: u64,
         closed_active: Option<(String, String)>,
         bg_linked_item: Option<(String, String)>,
+        hibernate_persistent: bool,
     }
 
     let now = Utc::now();
@@ -22929,8 +23107,6 @@ async fn reap_idle_acp_sessions(
             .collect();
         for key in expired_keys {
             if let Some(sess) = g.sessions.remove(&key) {
-                g.session_summaries.remove(&key);
-                g.session_anchor_cursors.remove(&key);
                 let mut closed_active = None;
                 let mut bg_linked_item = None;
                 if !g.is_busy_for_new_execution()
@@ -22958,6 +23134,16 @@ async fn reap_idle_acp_sessions(
                         .insert(iid.clone(), (TaskItemStatus::Completed, 100));
                     bg_linked_item = Some((tid, iid.clone()));
                 }
+                let hibernate_persistent = !taskflow_proto::is_ephemeral_subsession_key(&key)
+                    && closed_active.is_none()
+                    && bg_linked_item.is_none();
+                if hibernate_persistent {
+                    g.session_summaries
+                        .insert(key.clone(), sess.summary("IDLE", None));
+                } else {
+                    g.session_summaries.remove(&key);
+                    g.session_anchor_cursors.remove(&key);
+                }
                 let seq = if let Some((_, iid)) = closed_active.as_ref().or(bg_linked_item.as_ref())
                 {
                     g.next_item_runtime_seq(iid)
@@ -22975,11 +23161,23 @@ async fn reap_idle_acp_sessions(
                     runtime_seq: seq,
                     closed_active,
                     bg_linked_item,
+                    hibernate_persistent,
                 });
             }
         }
     }
     for entry in reaped {
+        if entry.hibernate_persistent {
+            hibernate_idle_persistent_acp_session(
+                Some(git_handle),
+                &entry.workspace_id,
+                &entry.workspace_dir,
+                &entry.session_key,
+                entry.sess,
+            )
+            .await;
+            continue;
+        }
         let (tid, iid) = entry
             .closed_active
             .as_ref()
@@ -50091,5 +50289,578 @@ for line in sys.stdin:
             est_multi, 2,
             "only writable svc-a (+2) counted, ReadOnlyPull skipped"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drf_c8226a_idle_ttl_hibernates_main_keeps_closed_false_and_resumes() {
+        let Some(python_bin) = detect_working_python_bin() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let tmp_dir = tmp.path().join("tmp");
+        let sessions_dir = ws_dir.join(".taskflow").join("sessions");
+        let method_log = tmp.path().join("rpc_methods.log");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let script_path = tmp.path().join("fake_resume.py");
+        let py_script = format!(
+            r#"import json, sys
+log_path = {log_path:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    with open(log_path, "a", encoding="utf-8") as lf:
+        lf.write(str(m) + "\n")
+    if m == "initialize":
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{
+            "protocolVersion": 1,
+            "agentInfo": {{"name": "mock-resume", "version": "0.1.0"}},
+            "agentCapabilities": {{
+                "promptCapabilities": {{"embeddedContext": True, "image": False}},
+                "sessionCapabilities": {{"resume": {{}}}}
+            }}
+        }}}}
+    elif m == "session/new":
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{
+            "sessionId": "sid-persist-1",
+            "modes": {{"availableModes": [{{"id": "build"}}]}},
+            "configOptions": [{{"id": "model", "category": "model", "currentValue": "m1", "options": [{{"value": "m1", "name": "M1"}}]}}]
+        }}}}
+    elif m == "session/resume":
+        sid = req.get("params", {{}}).get("sessionId")
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{
+            "sessionId": sid,
+            "modes": {{"availableModes": [{{"id": "build"}}]}},
+            "configOptions": [{{"id": "model", "category": "model", "currentValue": "m1", "options": [{{"value": "m1", "name": "M1"}}]}}]
+        }}}}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+            log_path = method_log.to_string_lossy().to_string()
+        );
+        std::fs::write(&script_path, py_script).unwrap();
+
+        let mut reg = crate::acp_profiles::AgentProfileRegistry::default();
+        reg.insert_for_test(crate::acp_profiles::ResolvedAgentProfile {
+            config: crate::acp_profiles::AgentProfileConfig {
+                id: "mock-resume".into(),
+                name: Some("Mock Resume".into()),
+                command: python_bin.to_string_lossy().to_string(),
+                args: vec![script_path.to_string_lossy().to_string()],
+                env: BTreeMap::new(),
+                default_permission_mode: AcpPermissionMode::AutoInWorkspace,
+                default_model: None,
+                default_thought_level: None,
+                max_loops: None,
+                enabled: true,
+            },
+            info: taskflow_proto::AgentProfileInfo {
+                id: "mock-resume".into(),
+                name: "Mock Resume".into(),
+                available: true,
+                load_session: false,
+                resume_session: true,
+                ..Default::default()
+            },
+        });
+        let reg_arc = Arc::new(tokio::sync::RwLock::new(reg));
+        let (rt, ws_map) =
+            make_test_runtime("WS-HIBERNATE", &ws_dir, None, None, WorkspaceStatus::Active);
+        {
+            let mut g = rt.lock().await;
+            g.tmp_dir = tmp_dir.clone();
+            g.instance_token = "tok-hib".into();
+            g.active_acp_turn = Some(super::ActiveAcpTurn {
+                session_key: "main".into(),
+                acp_session_id: None,
+                client: None,
+                session_mode: SessionMode::MultiTurn,
+                turn_id: None,
+                guard_auto_fix: false,
+                review_auto_fix: false,
+                is_review_session: false,
+                review_cycle_id: None,
+                stop_tx: None,
+                append_tx: None,
+                finished_rx: None,
+            });
+        }
+        let item_cfg = AcpDriverConfig {
+            agent_profile: "mock-resume".into(),
+            session_key: Some("main".into()),
+            ..Default::default()
+        };
+        let ens1 = super::ensure_persistent_acp_session(
+            &rt,
+            &reg_arc,
+            &ws_dir,
+            &tmp_dir,
+            None,
+            None,
+            None,
+            "WS-HIBERNATE",
+            &BTreeMap::new(),
+            "mock-resume",
+            "main",
+            AcpPermissionMode::AutoInWorkspace,
+            &item_cfg,
+            None,
+            "",
+            None,
+            None,
+            1,
+            Some(Duration::from_millis(10)),
+        )
+        .await
+        .expect("initial session/new");
+        assert_eq!(
+            ens1.session_open_kind,
+            super::AcpSessionOpenKind::FreshSessionNew
+        );
+        assert_eq!(ens1.resume_error_class, None);
+
+        // Simulate anchored turns 1..=3, mark session idle past TTL, then run reaper.
+        {
+            let mut g = rt.lock().await;
+            g.active_acp_turn = None;
+            g.active_item = None;
+            g.status = WorkspaceStatus::Idle;
+            g.session_anchor_cursors.insert(
+                "main".into(),
+                super::SessionAnchorCursor {
+                    last_anchored_turn: 3,
+                    last_t0_fingerprint: Some("fp-keep".into()),
+                    ..Default::default()
+                },
+            );
+            let s = g.sessions.get_mut("main").unwrap();
+            s.turn_count = 3;
+            s.last_used_at = chrono::Utc::now() - chrono::Duration::seconds(120);
+        }
+        let ws_root = tmp.path().join("ws-root");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let http = reqwest::Client::new();
+        let cfg = SessionSupervisorConfig::default();
+        super::reap_idle_acp_sessions(&ws_map, &deps.git_handle, &http, &cfg, 60).await;
+
+        {
+            let g = rt.lock().await;
+            assert!(!g.sessions.contains_key("main"));
+            assert_eq!(
+                g.session_summaries.get("main").map(|s| s.status.as_str()),
+                Some("IDLE")
+            );
+            assert!(
+                g.session_anchor_cursors.contains_key("main"),
+                "hibernated main session must keep anchor cursor"
+            );
+        }
+        let (_, meta_path, jsonl_path) = super::session_files_paths(&ws_dir, "main");
+        let meta: super::PersistedSessionMeta =
+            serde_json::from_slice(&tokio::fs::read(&meta_path).await.unwrap()).unwrap();
+        assert!(!meta.closed, "hibernated main meta must keep closed=false");
+        assert_eq!(meta.acp_session_id, "sid-persist-1");
+        assert_eq!(meta.turn_count, 3);
+        let jsonl = tokio::fs::read_to_string(&jsonl_path)
+            .await
+            .unwrap_or_default();
+        assert!(
+            !jsonl.contains("SESSION_CLOSED"),
+            "hibernating must not append SESSION_CLOSED"
+        );
+        let logged_methods = std::fs::read_to_string(&method_log).unwrap();
+        assert!(
+            !logged_methods.contains("session/close"),
+            "hibernating must not call session/close: {logged_methods}"
+        );
+
+        // Next turn wakes main and resumes persisted session cleanly.
+        {
+            let mut g = rt.lock().await;
+            g.status = WorkspaceStatus::Active;
+            g.active_acp_turn = Some(super::ActiveAcpTurn {
+                session_key: "main".into(),
+                acp_session_id: None,
+                client: None,
+                session_mode: SessionMode::MultiTurn,
+                turn_id: None,
+                guard_auto_fix: false,
+                review_auto_fix: false,
+                is_review_session: false,
+                review_cycle_id: None,
+                stop_tx: None,
+                append_tx: None,
+                finished_rx: None,
+            });
+        }
+        let ens2 = super::ensure_persistent_acp_session(
+            &rt,
+            &reg_arc,
+            &ws_dir,
+            &tmp_dir,
+            None,
+            None,
+            None,
+            "WS-HIBERNATE",
+            &BTreeMap::new(),
+            "mock-resume",
+            "main",
+            AcpPermissionMode::AutoInWorkspace,
+            &item_cfg,
+            None,
+            "",
+            None,
+            None,
+            1,
+            Some(Duration::from_millis(10)),
+        )
+        .await
+        .expect("resumed session");
+        assert_eq!(
+            ens2.session_open_kind,
+            super::AcpSessionOpenKind::ResumedPersisted
+        );
+        assert!(!ens2.opened_fresh_session);
+        assert_eq!(ens2.resume_error_class, None);
+        assert_eq!(ens2.acp_session_id, "sid-persist-1");
+        let logged_after = std::fs::read_to_string(&method_log).unwrap();
+        assert!(
+            logged_after.contains("session/resume"),
+            "expected session/resume call: {logged_after}"
+        );
+        ens2.client.terminate().await;
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn drf_c8226a_hibernate_skips_closed_or_newer_meta_and_reopen_classification() {
+        let Some(python_bin) = detect_working_python_bin() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let tmp_dir = tmp.path().join("tmp");
+        let sessions_dir = ws_dir.join(".taskflow").join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let script_path = tmp.path().join("fake_fail_resume.py");
+        let py_script = r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "mock-fail", "version": "0.1.0"},
+            "agentCapabilities": {
+                "promptCapabilities": {"embeddedContext": True, "image": False},
+                "sessionCapabilities": {"resume": {}}
+            }
+        }}
+    elif m == "session/resume":
+        resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32004, "message": "session not found"}}
+    elif m == "session/new":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {
+            "sessionId": "sid-fresh-after-branch",
+            "modes": {"availableModes": [{"id": "build"}]},
+            "configOptions": [{"id": "model", "category": "model", "currentValue": "m1", "options": [{"value": "m1", "name": "M1"}]}]
+        }}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        std::fs::write(&script_path, py_script).unwrap();
+
+        let mut reg = crate::acp_profiles::AgentProfileRegistry::default();
+        reg.insert_for_test(crate::acp_profiles::ResolvedAgentProfile {
+            config: crate::acp_profiles::AgentProfileConfig {
+                id: "mock-fail".into(),
+                name: Some("Mock Fail".into()),
+                command: python_bin.to_string_lossy().to_string(),
+                args: vec![script_path.to_string_lossy().to_string()],
+                env: BTreeMap::new(),
+                default_permission_mode: AcpPermissionMode::AutoInWorkspace,
+                default_model: None,
+                default_thought_level: None,
+                max_loops: None,
+                enabled: true,
+            },
+            info: taskflow_proto::AgentProfileInfo {
+                id: "mock-fail".into(),
+                name: "Mock Fail".into(),
+                available: true,
+                load_session: false,
+                resume_session: true,
+                ..Default::default()
+            },
+        });
+        let reg_arc = Arc::new(tokio::sync::RwLock::new(reg));
+        let (rt, _ws_map) =
+            make_test_runtime("WS-CLASSIFY", &ws_dir, None, None, WorkspaceStatus::Active);
+        let reset_turn = |rt: Arc<Mutex<HostedWorkspaceRuntime>>, td: std::path::PathBuf| async move {
+            let mut g = rt.lock().await;
+            g.tmp_dir = td;
+            g.instance_token = "tok-cls".into();
+            g.active_acp_turn = Some(super::ActiveAcpTurn {
+                session_key: "main".into(),
+                acp_session_id: None,
+                client: None,
+                session_mode: SessionMode::MultiTurn,
+                turn_id: None,
+                guard_auto_fix: false,
+                review_auto_fix: false,
+                is_review_session: false,
+                review_cycle_id: None,
+                stop_tx: None,
+                append_tx: None,
+                finished_rx: None,
+            });
+        };
+        let item_cfg = AcpDriverConfig {
+            agent_profile: "mock-fail".into(),
+            session_key: Some("main".into()),
+            ..Default::default()
+        };
+        let (_, meta_path, _) = super::session_files_paths(&ws_dir, "main");
+        let manifest = taskflow_proto::WorkspaceContextManifest::default();
+        let cursor = super::SessionAnchorCursor::default();
+
+        // A) meta.closed == true -> ReopenedAfterClose (no session_new_fallback).
+        std::fs::write(
+            &meta_path,
+            serde_json::to_vec(&serde_json::json!({
+                "session_key": "main",
+                "acp_session_id": "sid-old-closed",
+                "agent_profile": "mock-fail",
+                "turn_count": 4,
+                "updated_at": "2026-12-29T00:00:00Z",
+                "closed": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        reset_turn(rt.clone(), tmp_dir.clone()).await;
+        let ens_closed = super::ensure_persistent_acp_session(
+            &rt,
+            &reg_arc,
+            &ws_dir,
+            &tmp_dir,
+            None,
+            None,
+            None,
+            "WS-CLASSIFY",
+            &BTreeMap::new(),
+            "mock-fail",
+            "main",
+            AcpPermissionMode::AutoInWorkspace,
+            &item_cfg,
+            None,
+            "",
+            None,
+            None,
+            1,
+            Some(Duration::from_millis(10)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ens_closed.session_open_kind,
+            super::AcpSessionOpenKind::ReopenedAfterClose
+        );
+        assert_eq!(ens_closed.resume_error_class, None);
+        let r_closed = super::collect_reanchor_reasons(
+            5,
+            true,
+            "ITM-1",
+            false,
+            "fp",
+            0,
+            &manifest,
+            &cursor,
+            ens_closed.session_open_kind,
+            ens_closed.resume_error_class,
+        );
+        assert!(r_closed.contains(&"reopened_after_close".to_string()));
+        assert!(!r_closed.contains(&"session_new_fallback".to_string()));
+        ens_closed.client.terminate().await;
+
+        // B) !meta.closed && different profile -> ProfileSwitchedNew (no session_new_fallback).
+        std::fs::write(
+            &meta_path,
+            serde_json::to_vec(&serde_json::json!({
+                "session_key": "main",
+                "acp_session_id": "sid-old-prof",
+                "agent_profile": "other-profile",
+                "turn_count": 4,
+                "updated_at": "2026-12-29T00:00:00Z",
+                "closed": false
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        reset_turn(rt.clone(), tmp_dir.clone()).await;
+        let ens_prof = super::ensure_persistent_acp_session(
+            &rt,
+            &reg_arc,
+            &ws_dir,
+            &tmp_dir,
+            None,
+            None,
+            None,
+            "WS-CLASSIFY",
+            &BTreeMap::new(),
+            "mock-fail",
+            "main",
+            AcpPermissionMode::AutoInWorkspace,
+            &item_cfg,
+            None,
+            "",
+            None,
+            None,
+            1,
+            Some(Duration::from_millis(10)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ens_prof.session_open_kind,
+            super::AcpSessionOpenKind::ProfileSwitchedNew
+        );
+        let r_prof = super::collect_reanchor_reasons(
+            5,
+            true,
+            "ITM-1",
+            false,
+            "fp",
+            0,
+            &manifest,
+            &cursor,
+            ens_prof.session_open_kind,
+            ens_prof.resume_error_class,
+        );
+        assert!(r_prof.contains(&"profile_switched".to_string()));
+        assert!(!r_prof.contains(&"session_new_fallback".to_string()));
+        ens_prof.client.terminate().await;
+
+        // C) !meta.closed && matching profile + resume failure -> FallbackSessionNew + resume_err:session_not_found.
+        std::fs::write(
+            &meta_path,
+            serde_json::to_vec(&serde_json::json!({
+                "session_key": "main",
+                "acp_session_id": "sid-missing",
+                "agent_profile": "mock-fail",
+                "turn_count": 4,
+                "updated_at": "2026-12-29T00:00:00Z",
+                "closed": false
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        reset_turn(rt.clone(), tmp_dir.clone()).await;
+        let ens_fb = super::ensure_persistent_acp_session(
+            &rt,
+            &reg_arc,
+            &ws_dir,
+            &tmp_dir,
+            None,
+            None,
+            None,
+            "WS-CLASSIFY",
+            &BTreeMap::new(),
+            "mock-fail",
+            "main",
+            AcpPermissionMode::AutoInWorkspace,
+            &item_cfg,
+            None,
+            "",
+            None,
+            None,
+            1,
+            Some(Duration::from_millis(10)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ens_fb.session_open_kind,
+            super::AcpSessionOpenKind::FallbackSessionNew
+        );
+        assert_eq!(ens_fb.resume_error_class, Some("session_not_found"));
+        let r_fb = super::collect_reanchor_reasons(
+            5,
+            true,
+            "ITM-1",
+            false,
+            "fp",
+            0,
+            &manifest,
+            &cursor,
+            ens_fb.session_open_kind,
+            ens_fb.resume_error_class,
+        );
+        assert!(r_fb.contains(&"session_new_fallback".to_string()));
+        assert!(r_fb.contains(&"resume_err:session_not_found".to_string()));
+
+        // D) Concurrency guard: hibernate skips overwriting when disk meta is closed or newer.
+        let newer_client = ens_fb.client.clone();
+        std::fs::write(
+            &meta_path,
+            serde_json::to_vec(&serde_json::json!({
+                "session_key": "main",
+                "acp_session_id": "sid-fresh-after-branch",
+                "agent_profile": "mock-fail",
+                "turn_count": 9,
+                "updated_at": "2026-12-29T01:00:00Z",
+                "closed": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let stale_sess = super::PersistentAcpSession {
+            session_key: "main".into(),
+            acp_session_id: "sid-fresh-after-branch".into(),
+            profile_id: "mock-fail".into(),
+            resource_digest: Some(String::new()),
+            data_topology_fingerprint: String::new(),
+            client: newer_client,
+            available_modes: vec![],
+            runtime_meta: Default::default(),
+            prompt_image: false,
+            embedded_context: false,
+            mid_turn_append: crate::acp_driver::AcpMidTurnAppendMode::Unsupported,
+            turn_count: 4,
+            last_used_at: chrono::Utc::now(),
+            last_prompt_at: None,
+            last_task_id: None,
+            last_item_id: None,
+            allow_always_keys: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            spawned_read_only: false,
+        };
+        super::hibernate_idle_persistent_acp_session(
+            None,
+            "WS-CLASSIFY",
+            &ws_dir,
+            "main",
+            stale_sess,
+        )
+        .await;
+        let preserved: super::PersistedSessionMeta =
+            serde_json::from_slice(&tokio::fs::read(&meta_path).await.unwrap()).unwrap();
+        assert!(preserved.closed, "closed meta must not be resurrected");
+        assert_eq!(preserved.turn_count, 9, "newer turn_count must be kept");
     }
 }

@@ -347,6 +347,45 @@ impl Drop for AcpProcessClient {
     }
 }
 
+pub fn classify_acp_session_resume_error(err: &TaskFlowError) -> &'static str {
+    let low = err.to_string().to_ascii_lowercase();
+    if low.contains("timed out") || low.contains("timeout") || low.contains("超时") {
+        "timeout"
+    } else if low.contains("not found") && low.contains("method")
+        || low.contains("-32601")
+        || low.contains("not support")
+        || low.contains("unsupported")
+    {
+        "unsupported"
+    } else if low.contains("not found")
+        || low.contains("unknown session")
+        || low.contains("no such session")
+        || low.contains("does not exist")
+        || low.contains("expired")
+        || low.contains("-32004")
+    {
+        "session_not_found"
+    } else if low.contains("broken pipe")
+        || low.contains("eof")
+        || low.contains("closed")
+        || low.contains("exited")
+        || low.contains("terminated")
+        || low.contains("channel")
+    {
+        "transport_or_exit"
+    } else if low.contains("unauthorized")
+        || low.contains("forbidden")
+        || low.contains("api key")
+        || low.contains("401")
+        || low.contains("403")
+        || low.contains("auth")
+    {
+        "auth_or_config"
+    } else {
+        "other"
+    }
+}
+
 impl AcpProcessClient {
     pub async fn spawn(
         command: &str,
@@ -947,27 +986,65 @@ impl AcpProcessClient {
         {
             obj.insert("_meta".to_string(), Value::Object(meta_map));
         }
+        let mut resume_err: Option<(TaskFlowError, String)> = None;
         if prefer_resume {
-            if let Ok(res) = self
+            match self
                 .call("session/resume", params.clone(), Duration::from_secs(20))
                 .await
             {
-                return Ok(AcpSessionOpenResult {
-                    session_id: acp_session_id.to_string(),
-                    available_modes: extract_available_modes(&res),
-                    runtime_meta: extract_session_runtime_meta(&res),
-                });
+                Ok(res) => {
+                    return Ok(AcpSessionOpenResult {
+                        session_id: acp_session_id.to_string(),
+                        available_modes: extract_available_modes(&res),
+                        runtime_meta: extract_session_runtime_meta(&res),
+                    });
+                }
+                Err(err) => {
+                    let error_class = classify_acp_session_resume_error(&err);
+                    let safe_err = self.redactor.read().unwrap().redact_str(&err.to_string());
+                    tracing::warn!(
+                        acp_session_id = %acp_session_id,
+                        error_class,
+                        will_try_load = allow_load,
+                        error = %safe_err,
+                        "ACP session/resume failed"
+                    );
+                    resume_err = Some((err, safe_err));
+                }
             }
         }
         if allow_load {
-            let res = self
+            match self
                 .call("session/load", params, Duration::from_secs(20))
-                .await?;
-            return Ok(AcpSessionOpenResult {
-                session_id: acp_session_id.to_string(),
-                available_modes: extract_available_modes(&res),
-                runtime_meta: extract_session_runtime_meta(&res),
-            });
+                .await
+            {
+                Ok(res) => {
+                    return Ok(AcpSessionOpenResult {
+                        session_id: acp_session_id.to_string(),
+                        available_modes: extract_available_modes(&res),
+                        runtime_meta: extract_session_runtime_meta(&res),
+                    });
+                }
+                Err(load_err) => {
+                    let error_class = classify_acp_session_resume_error(&load_err);
+                    let safe_load_err = self
+                        .redactor
+                        .read()
+                        .unwrap()
+                        .redact_str(&load_err.to_string());
+                    tracing::warn!(
+                        acp_session_id = %acp_session_id,
+                        error_class,
+                        error = %safe_load_err,
+                        resume_error = ?resume_err.as_ref().map(|(_, s)| s.as_str()),
+                        "ACP session/load failed"
+                    );
+                    return Err(load_err);
+                }
+            }
+        }
+        if let Some((err, _)) = resume_err {
+            return Err(err);
         }
         Err(TaskFlowError::Internal(
             "ACP server does not support session resume/load".into(),
@@ -4609,6 +4686,50 @@ for line in sys.stdin:
         assert!(
             !err.contains("alice") && !err.contains("p@ss99"),
             "proxy credentials leaked in stderr tail: {err}"
+        );
+    }
+
+    #[test]
+    fn classify_acp_session_resume_error_covers_all_classes() {
+        assert_eq!(
+            super::classify_acp_session_resume_error(&TaskFlowError::Internal(
+                "request timed out after 20s".into()
+            )),
+            "timeout"
+        );
+        assert_eq!(
+            super::classify_acp_session_resume_error(&TaskFlowError::Internal("请求超时".into())),
+            "timeout"
+        );
+        assert_eq!(
+            super::classify_acp_session_resume_error(&TaskFlowError::Internal(
+                "unknown session id (-32004)".into()
+            )),
+            "session_not_found"
+        );
+        assert_eq!(
+            super::classify_acp_session_resume_error(&TaskFlowError::Internal(
+                "method not found: session/resume (-32601)".into()
+            )),
+            "unsupported"
+        );
+        assert_eq!(
+            super::classify_acp_session_resume_error(&TaskFlowError::Internal(
+                "broken pipe writing stdin".into()
+            )),
+            "transport_or_exit"
+        );
+        assert_eq!(
+            super::classify_acp_session_resume_error(&TaskFlowError::Internal(
+                "401 unauthorized: invalid api key".into()
+            )),
+            "auth_or_config"
+        );
+        assert_eq!(
+            super::classify_acp_session_resume_error(&TaskFlowError::Internal(
+                "unexpected server error".into()
+            )),
+            "other"
         );
     }
 }
