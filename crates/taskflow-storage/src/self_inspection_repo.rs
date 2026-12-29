@@ -1274,7 +1274,13 @@ impl TaskFlowRepo {
             serde_json::to_string(&input.auto_actions).unwrap_or_else(|_| "[]".into());
         let warnings_json = serde_json::to_string(&input.warnings).unwrap_or_else(|_| "[]".into());
         let finished_at = input.status.is_terminal().then(|| now.clone());
-        let normalized_stage2_status = if input.status.is_terminal()
+        let normalized_stage2_status = if input.status == SelfInspectionRunStatus::Cancelled
+            && matches!(
+                input.stage2_status,
+                SelfInspectionStage2Status::Running | SelfInspectionStage2Status::DeferredBusy
+            ) {
+            SelfInspectionStage2Status::Skipped
+        } else if input.status.is_terminal()
             && input.stage2_status == SelfInspectionStage2Status::Running
         {
             if input.status == SelfInspectionRunStatus::Failed {
@@ -1330,7 +1336,10 @@ impl TaskFlowRepo {
         .map_err(db_err)?;
 
         if update_res.rows_affected() > 0 {
-            if register_pending_stage2 {
+            if register_pending_stage2
+                && input.status == SelfInspectionRunStatus::PartialStage1Only
+                && normalized_stage2_status == SelfInspectionStage2Status::DeferredBusy
+            {
                 let _ = ensure_settings_row_tx(&mut tx).await?;
                 let prev_pending: Option<(Option<String>,)> = sqlx::query_as(
                     "SELECT pending_stage2_run_id FROM platform_self_inspection_settings WHERE id = 1",
@@ -4229,6 +4238,45 @@ mod tests {
             .unwrap();
         assert_eq!(
             r2_still.stage2_status,
+            SelfInspectionStage2Status::DeferredBusy
+        );
+        assert_eq!(
+            repo.get_or_init_self_inspection_settings()
+                .await
+                .unwrap()
+                .pending_stage2_run_id
+                .as_deref(),
+            Some(r2.run_id.as_str())
+        );
+
+        // A live RUNNING_STAGE1 run finished as Cancelled + DeferredBusy (rows_affected == 1)
+        // must normalize stage2_status to Skipped and must NOT supersede r2 or hijack pending slot.
+        let r4 = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-29T03:00:00.000Z",
+                "2026-12-29T09:00:00.000Z",
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            )
+            .await
+            .unwrap();
+        let r4_done = repo
+            .finish_self_inspection_run_registering_pending_stage2(mk_input(
+                r4.run_id.clone(),
+                SelfInspectionRunStatus::Cancelled,
+                SelfInspectionStage2Status::DeferredBusy,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r4_done.status, SelfInspectionRunStatus::Cancelled);
+        assert_eq!(r4_done.stage2_status, SelfInspectionStage2Status::Skipped);
+        let r2_after_r4 = repo
+            .get_self_inspection_run(&r2.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            r2_after_r4.stage2_status,
             SelfInspectionStage2Status::DeferredBusy
         );
         assert_eq!(

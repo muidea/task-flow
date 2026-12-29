@@ -4057,6 +4057,38 @@ impl SelfInspectionCoordinator {
             *w = redact_self_inspection_text(w, &secrets);
         }
         if stage2_status == SelfInspectionStage2Status::DeferredBusy {
+            if cancel.is_cancelled() {
+                if transitioned_to_running {
+                    let _ = repo
+                        .finish_self_inspection_run(FinishSelfInspectionRunInput {
+                            run_id: run.run_id.clone(),
+                            status: SelfInspectionRunStatus::Cancelled,
+                            inspected_workspace_ids: run.inspected_workspace_ids,
+                            active_turns_count: run.active_turns_count,
+                            stage1_health_score: run.stage1_health_score,
+                            stage1_metrics: run.stage1_metrics,
+                            stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+                            stage2_status: SelfInspectionStage2Status::Skipped,
+                            stage2_job_id,
+                            stage2_summary: None,
+                            findings: run.findings,
+                            auto_actions: run.auto_actions,
+                            warnings: run.warnings,
+                            error_message: Some("cancelled by administrator".into()),
+                            duration_ms: run.duration_ms + started.elapsed().as_millis() as i64,
+                        })
+                        .await;
+                } else {
+                    let _ = repo
+                        .mark_self_inspection_run_stage2_superseded(
+                            &run.run_id,
+                            SelfInspectionStage2Status::Skipped,
+                            Some("已由管理员取消待执行的 Stage 2 深度诊断。"),
+                        )
+                        .await;
+                }
+                return;
+            }
             if transitioned_to_running {
                 let _ = repo
                     .finish_self_inspection_run_registering_pending_stage2(
@@ -5459,6 +5491,15 @@ impl SelfInspectionCoordinator {
             );
         }
 
+        let finish_stage2_status = if run_cancelled
+            && matches!(
+                stage2_status,
+                SelfInspectionStage2Status::Running | SelfInspectionStage2Status::DeferredBusy
+            ) {
+            SelfInspectionStage2Status::Skipped
+        } else {
+            stage2_status
+        };
         let finish_input = FinishSelfInspectionRunInput {
             run_id: run_id.to_string(),
             status: final_status,
@@ -5467,7 +5508,7 @@ impl SelfInspectionCoordinator {
             stage1_health_score: health_score,
             stage1_metrics: metrics,
             stage2_mode: settings.stage2_mode,
-            stage2_status,
+            stage2_status: finish_stage2_status,
             stage2_job_id,
             stage2_summary,
             findings: output.findings,
@@ -5476,7 +5517,7 @@ impl SelfInspectionCoordinator {
             error_message: None,
             duration_ms: started.elapsed().as_millis() as i64,
         };
-        if deferred_pending {
+        if deferred_pending && !run_cancelled {
             repo.finish_self_inspection_run_registering_pending_stage2(finish_input)
                 .await?;
         } else {
@@ -5539,12 +5580,14 @@ impl SelfInspectionCoordinator {
             TaskFlowError::NotFound(format!("self-inspection run '{run_id}' not found"))
         })?;
         if !run.status.is_terminal() {
-            let normalized_stage2_status =
-                if run.stage2_status == SelfInspectionStage2Status::Running {
-                    SelfInspectionStage2Status::Skipped
-                } else {
-                    run.stage2_status
-                };
+            let normalized_stage2_status = if matches!(
+                run.stage2_status,
+                SelfInspectionStage2Status::Running | SelfInspectionStage2Status::DeferredBusy
+            ) {
+                SelfInspectionStage2Status::Skipped
+            } else {
+                run.stage2_status
+            };
             return repo
                 .finish_self_inspection_run(FinishSelfInspectionRunInput {
                     run_id: run.run_id,
@@ -8643,5 +8686,367 @@ mod tests {
             f.evidence["resume_error_classes"],
             json!({ "session_not_found": 2 })
         );
+    }
+
+    #[tokio::test]
+    async fn rcy_13dee_f01_f02_cancelled_deferred_busy_guards() {
+        use modorch::{prelude::*, *};
+        use std::sync::OnceLock;
+        use taskflow_proto::{
+            CreateNodeRequest, CreateWorkspaceRequest, GitRepoSource, InteractionTimeoutPolicy,
+            MigrateWorkspaceRequest, MigrationMode, NodeHeartbeatRequest, WorkspaceStatus,
+        };
+
+        struct DummyRepoInit(Arc<TaskFlowRepo>);
+        struct DummyRepoInitFactory(Arc<TaskFlowRepo>);
+        impl InitiatorFactory for DummyRepoInitFactory {
+            fn descriptor(&self) -> ComponentDescriptor {
+                ComponentDescriptor::new(ComponentRef::initiator("si-test-repo"))
+            }
+            fn create(&self, _cfg: &ComponentConfig) -> FrameworkResult<Box<dyn Initiator>> {
+                Ok(Box::new(DummyRepoInit(self.0.clone())))
+            }
+        }
+        #[async_trait]
+        impl Lifecycle for DummyRepoInit {}
+        #[async_trait]
+        impl Initiator for DummyRepoInit {
+            fn descriptor(&self) -> ComponentDescriptor {
+                DummyRepoInitFactory(self.0.clone()).descriptor()
+            }
+            fn export_services(&self, publisher: &mut ServicePublisher) -> FrameworkResult<()> {
+                publisher.publish("repo", self.0.clone())
+            }
+        }
+
+        struct RepoCap(Arc<OnceLock<ServiceHandle<TaskFlowRepo>>>);
+        struct RepoCapFactory(Arc<OnceLock<ServiceHandle<TaskFlowRepo>>>);
+        impl ModuleFactory for RepoCapFactory {
+            fn descriptor(&self) -> ComponentDescriptor {
+                let mut d = ComponentDescriptor::new(ComponentRef::module("si-test-cap"));
+                d.requires = vec![ComponentRef::initiator("si-test-repo")];
+                d
+            }
+            fn create(&self, _cfg: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
+                Ok(Box::new(RepoCap(self.0.clone())))
+            }
+        }
+        #[async_trait]
+        impl Lifecycle for RepoCap {
+            async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
+                let h = ctx
+                    .services
+                    .get::<TaskFlowRepo>(&ComponentRef::initiator("si-test-repo"), "repo")?;
+                let _ = self.0.set(h);
+                Ok(())
+            }
+        }
+        #[async_trait]
+        impl Module for RepoCap {
+            fn descriptor(&self) -> ComponentDescriptor {
+                RepoCapFactory(self.0.clone()).descriptor()
+            }
+        }
+
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let repo_arc = Arc::new(repo.clone());
+        let cap_slot = Arc::new(OnceLock::new());
+        let mut builder = ApplicationBuilder::new("si-rcy-13dee-test");
+        builder
+            .register_initiator(DummyRepoInitFactory(repo_arc))
+            .unwrap()
+            .register_module(RepoCapFactory(cap_slot.clone()))
+            .unwrap();
+        let mut sel = ComponentSelection::new();
+        sel.configure(ComponentRef::initiator("si-test-repo"), json!({}));
+        sel.configure(ComponentRef::module("si-test-cap"), json!({}));
+        let app = builder
+            .selection(sel)
+            .resolve_dependencies(DependencyResolution::RequireSelected)
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        let repo_handle = cap_slot.get().expect("repo handle captured").clone();
+
+        let hub = Arc::new(crate::agent_tunnel::AgentTunnelHub::new());
+        hub.register_dummy_connected_for_test("n-f02").await;
+        let transport = AgentTransport::for_test_hub(hub.clone(), "tok-f02".into());
+        let coord = SelfInspectionCoordinator::new(repo_handle, None, transport);
+
+        // Seed online/healthy node and an IDLE workspace bound to n-f02.
+        repo.upsert_node(CreateNodeRequest {
+            node_id: Some("n-f02".into()),
+            name: "n-f02".into(),
+            endpoint: "tunnel://n-f02".into(),
+            zone: "AZ-1".into(),
+            capability_tags: vec![],
+            max_slots: 4,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            host_info: None,
+        })
+        .await
+        .unwrap();
+        repo.record_heartbeat(
+            "n-f02",
+            NodeHeartbeatRequest {
+                report_seq: 1,
+                cpu_usage_pct: 1.0,
+                mem_usage_pct: 10.0,
+                disk_used_mb: 1000,
+                disk_total_mb: 50000,
+                hosted_workspaces: vec![],
+                host_info: None,
+                activating_workspace_ids: None,
+            },
+        )
+        .await
+        .unwrap();
+        let (ws, _) = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: Some("WS-F02".into()),
+                    name: "WS-F02".into(),
+                    owner_group: "default".into(),
+                    common_goal: "g".into(),
+                    retention_policy: Default::default(),
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "main".into(),
+                    },
+                    default_input_timeout: InteractionTimeoutPolicy::default(),
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P1,
+                    required_slots: 1,
+                    disk_quota_mb: 512,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    governance_bindings: vec![],
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let mig_req = MigrateWorkspaceRequest {
+            target_node_id: Some("n-f02".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "test".into(),
+            reason: "bind".into(),
+            force_takeover: false,
+        };
+        let order = repo
+            .create_migration_order(&ws.workspace_id, &mig_req)
+            .await
+            .unwrap();
+        repo.atomic_handover_epoch(
+            &ws.workspace_id,
+            &order.order_id,
+            Some("n-f02"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+
+        let settings = repo
+            .update_self_inspection_settings(taskflow_proto::UpdateSelfInspectionSettingsRequest {
+                stage2_mode: Some(SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs),
+                self_dev_workspace_id: Some(ws.workspace_id.clone()),
+                idle_quiet_mins: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let from = now - ChronoDuration::hours(6);
+        let mk_partial_deferred = |w_from: DateTime<Utc>, w_to: DateTime<Utc>| {
+            let repo = &repo;
+            let ws_id = ws.workspace_id.clone();
+            let from_s = fmt_rfc3339_ms(w_from);
+            let to_s = fmt_rfc3339_ms(w_to);
+            async move {
+                let r = repo
+                    .create_self_inspection_run(
+                        SelfInspectionTriggerKind::Manual,
+                        &from_s,
+                        &to_s,
+                        SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+                    )
+                    .await
+                    .unwrap();
+                repo.finish_self_inspection_run_registering_pending_stage2(
+                    FinishSelfInspectionRunInput {
+                        run_id: r.run_id.clone(),
+                        status: SelfInspectionRunStatus::PartialStage1Only,
+                        inspected_workspace_ids: vec![ws_id],
+                        active_turns_count: 0,
+                        stage1_health_score: 95,
+                        stage1_metrics: json!({}),
+                        stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+                        stage2_status: SelfInspectionStage2Status::DeferredBusy,
+                        stage2_job_id: None,
+                        stage2_summary: None,
+                        findings: vec![],
+                        auto_actions: vec![],
+                        warnings: vec![],
+                        error_message: None,
+                        duration_ms: 5,
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // [F-01] Coordinator execute_stage1_with_transport with pre-cancelled token and DeferredBusy Stage 2
+        // must finish Cancelled + Skipped and preserve existing pending_stage2_run_id (r_prev).
+        let r_prev = mk_partial_deferred(from, now).await;
+        // Disconnect tunnel so Stage 2 idle readiness returns DeferredBusy without advancing state.
+        hub.disconnect_node("n-f02").await;
+        let r_f01 = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                &fmt_rfc3339_ms(from),
+                &fmt_rfc3339_ms(now),
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            )
+            .await
+            .unwrap();
+        let cancel_f01 = CancellationToken::new();
+        cancel_f01.cancel();
+        let counters = ControlRuntimeAnomalyCounters::new();
+        coord
+            .execute_stage1_with_transport(
+                &repo,
+                None,
+                &counters,
+                &coord.transport,
+                None,
+                r_f01.run_id.clone(),
+                SelfInspectionTriggerKind::Manual,
+                from,
+                now,
+                settings.clone(),
+                SelfInspectionRunStage2Directive::Force,
+                cancel_f01,
+                Instant::now(),
+            )
+            .await;
+        let r_f01_after = repo
+            .get_self_inspection_run(&r_f01.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_f01_after.status, SelfInspectionRunStatus::Cancelled);
+        assert_eq!(
+            r_f01_after.stage2_status,
+            SelfInspectionStage2Status::Skipped
+        );
+        let r_prev_after = repo
+            .get_self_inspection_run(&r_prev.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            r_prev_after.stage2_status,
+            SelfInspectionStage2Status::DeferredBusy
+        );
+        assert_eq!(
+            repo.get_or_init_self_inspection_settings()
+                .await
+                .unwrap()
+                .pending_stage2_run_id
+                .as_deref(),
+            Some(r_prev.run_id.as_str())
+        );
+
+        // [F-02] Branch A: transitioned_to_running == false with cancelled token -> marks Skipped, does NOT re-register pending slot.
+        let r_a = mk_partial_deferred(from, now).await;
+        repo.set_pending_stage2_run_id(None).await.unwrap();
+        let cancel_a = CancellationToken::new();
+        cancel_a.cancel();
+        coord
+            .resume_pending_stage2_run(&repo, r_a.clone(), &settings, cancel_a)
+            .await;
+        let r_a_after = repo
+            .get_self_inspection_run(&r_a.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_a_after.stage2_status, SelfInspectionStage2Status::Skipped);
+        assert!(
+            r_a_after
+                .warnings
+                .iter()
+                .any(|w| w.contains("已由管理员取消待执行的 Stage 2 深度诊断。")),
+            "expected cancel warning, got {:?}",
+            r_a_after.warnings
+        );
+        assert!(
+            repo.get_or_init_self_inspection_settings()
+                .await
+                .unwrap()
+                .pending_stage2_run_id
+                .is_none()
+        );
+
+        // [F-02] Branch B: transitioned_to_running == true (RPC fails -> DeferredBusy) with cancelled token
+        // -> finishes Cancelled + Skipped with error_message, does NOT re-register pending slot.
+        hub.register_dummy_connected_for_test("n-f02").await;
+        let r_b = mk_partial_deferred(from, now).await;
+        repo.set_pending_stage2_run_id(None).await.unwrap();
+        let repo_disc = repo.clone();
+        let hub_disc = hub.clone();
+        let run_b_id = r_b.run_id.clone();
+        let disc_task = tokio::spawn(async move {
+            for _ in 0..200 {
+                if let Ok(Some(cur)) = repo_disc.get_self_inspection_run(&run_b_id).await
+                    && cur.status == SelfInspectionRunStatus::RunningStage2
+                {
+                    hub_disc.disconnect_node("n-f02").await;
+                    return;
+                }
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        });
+        let cancel_b = CancellationToken::new();
+        cancel_b.cancel();
+        coord
+            .resume_pending_stage2_run(&repo, r_b.clone(), &settings, cancel_b)
+            .await;
+        let _ = disc_task.await;
+        let r_b_after = repo
+            .get_self_inspection_run(&r_b.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_b_after.status, SelfInspectionRunStatus::Cancelled);
+        assert_eq!(r_b_after.stage2_status, SelfInspectionStage2Status::Skipped);
+        assert_eq!(
+            r_b_after.error_message.as_deref(),
+            Some("cancelled by administrator")
+        );
+        assert!(
+            repo.get_or_init_self_inspection_settings()
+                .await
+                .unwrap()
+                .pending_stage2_run_id
+                .is_none()
+        );
+
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }
