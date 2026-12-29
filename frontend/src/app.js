@@ -16850,7 +16850,10 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
   const execSig = (turn.execIds || [])
     .map(id => {
       const ex = execById.get(id);
-      return ex ? `${id}:${ex.status}:${ex.kind}:${ex.name}:${ex.target || ''}` : id;
+      if (!ex) return id;
+      const failKind =
+        ex.status === 'failed' ? classifyEmptyTurnToolFailure([ex])?.kind || 'f' : '';
+      return `${id}:${ex.status}:${failKind}:${ex.kind}:${ex.name}:${ex.target || ''}`;
     })
     .join(',');
   const ans = String(turn.assistantText || '');
@@ -16879,6 +16882,7 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
     w?.work_dir || '',
     w?.active_data_dir || '',
     turn.turnIndex,
+    turn.completed ? 1 : 0,
     turn.optimisticFailed ? 1 : 0,
     autoFixSig,
     reviewAutoFixSig,
@@ -17296,7 +17300,7 @@ function renderAcpTurnCard(turn) {
         ? (hasActiveProgressContext ? '' : '<span class="text-slate-400">正在等待智能体响应...</span>')
         : isCancelledBadge
           ? (recallInfo ? '' : '<span class="text-slate-500">已停止执行</span>')
-          : '';
+          : renderEmptyCompletedTurnFailureNotice(execRefs);
   const hasAssistantBody = Boolean(
     turn.thoughtText ||
       turn.planEntries?.length ||
@@ -44891,6 +44895,34 @@ function formatMarkdownErrorBlock(label, rawError) {
     return `**${label}**：\n\n~~~~text\n${safeBody}\n~~~~`;
   }
   return `**${label}**：\`${raw}\``;
+}
+
+const EMPTY_TURN_PERMISSION_FAILURE_RE =
+  /permission check failed|user denied permission|TaskFlow 权限边界拦截|TaskFlow 已自动拦截|rejected.*permission/i;
+
+function classifyEmptyTurnToolFailure(execRefs) {
+  const failed = Array.isArray(execRefs) ? execRefs.filter(ex => ex && ex.status === 'failed') : [];
+  if (!failed.length) return null;
+  const permHit = failed.find(ex =>
+    EMPTY_TURN_PERMISSION_FAILURE_RE.test(
+      `${ex.output || ''}\n${ex.name || ''}\n${ex.detail || ''}`
+    )
+  );
+  const primary = permHit || failed[0];
+  return {
+    kind: permHit ? 'permission' : 'tool_failed',
+    count: failed.length,
+    primaryLabel: String(primary.target || primary.name || primary.exec_id || 'tool').slice(0, 140),
+  };
+}
+
+function renderEmptyCompletedTurnFailureNotice(execRefs) {
+  const info = classifyEmptyTurnToolFailure(execRefs);
+  if (!info) return '';
+  if (info.kind === 'permission') {
+    return `<div data-empty-turn-failure-notice="permission" class="px-3 py-2 rounded-xl border border-amber-200 bg-amber-50/90 text-amber-900 text-[11px] leading-relaxed">⚠ <b>本轮在工具权限被拒绝后提前结束</b>：<code>${esc(info.primaryLabel)}</code>。请展开上方失败的工具记录查看边界拦截原因。</div>`;
+  }
+  return `<div data-empty-turn-failure-notice="tool_failed" class="px-3 py-2 rounded-xl border border-rose-200 bg-rose-50/90 text-rose-900 text-[11px] leading-relaxed">⚠ <b>本轮在工具调用失败后提前结束（共 ${info.count} 项失败）</b>：<code>${esc(info.primaryLabel)}</code>。请展开上方失败的工具记录查看详细输出。</div>`;
 }
 
 function renderLiveGuardProgressHtml(execRefs, turnCompleted) {

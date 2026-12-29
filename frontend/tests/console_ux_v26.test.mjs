@@ -3019,6 +3019,90 @@ test('openLiveConsole does not force ACTIVE empty snapshot into PTY and #wc-pty-
   pendingTimers.clear();
 });
 
+test('renderAcpTurnCard surfaces empty completed turn failure notice for permission denial and generic tool failure', () => {
+  const { app, pendingTimers } = createConsoleUxHarness();
+  app.state.liveConsole.wsId = 'WS-EMPTY-FAIL';
+  app.state.liveConsole.sessionKey = 'main';
+  app.state.liveConsole.executions = [
+    {
+      exec_id: 'tc-perm',
+      session_key: 'main',
+      kind: 'tool',
+      name: 'read_file',
+      target: '/home/u/.cargo/registry/src/windows-service-0.8.1/src/service.rs',
+      status: 'failed',
+      output: 'permission check failed for read_file: user denied permission for read_file(...)',
+      detail: 'type=read',
+    },
+    {
+      exec_id: 'tc-gen',
+      session_key: 'main',
+      kind: 'command',
+      name: 'cargo check',
+      target: 'cargo check',
+      status: 'failed',
+      output: 'exit status 101',
+      detail: 'type=execute',
+    },
+    {
+      exec_id: 'tc-ok',
+      session_key: 'main',
+      kind: 'tool',
+      name: 'read_file',
+      target: 'src/main.rs',
+      status: 'completed',
+      output: 'fn main() {}',
+      detail: 'type=read',
+    },
+  ];
+  const makeTurn = (turnIndex, execIds, overrides = {}) => {
+    const turn = {
+      turnIndex,
+      userText: '继续',
+      assistantText: '',
+      thoughtText: '',
+      planEntries: [],
+      execIds,
+      completed: true,
+      stopReason: 'end_turn',
+      ...overrides,
+    };
+    app.state.liveConsole.turnsBySession.main = {
+      turnOrder: [turnIndex],
+      turns: { [turnIndex]: turn },
+    };
+    return turn;
+  };
+
+  // 1) Empty completed turn with permission-denied tool failure shows amber permission notice without mutating assistantText
+  const permTurn = makeTurn(24, ['tc-perm']);
+  const permHtml = app.renderAcpTurnCard(permTurn);
+  assert.equal(permTurn.assistantText, '');
+  assert.ok(permHtml.includes('data-empty-turn-failure-notice="permission"'));
+  assert.ok(permHtml.includes('本轮在工具权限被拒绝后提前结束'));
+  assert.ok(permHtml.includes('windows-service-0.8.1/src/service.rs'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(permHtml), 'must keep zero-inline CSP');
+
+  // 2) Empty completed turn with generic failed tool shows rose tool_failed notice
+  const genTurn = makeTurn(25, ['tc-gen']);
+  const genHtml = app.renderAcpTurnCard(genTurn);
+  assert.equal(genTurn.assistantText, '');
+  assert.ok(genHtml.includes('data-empty-turn-failure-notice="tool_failed"'));
+  assert.ok(genHtml.includes('本轮在工具调用失败后提前结束（共 1 项失败）'));
+
+  // 3) Normal turn with assistant text, cancelled turn, or succeeded tool-only turn must NOT show notice
+  const textTurn = makeTurn(26, ['tc-perm'], { assistantText: '已改为通过 run_command 读取依赖源码。' });
+  assert.ok(!app.renderAcpTurnCard(textTurn).includes('data-empty-turn-failure-notice='));
+
+  const cancelTurn = makeTurn(27, ['tc-perm'], { stopReason: 'cancelled' });
+  assert.ok(!app.renderAcpTurnCard(cancelTurn).includes('data-empty-turn-failure-notice='));
+
+  const okTurn = makeTurn(28, ['tc-ok']);
+  assert.ok(!app.renderAcpTurnCard(okTurn).includes('data-empty-turn-failure-notice='));
+
+  pendingTimers.clear();
+});
+
 test('task workspaces list (table & kanban) matches top dropdown 8-state status display, edge cases, XSS escaping, and shared CSS rules', async () => {
   const { app, doc, domById, createEl } = createConsoleUxHarness();
   const wcMock = wireWorkspaceSwitcherDomMock(doc, domById, createEl, 'wc');

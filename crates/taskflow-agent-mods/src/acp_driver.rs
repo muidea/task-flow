@@ -2162,6 +2162,229 @@ fn expand_acp_dir_var<'a>(
     Ok(std::borrow::Cow::Borrowed(trimmed))
 }
 
+fn env_override_or_process(ws_env: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    if ws_env.contains_key(key) {
+        return ws_env
+            .get(key)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn join_expanded_dir_prefix(dir_str: &str, rest: &str) -> Option<String> {
+    let base = dir_str.trim();
+    if base.is_empty() {
+        return None;
+    }
+    let joined = if rest.is_empty() {
+        base.to_string()
+    } else {
+        format!("{}{}", base.trim_end_matches(['/', '\\']), rest)
+    };
+    Path::new(&joined).is_absolute().then_some(joined)
+}
+
+fn expand_readonly_toolchain_path_var<'a>(
+    trimmed: &'a str,
+    ws_env: &BTreeMap<String, String>,
+) -> Option<std::borrow::Cow<'a, str>> {
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        let home = env_override_or_process(ws_env, "HOME")
+            .or_else(|| env_override_or_process(ws_env, "USERPROFILE"))?;
+        let rest = &trimmed[1..];
+        return join_expanded_dir_prefix(&home, rest).map(std::borrow::Cow::Owned);
+    }
+    for var_name in [
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "GOMODCACHE",
+        "GOPATH",
+        "GOROOT",
+    ] {
+        let braced = format!("${{{var_name}}}");
+        let bare = format!("${var_name}");
+        let rest_opt = trimmed
+            .strip_prefix(&braced)
+            .or_else(|| trimmed.strip_prefix(&bare));
+        if let Some(rest) = rest_opt
+            && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\'))
+        {
+            let raw_val = env_override_or_process(ws_env, var_name)?;
+            let dir_str = if var_name == "GOPATH" {
+                std::env::split_paths(&raw_val)
+                    .find(|p| !p.as_os_str().is_empty())?
+                    .to_string_lossy()
+                    .to_string()
+            } else {
+                raw_val
+            };
+            return join_expanded_dir_prefix(&dir_str, rest).map(std::borrow::Cow::Owned);
+        }
+    }
+    Path::new(trimmed)
+        .is_absolute()
+        .then_some(std::borrow::Cow::Borrowed(trimmed))
+}
+
+fn collect_readonly_toolchain_cache_roots(
+    ws_dir: &Path,
+    ws_env: &BTreeMap<String, String>,
+) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(cargo_home) = env_override_or_process(ws_env, "CARGO_HOME") {
+        let base = PathBuf::from(cargo_home);
+        candidates.push(base.join("registry").join("src"));
+        candidates.push(base.join("git").join("checkouts"));
+    }
+    if let Some(rustup_home) = env_override_or_process(ws_env, "RUSTUP_HOME") {
+        candidates.push(PathBuf::from(rustup_home).join("toolchains"));
+    }
+    if let Some(gomodcache) = env_override_or_process(ws_env, "GOMODCACHE") {
+        candidates.push(PathBuf::from(gomodcache));
+    }
+    if let Some(gopath) = env_override_or_process(ws_env, "GOPATH") {
+        for entry in std::env::split_paths(&gopath) {
+            if !entry.as_os_str().is_empty() {
+                candidates.push(entry.join("pkg").join("mod"));
+            }
+        }
+    }
+    if let Some(goroot) = env_override_or_process(ws_env, "GOROOT") {
+        candidates.push(PathBuf::from(goroot).join("src"));
+    }
+
+    let mut homes: Vec<String> = Vec::new();
+    for home_key in ["HOME", "USERPROFILE"] {
+        if let Some(h) = env_override_or_process(ws_env, home_key)
+            && !homes.iter().any(|existing| existing == &h)
+        {
+            homes.push(h);
+        }
+    }
+    for home in &homes {
+        let h = PathBuf::from(home);
+        candidates.push(h.join(".cargo").join("registry").join("src"));
+        candidates.push(h.join(".cargo").join("git").join("checkouts"));
+        candidates.push(h.join(".rustup").join("toolchains"));
+        candidates.push(h.join("go").join("pkg").join("mod"));
+    }
+    #[cfg(unix)]
+    candidates.push(PathBuf::from("/usr/local/go/src"));
+
+    let mut protected: Vec<PathBuf> = Vec::new();
+    for raw in [
+        Some(ws_dir.to_path_buf()),
+        ws_env
+            .get("TASKFLOW_DATA_DIR")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        ws_env
+            .get("TASKFLOW_TMP_DIR")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(homes.into_iter().map(PathBuf::from))
+    {
+        if let Ok(canon) = std::fs::canonicalize(&raw) {
+            protected.push(crate::runtime_resources::strip_win_verbatim(&canon));
+        }
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for cand in candidates {
+        if !cand.is_absolute() {
+            continue;
+        }
+        let Ok(canon) = std::fs::canonicalize(&cand) else {
+            continue;
+        };
+        let canon_root = crate::runtime_resources::strip_win_verbatim(&canon);
+        if canon_root.parent().is_none() {
+            continue;
+        }
+        if protected.iter().any(|p| p.starts_with(&canon_root)) {
+            continue;
+        }
+        if !roots.iter().any(|r| r == &canon_root) {
+            roots.push(canon_root);
+        }
+    }
+    roots
+}
+
+fn resolve_acp_readonly_toolchain_cache_path(
+    ws_dir: &Path,
+    ws_env: &BTreeMap<String, String>,
+    raw_path: &str,
+    allow_root_itself: bool,
+    allow_nonexistent_tail: bool,
+) -> Option<(String, PathBuf)> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = expand_readonly_toolchain_path_var(trimmed, ws_env)?;
+    let target_path = Path::new(expanded.as_ref());
+    if !target_path.is_absolute() {
+        return None;
+    }
+    let roots = collect_readonly_toolchain_cache_roots(ws_dir, ws_env);
+    if roots.is_empty() {
+        return None;
+    }
+
+    let resolved = if !allow_nonexistent_tail || std::fs::symlink_metadata(target_path).is_ok() {
+        let canon = std::fs::canonicalize(target_path).ok()?;
+        crate::runtime_resources::strip_win_verbatim(&canon)
+    } else {
+        if target_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
+        let mut cursor = Some(target_path);
+        let mut found: Option<PathBuf> = None;
+        while let Some(cur) = cursor {
+            if std::fs::symlink_metadata(cur).is_ok() {
+                let mut base =
+                    crate::runtime_resources::strip_win_verbatim(&std::fs::canonicalize(cur).ok()?);
+                for part in tail_parts.into_iter().rev() {
+                    base.push(part);
+                }
+                found = Some(base);
+                break;
+            }
+            let Some(name) = cur.file_name() else {
+                break;
+            };
+            tail_parts.push(name.to_os_string());
+            cursor = cur.parent();
+        }
+        found?
+    };
+
+    for canon_root in &roots {
+        if resolved.starts_with(canon_root) && (allow_root_itself || resolved != *canon_root) {
+            let clean = match resolved.strip_prefix(canon_root) {
+                Ok(rel) if !rel.as_os_str().is_empty() => rel.to_string_lossy().replace('\\', "/"),
+                _ => resolved.to_string_lossy().replace('\\', "/"),
+            };
+            return Some((clean, resolved));
+        }
+    }
+    None
+}
+
 fn resolve_acp_path_contained(
     ws_dir: &Path,
     ws_env: &BTreeMap<String, String>,
@@ -2296,8 +2519,13 @@ async fn handle_server_request_with_mode(
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or((-32602, "missing 'path'".to_string()))?;
-            let (_, clean, full, _) = resolve_acp_path_contained(ws_dir, ws_env, raw_path, false)
-                .map_err(|e| (-32001, e.to_string()))?;
+            let (clean, full) = match resolve_acp_path_contained(ws_dir, ws_env, raw_path, false) {
+                Ok((_, c, f, _)) => (c, f),
+                Err(primary_err) => resolve_acp_readonly_toolchain_cache_path(
+                    ws_dir, ws_env, raw_path, false, false,
+                )
+                .ok_or_else(|| (-32001, primary_err.to_string()))?,
+            };
             if crate::runtime_resources::is_blocked_runtime_secret_path(
                 ws_dir,
                 tmp_dir_opt.as_deref(),
@@ -2798,28 +3026,88 @@ async fn handle_permission_request(
         }
     }
 
+    let is_readonly_kind = matches!(
+        kind_str.trim().to_ascii_lowercase().as_str(),
+        "read" | "search" | "think"
+    );
+    let orig_tool_call_id = tool_call
+        .get("toolCallId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
     let tmp_dir_opt = ws_env
         .get("TASKFLOW_TMP_DIR")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     // 1) Strictly reject any tool call targeting a path outside allowed workspace/data/tmp roots
+    //    (read-only kinds may also access allowlisted dependency source/stdlib caches)
     //    or runtime secret files.
     if let Some(locs) = tool_call.get("locations").and_then(|v| v.as_array()) {
         for loc in locs {
             if let Some(path) = loc.get("path").and_then(|v| v.as_str()) {
-                let contained = resolve_acp_path_contained(ws_dir, ws_env, path, true);
-                let blocked_secret = contained.as_ref().is_ok_and(|(_, _, full, _)| {
+                let resolved_full = match resolve_acp_path_contained(ws_dir, ws_env, path, true) {
+                    Ok((_, _, full, _)) => Some(full),
+                    Err(_) if is_readonly_kind => {
+                        resolve_acp_readonly_toolchain_cache_path(ws_dir, ws_env, path, true, true)
+                            .map(|(_, full)| full)
+                    }
+                    Err(_) => None,
+                };
+                let blocked_secret = resolved_full.as_ref().is_some_and(|full| {
                     crate::runtime_resources::is_blocked_runtime_secret_path(
                         ws_dir,
                         tmp_dir_opt.as_deref(),
                         full,
                     ) || crate::runtime_resources::is_blocked_control_runtime_file(ws_dir, full)
                 });
-                if contained.is_err() || blocked_secret {
+                if resolved_full.is_none() || blocked_secret {
+                    let reason = if blocked_secret {
+                        "blocked_secret"
+                    } else {
+                        "outside_allowed_roots"
+                    };
+                    tracing::warn!(
+                        kind = %kind_str,
+                        title = %title,
+                        reason = %reason,
+                        path = %path,
+                        "auto-rejected ACP permission request outside allowed boundary"
+                    );
+                    if let Some(bridge) = bridge_slot.read().await.clone() {
+                        let guard_id_base =
+                            orig_tool_call_id.map(|s| s.to_string()).unwrap_or_else(|| {
+                                Uuid::new_v4().simple().to_string()[..8].to_string()
+                            });
+                        let detail_msg = if blocked_secret {
+                            format!(
+                                "TaskFlow 已自动拦截敏感运行时文件访问请求（{path}）。请使用 $TASKFLOW_SSH_CONFIG 或环境变量，不要直接读取私钥或控制面凭据。"
+                            )
+                        } else if is_readonly_kind {
+                            format!(
+                                "TaskFlow 已自动拦截越界只读路径权限请求（{path}）。允许的根目录：工作目录 / 数据目录 / 临时目录；只读操作额外允许 Cargo/Rustup/Go 依赖源码缓存。"
+                            )
+                        } else {
+                            format!(
+                                "TaskFlow 已自动拦截越界路径权限请求（{path}）。非只读操作仅允许在工作目录 / 数据目录 / 临时目录内执行。"
+                            )
+                        };
+                        let _ = bridge.event_tx.send(AcpNotificationEvent {
+                            kind: SessionUpdateKind::ToolCallUpdate,
+                            payload: json!({
+                                "toolCallId": format!("tf-perm-guard-{guard_id_base}"),
+                                "kind": kind_str,
+                                "status": "failed",
+                                "title": format!("TaskFlow 权限边界拦截: {title}"),
+                                "locations": [{ "path": path }],
+                                "rawOutput": detail_msg
+                            }),
+                        });
+                    }
                     let reject_opt = options
                         .iter()
-                        .find(|(_, _, k)| k.starts_with("reject"))
+                        .find(|(_, _, k)| k == "reject_once")
+                        .or_else(|| options.iter().find(|(_, _, k)| k.starts_with("reject")))
                         .map(|(id, _, _)| id.clone());
                     return Ok(match reject_opt {
                         Some(id) => json!({ "outcome": { "outcome": "selected", "optionId": id } }),
@@ -2845,10 +3133,6 @@ async fn handle_permission_request(
 
     let cache_key = format!("{}:{}", kind_str.to_lowercase(), title);
     let already_allowed_always = bridge.allow_always_keys.lock().await.contains(&cache_key);
-    let is_readonly_kind = matches!(
-        kind_str.trim().to_ascii_lowercase().as_str(),
-        "read" | "search" | "think"
-    );
 
     if bridge.permission_mode == AcpPermissionMode::ReadOnly {
         if is_readonly_kind {
@@ -4731,5 +5015,336 @@ for line in sys.stdin:
             )),
             "other"
         );
+    }
+
+    #[tokio::test]
+    async fn readonly_toolchain_cache_allows_reads_and_blocks_writes_secrets_and_escapes() {
+        use super::{
+            ActiveTurnBridge, BridgeSlot, handle_permission_request, handle_server_request,
+        };
+        use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock, mpsc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws_dir = dir.path().join("ws");
+        let data_dir = dir.path().join("data");
+        let tmp_dir = dir.path().join("tmp");
+        let home_dir = dir.path().join("home");
+        let cargo_home = dir.path().join("cargo-home");
+        let rustup_home = dir.path().join("rustup-home");
+        let gomodcache = dir.path().join("gomodcache");
+        let gopath = dir.path().join("gopath");
+        let goroot = dir.path().join("goroot");
+        let outside_dir = dir.path().join("outside");
+
+        let cargo_src = cargo_home
+            .join("registry/src/index.crates.io-test/windows-service-0.8.1/src/service.rs");
+        let cargo_git = cargo_home.join("git/checkouts/foo-123/rev/src/lib.rs");
+        let cargo_creds = cargo_home.join("credentials.toml");
+        let cargo_cfg = cargo_home.join("config.toml");
+        let rustup_std = rustup_home.join("toolchains/stable/lib/rustlib/src/lib.rs");
+        let gomod_file = gomodcache.join("example.com/pkg@v1.0.0/mod.go");
+        let gopath_file = gopath.join("pkg/mod/example.com/other@v1.0.0/other.go");
+        let goroot_file = goroot.join("src/fmt/print.go");
+        let ssh_key = home_dir.join(".ssh/id_rsa");
+        let home_secret = home_dir.join("secret.txt");
+        let outside_secret = outside_dir.join("secret.txt");
+
+        for d in [&ws_dir, &data_dir, &tmp_dir, &outside_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for f in [
+            &cargo_src,
+            &cargo_git,
+            &cargo_creds,
+            &cargo_cfg,
+            &rustup_std,
+            &gomod_file,
+            &gopath_file,
+            &goroot_file,
+            &ssh_key,
+            &home_secret,
+            &outside_secret,
+        ] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&cargo_src, "pub struct Service;\nSECRET_VAL").unwrap();
+        std::fs::write(&cargo_git, "pub fn git_crate() {}").unwrap();
+        std::fs::write(&cargo_creds, "token = \"cargo-secret\"").unwrap();
+        std::fs::write(&cargo_cfg, "[registries]").unwrap();
+        std::fs::write(&rustup_std, "pub mod std {}").unwrap();
+        std::fs::write(&gomod_file, "package pkg").unwrap();
+        std::fs::write(&gopath_file, "package other").unwrap();
+        std::fs::write(&goroot_file, "package fmt").unwrap();
+        std::fs::write(&ssh_key, "SSH PRIVATE KEY").unwrap();
+        std::fs::write(&home_secret, "HOME SECRET").unwrap();
+        std::fs::write(&outside_secret, "OUTSIDE SECRET").unwrap();
+
+        #[cfg(unix)]
+        let (evil_symlink, dangling_symlink) = {
+            let evil = cargo_home.join("registry/src/evil_link");
+            let dangling = cargo_home.join("registry/src/dangling_link");
+            std::os::unix::fs::symlink(&outside_secret, &evil).unwrap();
+            std::os::unix::fs::symlink(outside_dir.join("missing.txt"), &dangling).unwrap();
+            (evil, dangling)
+        };
+
+        let mut ws_env = BTreeMap::new();
+        ws_env.insert(
+            "TASKFLOW_DATA_DIR".into(),
+            data_dir.to_string_lossy().to_string(),
+        );
+        ws_env.insert(
+            "TASKFLOW_TMP_DIR".into(),
+            tmp_dir.to_string_lossy().to_string(),
+        );
+        ws_env.insert("HOME".into(), home_dir.to_string_lossy().to_string());
+        ws_env.insert("USERPROFILE".into(), String::new());
+        ws_env.insert(
+            "CARGO_HOME".into(),
+            cargo_home.to_string_lossy().to_string(),
+        );
+        ws_env.insert(
+            "RUSTUP_HOME".into(),
+            rustup_home.to_string_lossy().to_string(),
+        );
+        ws_env.insert(
+            "GOMODCACHE".into(),
+            gomodcache.to_string_lossy().to_string(),
+        );
+        ws_env.insert("GOPATH".into(), gopath.to_string_lossy().to_string());
+        ws_env.insert("GOROOT".into(), goroot.to_string_lossy().to_string());
+
+        let terminals = Arc::new(Mutex::new(HashMap::new()));
+        let redactor: SharedRedactor = Arc::new(std::sync::RwLock::new(Arc::new(
+            crate::runtime_resources::SecretRedactor::from_entries(&[
+                taskflow_proto::ResolvedSecretEntry {
+                    alias: "dep_secret".into(),
+                    value: "SECRET_VAL".into(),
+                },
+            ]),
+        )));
+        let options = json!([
+            { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+            { "optionId": "reject_always", "name": "Reject always", "kind": "reject_always" },
+            { "optionId": "reject_once", "name": "Reject once", "kind": "reject_once" }
+        ]);
+
+        // Test both AutoInWorkspace and ReadOnly permission modes approve read/search on allowlisted caches.
+        for mode in [
+            AcpPermissionMode::AutoInWorkspace,
+            AcpPermissionMode::ReadOnly,
+        ] {
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let (stderr_tx, _stderr_rx) = mpsc::unbounded_channel();
+            let (permission_tx, _permission_rx) = mpsc::unbounded_channel();
+            let bridge = Arc::new(ActiveTurnBridge {
+                permission_mode: mode,
+                allow_always_keys: Arc::new(TokioMutex::new(HashSet::new())),
+                event_tx,
+                stderr_tx,
+                permission_tx,
+            });
+            let slot: BridgeSlot = Arc::new(TokioRwLock::new(Some(bridge)));
+
+            for (kind, allowed_path) in [
+                ("read", cargo_src.to_string_lossy().to_string()),
+                ("search", cargo_git.to_string_lossy().to_string()),
+                ("read", rustup_std.to_string_lossy().to_string()),
+                ("read", gomod_file.to_string_lossy().to_string()),
+                ("read", gopath_file.to_string_lossy().to_string()),
+                ("read", goroot_file.to_string_lossy().to_string()),
+                ("read", "$CARGO_HOME/registry/src/index.crates.io-test/windows-service-0.8.1/src/service.rs".to_string()),
+            ] {
+                let res = handle_permission_request(
+                    &json!({
+                        "toolCall": {
+                            "toolCallId": "tc-ok",
+                            "kind": kind,
+                            "title": "read dep",
+                            "locations": [{ "path": allowed_path }]
+                        },
+                        "options": options.clone()
+                    }),
+                    &ws_dir,
+                    &ws_env,
+                    &slot,
+                )
+                .await
+                .unwrap();
+                assert_eq!(res["outcome"]["optionId"], "allow_once", "mode={mode:?} kind={kind} path={allowed_path}");
+            }
+            assert!(
+                event_rx.try_recv().is_err(),
+                "no guard event on allowed read"
+            );
+        }
+
+        // fs/read_text_file succeeds on allowlisted cache with redaction intact; fs/write_text_file fails.
+        let slot_rw: BridgeSlot = Arc::new(TokioRwLock::new(None));
+        let read_ok = handle_server_request(
+            "fs/read_text_file",
+            &json!({ "path": cargo_src.to_string_lossy() }),
+            &ws_dir,
+            &ws_env,
+            &slot_rw,
+            &terminals,
+            &redactor,
+        )
+        .await
+        .unwrap();
+        let read_txt = read_ok["content"].as_str().unwrap();
+        assert!(read_txt.contains("pub struct Service;"));
+        assert!(
+            !read_txt.contains("SECRET_VAL"),
+            "redactor must run on toolchain cache reads"
+        );
+
+        let write_err = handle_server_request(
+            "fs/write_text_file",
+            &json!({ "path": cargo_src.to_string_lossy(), "content": "hacked" }),
+            &ws_dir,
+            &ws_env,
+            &slot_rw,
+            &terminals,
+            &redactor,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(write_err.0, -32001);
+
+        // Non-readonly edit/execute, bare CARGO_HOME files, ~/.ssh, traversal, and symlinks must be rejected
+        // with reject_once (NOT reject_always) and emit diagnostic ToolCallUpdate on bridge.event_tx.
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (stderr_tx, _stderr_rx) = mpsc::unbounded_channel();
+        let (permission_tx, _permission_rx) = mpsc::unbounded_channel();
+        let slot_diag: BridgeSlot = Arc::new(TokioRwLock::new(Some(Arc::new(ActiveTurnBridge {
+            permission_mode: AcpPermissionMode::AutoInWorkspace,
+            allow_always_keys: Arc::new(TokioMutex::new(HashSet::new())),
+            event_tx,
+            stderr_tx,
+            permission_tx,
+        }))));
+
+        let mut blocked_cases: Vec<(&str, String)> = vec![
+            ("edit", cargo_src.to_string_lossy().to_string()),
+            ("execute", cargo_src.to_string_lossy().to_string()),
+            ("read", cargo_creds.to_string_lossy().to_string()),
+            ("read", cargo_cfg.to_string_lossy().to_string()),
+            ("read", ssh_key.to_string_lossy().to_string()),
+            (
+                "read",
+                format!(
+                    "{}/registry/src/../../credentials.toml",
+                    cargo_home.to_string_lossy()
+                ),
+            ),
+            (
+                "read",
+                format!(
+                    "{}/registry/src/../nonexistent/credentials.toml",
+                    cargo_home.to_string_lossy()
+                ),
+            ),
+            ("read", outside_secret.to_string_lossy().to_string()),
+        ];
+        #[cfg(unix)]
+        {
+            blocked_cases.push(("read", evil_symlink.to_string_lossy().to_string()));
+            blocked_cases.push(("read", dangling_symlink.to_string_lossy().to_string()));
+        }
+
+        for (idx, (kind, blocked_path)) in blocked_cases.into_iter().enumerate() {
+            let orig_id = format!("tc-blk-{idx}");
+            let res = handle_permission_request(
+                &json!({
+                    "toolCall": {
+                        "toolCallId": orig_id,
+                        "kind": kind,
+                        "title": "blocked op",
+                        "locations": [{ "path": blocked_path }]
+                    },
+                    "options": options.clone()
+                }),
+                &ws_dir,
+                &ws_env,
+                &slot_diag,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                res["outcome"]["outcome"], "selected",
+                "kind={kind} path={blocked_path}"
+            );
+            assert_eq!(
+                res["outcome"]["optionId"], "reject_once",
+                "must prefer reject_once over reject_always for {blocked_path}"
+            );
+            let ev = event_rx
+                .try_recv()
+                .expect("must emit diagnostic ToolCallUpdate");
+            assert_eq!(ev.kind, SessionUpdateKind::ToolCallUpdate);
+            assert_eq!(ev.payload["toolCallId"], format!("tf-perm-guard-{orig_id}"));
+            assert_eq!(ev.payload["status"], "failed");
+            assert!(
+                ev.payload["title"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("TaskFlow 权限边界拦截")
+            );
+
+            if kind == "read" {
+                let err = handle_server_request(
+                    "fs/read_text_file",
+                    &json!({ "path": blocked_path }),
+                    &ws_dir,
+                    &ws_env,
+                    &slot_rw,
+                    &terminals,
+                    &redactor,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    err.0, -32001,
+                    "fs/read_text_file must reject {blocked_path}"
+                );
+            }
+        }
+
+        // Misconfigured GOMODCACHE pointing to HOME must be ignored so home_secret stays blocked.
+        let mut bad_env = ws_env.clone();
+        bad_env.insert("GOMODCACHE".into(), home_dir.to_string_lossy().to_string());
+        let bad_res = handle_permission_request(
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-bad-gomod",
+                    "kind": "read",
+                    "title": "read home secret",
+                    "locations": [{ "path": home_secret.to_string_lossy() }]
+                },
+                "options": options
+            }),
+            &ws_dir,
+            &bad_env,
+            &slot_diag,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_res["outcome"]["optionId"], "reject_once");
+        let _ = event_rx
+            .try_recv()
+            .expect("diagnostic event for bad GOMODCACHE");
+        let bad_read = handle_server_request(
+            "fs/read_text_file",
+            &json!({ "path": home_secret.to_string_lossy() }),
+            &ws_dir,
+            &bad_env,
+            &slot_rw,
+            &terminals,
+            &redactor,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_read.0, -32001);
     }
 }
