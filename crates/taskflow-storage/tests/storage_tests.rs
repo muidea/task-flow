@@ -31590,3 +31590,92 @@ async fn f03_diagnostic_snapshot_per_source_timestamps_and_gov_clear() {
         Some(old_ts.as_str())
     );
 }
+
+#[tokio::test]
+async fn federation_config_role_transition_auto_enables_and_preserves_member_receiver() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    // 1. Initial default config is STANDALONE with member_enabled = false
+    let init = repo.get_or_init_federation_config().await.unwrap();
+    assert_eq!(init.role, taskflow_proto::FederationRole::Standalone);
+    assert!(!init.member_enabled);
+
+    // 2. Enabling member_enabled while staying STANDALONE is rejected with InvalidRequest
+    let err = repo
+        .update_federation_config(taskflow_proto::UpdateFederationConfigRequest {
+            member_enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .expect_err("must reject enabling member_enabled in STANDALONE");
+    assert!(
+        matches!(err, taskflow_proto::TaskFlowError::InvalidRequest(_)),
+        "expected InvalidRequest, got {err:?}"
+    );
+    assert!(err.to_string().contains("STANDALONE"));
+
+    // 3. Transition STANDALONE -> MEMBER with member_enabled=None auto-enables receiver
+    let to_member = repo
+        .update_federation_config(taskflow_proto::UpdateFederationConfigRequest {
+            cluster_name: Some("Edge-1".into()),
+            role: Some(taskflow_proto::FederationRole::Member),
+            member_enabled: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(to_member.role, taskflow_proto::FederationRole::Member);
+    assert!(
+        to_member.member_enabled,
+        "switching to MEMBER without explicit member_enabled must auto-enable receiver"
+    );
+
+    // 4. Explicit disable inside MEMBER stays disabled when updating unrelated fields
+    let paused = repo
+        .update_federation_config(taskflow_proto::UpdateFederationConfigRequest {
+            member_enabled: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(paused.role, taskflow_proto::FederationRole::Member);
+    assert!(!paused.member_enabled);
+
+    let renamed = repo
+        .update_federation_config(taskflow_proto::UpdateFederationConfigRequest {
+            cluster_name: Some("Edge-1-Renamed".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(renamed.role, taskflow_proto::FederationRole::Member);
+    assert_eq!(renamed.cluster_name, "Edge-1-Renamed");
+    assert!(
+        !renamed.member_enabled,
+        "updating cluster_name on paused MEMBER must not auto-reenable receiver"
+    );
+
+    // 5. Transition MEMBER -> HUB forces member_enabled = false
+    let to_hub = repo
+        .update_federation_config(taskflow_proto::UpdateFederationConfigRequest {
+            role: Some(taskflow_proto::FederationRole::Hub),
+            member_enabled: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(to_hub.role, taskflow_proto::FederationRole::Hub);
+    assert!(!to_hub.member_enabled);
+
+    // 6. Transition HUB -> MEMBER with explicit member_enabled=Some(false) respects explicit opt-out
+    let member_opt_out = repo
+        .update_federation_config(taskflow_proto::UpdateFederationConfigRequest {
+            role: Some(taskflow_proto::FederationRole::Member),
+            member_enabled: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(member_opt_out.role, taskflow_proto::FederationRole::Member);
+    assert!(!member_opt_out.member_enabled);
+}

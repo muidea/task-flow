@@ -145,7 +145,7 @@ cargo test --workspace --locked
 
 ## 仓库目录结构
 
-- `crates/`：核心工作区库，包含 `taskflow-proto`（协议与载荷压缩）、`taskflow-storage`（SQLite 存储与 `0001..0043` 迁移）、`taskflow-updater`（自更新模块）、`taskflow-control-mods`（控制面 HTTP/BuiltinGit/调度与 E2E 测试）与 `taskflow-agent-mods`（计算节点 RPC/ACP/Git 同步与裁剪审计）。联邦管理默认要求 `https://`（TLS）；如需对接可信内网/专线明文 `http://` 从属节点，须显式开启成员级 `allow_insecure_http=true`（与 `allow_insecure_loopback` 正交，凭据仍受单通道 `X25519 + ChaCha20-Poly1305` 信封加密，但 Peer Token 与普通元数据无 TLS 保护）。
+- `crates/`：核心工作区库，包含 `taskflow-proto`（协议与载荷压缩）、`taskflow-storage`（SQLite 存储与 `0001..0043` 迁移）、`taskflow-updater`（自更新模块）、`taskflow-control-mods`（控制面 HTTP/BuiltinGit/调度与 E2E 测试）与 `taskflow-agent-mods`（计算节点 RPC/ACP/Git 同步与裁剪审计）。联邦管理默认要求 `https://`（TLS）；如需对接可信内网/专线明文 `http://` 从属节点，须显式开启成员级 `allow_insecure_http=true`（与 `allow_insecure_loopback` 正交，凭据仍受单通道 `X25519 + ChaCha20-Poly1305` 信封加密，但 Peer Token 与普通元数据无 TLS 保护）。联邦纳管成员端前置条件：从 `STANDALONE`/`HUB` 切换 `role=MEMBER` 时默认自动开启 `member_enabled=true`（仍须在成员端签发 Peer Token 后主控方可打开通道；若显式传入或手动关闭 `member_enabled=false` 则暂停受管接入，非 `MEMBER` 角色拒签令牌并在 `channel/open` 返回区分于 `member_enabled=false` 的 `403` 诊断信息）。
 - `bins/`：可执行入口 `taskflow-control` 与 `taskflow-agent`。
 - `frontend/`：内嵌于控制面的 Web 控制台静态资源（`index.html`、`src/{api,app,drafts}.js`、`src/styles.css`、`vendor/`）。
 - `scripts/`：Linux 与 Windows 一键安装/卸载、本地三节点演示集群、打包及冒烟验证脚本（共 14 个脚本）。

@@ -151,6 +151,24 @@ pub(crate) struct FederationCoordinator {
     member_channels: Arc<RwLock<HashMap<String, ActiveFederationChannel>>>,
 }
 
+fn ensure_member_receiver_ready(cfg: &FederationLocalConfig, for_open: bool) -> TaskFlowResult<()> {
+    if cfg.role != FederationRole::Member {
+        return Err(TaskFlowError::Forbidden(format!(
+            "target cluster role is {} (must be MEMBER with member_enabled=true to accept federation channels)",
+            cfg.role.as_str()
+        )));
+    }
+    if !cfg.member_enabled {
+        let msg = if for_open {
+            "member federation receiver is not enabled on this cluster (role=MEMBER, member_enabled=false; enable the passive receiver toggle on the member cluster)"
+        } else {
+            "member federation receiver is disabled on this cluster (role=MEMBER, member_enabled=false)"
+        };
+        return Err(TaskFlowError::Forbidden(msg.into()));
+    }
+    Ok(())
+}
+
 impl FederationCoordinator {
     pub(crate) fn new(repo_handle: ServiceHandle<TaskFlowRepo>) -> Self {
         Self {
@@ -685,11 +703,9 @@ impl FederationCoordinator {
                 .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
             lease.get_or_init_federation_config().await?
         };
-        if cfg.role != FederationRole::Member || !cfg.member_enabled {
+        if let Err(err) = ensure_member_receiver_ready(&cfg, false) {
             self.evict_all_member_channels().await;
-            return Err(TaskFlowError::Forbidden(
-                "member federation receiver is disabled".into(),
-            ));
+            return Err(err);
         }
         let provided_auth = headers
             .get(FEDERATION_CHANNEL_AUTH_HEADER)
@@ -2617,6 +2633,14 @@ pub(crate) async fn create_federation_member_token(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let cfg = lease.get_or_init_federation_config().await?;
+    if cfg.role != FederationRole::Member {
+        return Err(TaskFlowError::Conflict(format!(
+            "local cluster role must be MEMBER to issue federation peer tokens (current role: {})",
+            cfg.role.as_str()
+        ))
+        .into());
+    }
     Ok((
         StatusCode::CREATED,
         Json(lease.create_federation_member_token(req).await?),
@@ -2686,12 +2710,7 @@ pub(crate) async fn post_federation_member_channel_open(
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         lease.get_or_init_federation_config().await?
     };
-    if cfg.role != FederationRole::Member || !cfg.member_enabled {
-        return Err(TaskFlowError::Forbidden(
-            "member federation receiver is not enabled on this cluster".into(),
-        )
-        .into());
-    }
+    ensure_member_receiver_ready(&cfg, true)?;
     let bearer = extract_bearer(&headers).ok_or_else(|| {
         TaskFlowError::Unauthorized("missing Bearer federation peer token".into())
     })?;

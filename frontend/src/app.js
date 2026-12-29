@@ -51985,6 +51985,8 @@ function resetFedTokenModalState() {
   if (issuedBox) issuedBox.classList.add('hidden');
   const issuedVal = document.getElementById('fed-token-issued-value');
   if (issuedVal) issuedVal.textContent = '';
+  const warnEl = document.getElementById('fed-token-receiver-disabled-warn');
+  if (warnEl) warnEl.classList.add('hidden');
 }
 
 function resetFedAssetSyncModalState() {
@@ -52352,18 +52354,25 @@ function renderFederationView({ force = false } = {}) {
         .join('')
     : '<tr><td colspan="6" class="py-4 text-center text-slate-400">尚未签发 Peer Token</td></tr>';
   host.innerHTML = `${errBanner}${roleBar}
-    <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
-      <div class="space-y-0.5">
-        <div class="font-bold text-slate-900">被动受管接入开关（member_enabled）</div>
-        <div class="text-[11px] text-slate-500">关闭时拒绝所有主控接入并立即销毁内存会话密钥；本地所有工作区与托管资产继续独立运行。</div>
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 space-y-2.5 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="space-y-0.5">
+          <div class="font-bold text-slate-900">被动受管接入开关（member_enabled）</div>
+          <div class="text-[11px] text-slate-500">关闭时拒绝所有主控接入并立即销毁内存会话密钥；本地所有工作区与托管资产继续独立运行。</div>
+        </div>
+        <div class="flex items-center gap-2">
+          <label class="inline-flex items-center gap-2 font-semibold text-slate-700">
+            <input id="fed-member-enabled-toggle" type="checkbox" ${cfg?.member_enabled ? 'checked' : ''} class="rounded border-slate-300" />
+            <span>${cfg?.member_enabled ? '已允许主控按需接入' : '已关闭接入（将拒绝主控通道）'}</span>
+          </label>
+          <button type="button" id="fed-open-create-token-btn" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">+ 签发令牌</button>
+        </div>
       </div>
-      <div class="flex items-center gap-2">
-        <label class="inline-flex items-center gap-2 font-semibold text-slate-700">
-          <input id="fed-member-enabled-toggle" type="checkbox" ${cfg?.member_enabled ? 'checked' : ''} class="rounded border-slate-300" />
-          <span>${cfg?.member_enabled ? '已允许主控按需接入' : '已关闭接入'}</span>
-        </label>
-        <button type="button" id="fed-open-create-token-btn" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">+ 签发令牌</button>
-      </div>
+      ${
+        cfg?.member_enabled
+          ? ''
+          : '<div class="p-2.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-[11px] leading-relaxed">当前被动受管接入开关（<code class="font-mono font-semibold">member_enabled</code>）为关闭状态：主控集群发起「开启通道」将被拒绝（<code class="font-mono font-semibold">ERR_FORBIDDEN</code>）。如需接受主控纳管，请先勾选上方开关开启接入。</div>'
+      }
     </div>
     <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden text-xs">
       <div class="px-4 py-3 border-b border-slate-200 font-semibold text-slate-800">已签发 Peer Token（仅保存 SHA-256 摘要）</div>
@@ -52408,6 +52417,12 @@ function openFedTokenModal() {
   if (cidrsEl) cidrsEl.value = '';
   const ttlEl = document.getElementById('fed-token-ttl');
   if (ttlEl) ttlEl.value = '';
+  const receiverWarnEl = document.getElementById('fed-token-receiver-disabled-warn');
+  if (receiverWarnEl) {
+    const receiverDisabled =
+      state.federation?.config?.role === 'MEMBER' && !state.federation?.config?.member_enabled;
+    receiverWarnEl.classList.toggle('hidden', !receiverDisabled);
+  }
   setModalBusyUi('fed-token-modal', 'fed-token-submit-btn', false);
   openModal('fed-token-modal');
   const bodyEl = document.getElementById('fed-token-modal-body');
@@ -52690,6 +52705,7 @@ document.getElementById('topology-federation-view')?.addEventListener('click', a
     const name = document.getElementById('fed-cfg-name')?.value.trim() || '';
     const role = document.getElementById('fed-cfg-role')?.value || 'STANDALONE';
     const idleSecs = Number(document.getElementById('fed-cfg-idle-secs')?.value || 900);
+    const prevRole = state.federation.config?.role || 'STANDALONE';
     state.federation.reqSeq = (state.federation.reqSeq || 0) + 1;
     state.federation.saving = true;
     renderFederationView({ force: true });
@@ -52702,7 +52718,13 @@ document.getElementById('topology-federation-view')?.addEventListener('click', a
       state.federation.config = updated;
       state.federation._cfgDraftDirty = false;
       state.federation._cfgDraft = null;
-      toast('联邦角色配置已保存');
+      if (prevRole !== 'MEMBER' && updated?.role === 'MEMBER' && updated?.member_enabled) {
+        toast('已切换为 MEMBER 从属角色并自动开启被动受管接入开关');
+      } else if (updated?.role === 'MEMBER' && !updated?.member_enabled) {
+        toast('联邦角色配置已保存（注意：被动受管接入开关当前为关闭状态）');
+      } else {
+        toast('联邦角色配置已保存');
+      }
       await refreshFederationView();
     } catch (err) {
       toast(`保存失败: ${err.message}`, true);

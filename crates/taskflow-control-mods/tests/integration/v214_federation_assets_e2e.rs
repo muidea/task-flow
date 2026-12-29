@@ -2467,3 +2467,173 @@ async fn e2e_v214_http_member_opt_in_policy_and_live_flow() {
     hub.shutdown().await;
     member.shutdown().await;
 }
+
+#[tokio::test]
+async fn v214_drf_9d2590_member_receiver_enablement_and_distinct_forbidden_diagnostics() {
+    let hub = FedTestCluster::start("fed-9d2590-hub").await;
+    let member = FedTestCluster::start("fed-9d2590-mem").await;
+    hub.put_config(UpdateFederationConfigRequest {
+        cluster_name: Some("Hub Cluster".into()),
+        role: Some(FederationRole::Hub),
+        ..Default::default()
+    })
+    .await;
+
+    // 1. Default STANDALONE member rejects token issuance (409) and channel/open (403 with role diagnostic).
+    let standalone_tok = member
+        .client
+        .post(format!(
+            "{}/api/v1/federation/member/tokens",
+            member.base_url
+        ))
+        .header("Authorization", member.auth())
+        .json(&CreateFederationMemberTokenRequest {
+            label: "should-fail".into(),
+            scope: FederationTokenScope::AssetsSync,
+            allowed_cidrs: vec![],
+            window_expires_at: None,
+            window_ttl_secs: Some(3600),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(standalone_tok.status(), StatusCode::CONFLICT);
+
+    let standalone_open = member
+        .client
+        .post(format!(
+            "{}/api/v1/federation/member/channel/open",
+            member.base_url
+        ))
+        .bearer_auth("tfed_dummy")
+        .json(&json!({
+            "hub_cluster_id": "CLS-HUB",
+            "hub_cluster_name": "Hub",
+            "hub_ephemeral_pubkey_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(standalone_open.status(), StatusCode::FORBIDDEN);
+    let standalone_err_body = standalone_open.text().await.unwrap();
+    assert!(
+        standalone_err_body.contains("STANDALONE")
+            && standalone_err_body.contains("must be MEMBER"),
+        "expected role diagnostic for STANDALONE, got: {standalone_err_body}"
+    );
+
+    // 2. Switching STANDALONE -> MEMBER with member_enabled=None auto-enables receiver (Web role-save payload).
+    let mem_cfg = member
+        .put_config(UpdateFederationConfigRequest {
+            cluster_name: Some("Member Auto".into()),
+            role: Some(FederationRole::Member),
+            member_enabled: None,
+            default_channel_idle_secs: Some(900),
+        })
+        .await;
+    assert_eq!(mem_cfg.role, FederationRole::Member);
+    assert!(
+        mem_cfg.member_enabled,
+        "transition to MEMBER with member_enabled=None must auto-enable passive receiver"
+    );
+
+    let tok = member
+        .issue_token(CreateFederationMemberTokenRequest {
+            label: "hub-auto".into(),
+            scope: FederationTokenScope::AssetsSync,
+            allowed_cidrs: vec!["127.0.0.0/8".into()],
+            window_expires_at: None,
+            window_ttl_secs: Some(3600),
+        })
+        .await;
+    let reg = hub
+        .register_member(CreateFederationMemberRequest {
+            name: "member-auto".into(),
+            endpoint_url: member.base_url.clone(),
+            peer_token: tok.plaintext_token,
+            allow_insecure_http: false,
+            allow_insecure_loopback: true,
+        })
+        .await;
+    let opened = hub.open_channel(&reg.member_id, None).await;
+    assert!(opened.channel_open);
+
+    // 3. Pausing member_enabled=false evicts channel and Hub channel/open returns distinct member_enabled=false 403.
+    let paused = member
+        .put_config(UpdateFederationConfigRequest {
+            member_enabled: Some(false),
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(paused.role, FederationRole::Member);
+    assert!(!paused.member_enabled);
+
+    // Updating cluster_name while paused keeps member_enabled=false.
+    let renamed = member
+        .put_config(UpdateFederationConfigRequest {
+            cluster_name: Some("Member Auto Renamed".into()),
+            ..Default::default()
+        })
+        .await;
+    assert!(!renamed.member_enabled);
+
+    let disabled_open = hub
+        .client
+        .post(format!(
+            "{}/api/v1/federation/hub/members/{}/channel/open",
+            hub.base_url, reg.member_id
+        ))
+        .header("Authorization", hub.auth())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled_open.status(), StatusCode::FORBIDDEN);
+    let disabled_err_body = disabled_open.text().await.unwrap();
+    assert!(
+        disabled_err_body.contains("member federation receiver is not enabled on this cluster")
+            && disabled_err_body.contains("member_enabled=false"),
+        "expected distinct member_enabled=false diagnostic, got: {disabled_err_body}"
+    );
+
+    // 4. Re-enabling member_enabled=true restores channel/open.
+    let reenabled = member
+        .put_config(UpdateFederationConfigRequest {
+            member_enabled: Some(true),
+            ..Default::default()
+        })
+        .await;
+    assert!(reenabled.member_enabled);
+    let reopened = hub.open_channel(&reg.member_id, None).await;
+    assert!(reopened.channel_open);
+
+    // 5. Switching member to HUB forces member_enabled=false and Hub channel/open reports target role HUB.
+    let switched_hub = member
+        .put_config(UpdateFederationConfigRequest {
+            role: Some(FederationRole::Hub),
+            member_enabled: None,
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(switched_hub.role, FederationRole::Hub);
+    assert!(!switched_hub.member_enabled);
+
+    let role_hub_open = hub
+        .client
+        .post(format!(
+            "{}/api/v1/federation/hub/members/{}/channel/open",
+            hub.base_url, reg.member_id
+        ))
+        .header("Authorization", hub.auth())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(role_hub_open.status(), StatusCode::FORBIDDEN);
+    let role_hub_err_body = role_hub_open.text().await.unwrap();
+    assert!(
+        role_hub_err_body.contains("target cluster role is HUB"),
+        "expected HUB role diagnostic, got: {role_hub_err_body}"
+    );
+
+    hub.shutdown().await;
+    member.shutdown().await;
+}

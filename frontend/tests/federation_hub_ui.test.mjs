@@ -64,6 +64,7 @@ test('v2.14 Phase 2 preserves 5 nav buttons, HTML anchors, and zero-inline CSP i
     'fed-member-http-warn',
     'fed-token-modal',
     'fed-token-form',
+    'fed-token-receiver-disabled-warn',
     'fed-token-issued-box',
     'fed-token-issued-value',
     'fed-asset-sync-modal',
@@ -850,4 +851,105 @@ test('v2.14 Federation HTTP opt-in modal warning, backfill, reset, badge, and su
   assert.ok(appSrc.includes("addEventListener('input', syncFedMemberHttpWarning)"));
   assert.ok(appSrc.includes("addEventListener('change', syncFedMemberHttpWarning)"));
   assert.ok((appSrc.match(/allow_insecure_http:\s*allowHttp/g) || []).length === 2);
+});
+
+test('v2.14 DRF-9D2590 member_enabled disabled warning in MEMBER view, token modal lifecycle, and role-save toast', () => {
+  const makeClassList = (initialHidden = false) => {
+    const classes = new Set(initialHidden ? ['hidden'] : []);
+    return {
+      add(c) {
+        classes.add(c);
+      },
+      remove(c) {
+        classes.delete(c);
+      },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (classes.has(c)) classes.delete(c);
+          else classes.add(c);
+        } else if (force) {
+          classes.add(c);
+        } else {
+          classes.delete(c);
+        }
+      },
+      contains(c) {
+        return classes.has(c);
+      },
+    };
+  };
+  const els = {
+    'topology-federation-view': { innerHTML: '' },
+    'fed-token-modal': { classList: makeClassList(true) },
+    'fed-token-modal-error': { textContent: '', classList: makeClassList(true) },
+    'fed-token-modal-body': { scrollTop: 75 },
+    'fed-token-label': { value: 'stale' },
+    'fed-token-scope': { value: 'FULL_MIGRATE' },
+    'fed-token-cidrs': { value: '10.0.0.0/8' },
+    'fed-token-ttl': { value: '600' },
+    'fed-token-issued-box': { classList: makeClassList(false) },
+    'fed-token-issued-value': { textContent: 'tfed_old' },
+    'fed-token-receiver-disabled-warn': { classList: makeClassList(true) },
+  };
+  const sandbox = {
+    state: {
+      federation: {
+        config: {
+          role: 'MEMBER',
+          cluster_id: 'CLS-MEM',
+          cluster_name: 'Member',
+          member_enabled: false,
+          default_channel_idle_secs: 900,
+        },
+        tokens: [],
+        memberLinks: [],
+        tokenModal: { open: false, submitting: false, issuedToken: '' },
+      },
+    },
+    document: {
+      activeElement: { id: '' },
+      getElementById: id => els[id] || null,
+    },
+    openModal(id) {
+      els[id]?.classList.remove('hidden');
+    },
+    setModalBusyUi() {},
+    esc: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+  };
+  vm.runInNewContext(
+    [
+      extractFunc(appSrc, 'resetFedTokenModalState'),
+      extractFunc(appSrc, 'openFedTokenModal'),
+      extractFunc(appSrc, 'renderFedRoleBarHtml'),
+      extractFunc(appSrc, 'renderFedManagedLinksCardHtml'),
+      extractFunc(appSrc, 'renderFederationView'),
+    ].join('\n'),
+    sandbox
+  );
+
+  // MEMBER with member_enabled=false shows ERR_FORBIDDEN warning banner and token modal warning
+  sandbox.renderFederationView({ force: true });
+  assert.ok(els['topology-federation-view'].innerHTML.includes('已关闭接入（将拒绝主控通道）'));
+  assert.ok(els['topology-federation-view'].innerHTML.includes('ERR_FORBIDDEN'));
+
+  sandbox.openFedTokenModal();
+  assert.equal(els['fed-token-receiver-disabled-warn'].classList.contains('hidden'), false);
+  assert.equal(els['fed-token-modal-body'].scrollTop, 0);
+
+  // resetFedTokenModalState hides the warning again
+  sandbox.resetFedTokenModalState();
+  assert.equal(els['fed-token-receiver-disabled-warn'].classList.contains('hidden'), true);
+
+  // MEMBER with member_enabled=true hides both banners
+  sandbox.state.federation.config.member_enabled = true;
+  sandbox.renderFederationView({ force: true });
+  assert.ok(els['topology-federation-view'].innerHTML.includes('已允许主控按需接入'));
+  assert.ok(!els['topology-federation-view'].innerHTML.includes('ERR_FORBIDDEN'));
+
+  sandbox.openFedTokenModal();
+  assert.equal(els['fed-token-receiver-disabled-warn'].classList.contains('hidden'), true);
+
+  // Role-save handler distinguishes auto-enable and paused MEMBER toasts
+  assert.ok(appSrc.includes('已切换为 MEMBER 从属角色并自动开启被动受管接入开关'));
+  assert.ok(appSrc.includes('联邦角色配置已保存（注意：被动受管接入开关当前为关闭状态）'));
 });

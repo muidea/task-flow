@@ -618,10 +618,20 @@ impl TaskFlowRepo {
             None => cur.cluster_name,
         };
         let role = req.role.unwrap_or(cur.role);
-        let member_enabled = match req.member_enabled {
-            Some(v) => v,
-            None if role != FederationRole::Member => false,
-            None => cur.member_enabled,
+        let member_enabled = if role != FederationRole::Member {
+            if req.member_enabled == Some(true) && req.role.is_none() {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "cannot enable member_enabled while cluster role is {}; switch role to MEMBER first",
+                    role.as_str()
+                )));
+            }
+            false
+        } else {
+            match req.member_enabled {
+                Some(v) => v,
+                None if cur.role != FederationRole::Member => true,
+                None => cur.member_enabled,
+            }
         };
         let default_channel_idle_secs = req
             .default_channel_idle_secs
