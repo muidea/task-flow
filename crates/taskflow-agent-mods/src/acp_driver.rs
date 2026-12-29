@@ -5750,6 +5750,7 @@ for line in sys.stdin:
             permission_tx,
         }))));
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut blocked_cases: Vec<(&str, String)> = vec![
             ("edit", cargo_src.to_string_lossy().to_string()),
             ("execute", cargo_src.to_string_lossy().to_string()),

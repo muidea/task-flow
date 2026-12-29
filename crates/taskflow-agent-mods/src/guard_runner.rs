@@ -10913,7 +10913,6 @@ members = [
         //    and inherits max timeout_secs=240.
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
-        let runs_file = ws.join("runs.txt");
         let direct_js =
             "node -e \"require('fs').appendFileSync('runs.txt', 'ok\\n'); console.log('direct');\"";
         std::fs::write(
@@ -10926,22 +10925,6 @@ members = [
         .unwrap();
         std::fs::write(ws.join("Makefile"), "test:\n\t@npm test\n").unwrap();
 
-        let mut make_rule = mk_rule(
-            "make-wrap-test",
-            vec![],
-            GuardCwdScope::Workspace,
-            "make test",
-            GuardEnforcementMode::Required,
-        );
-        make_rule.timeout_secs = 240;
-        let mut direct_rule = mk_rule(
-            "npm-direct-test",
-            vec![],
-            GuardCwdScope::Workspace,
-            "npm test",
-            GuardEnforcementMode::Required,
-        );
-        direct_rule.timeout_secs = 180;
         let redactor = SecretRedactor::empty();
 
         #[cfg(not(windows))]
@@ -10950,6 +10933,23 @@ members = [
             .output()
             .is_ok_and(|o| o.status.success())
         {
+            let runs_file = ws.join("runs.txt");
+            let mut make_rule = mk_rule(
+                "make-wrap-test",
+                vec![],
+                GuardCwdScope::Workspace,
+                "make test",
+                GuardEnforcementMode::Required,
+            );
+            make_rule.timeout_secs = 240;
+            let mut direct_rule = mk_rule(
+                "npm-direct-test",
+                vec![],
+                GuardCwdScope::Workspace,
+                "npm test",
+                GuardEnforcementMode::Required,
+            );
+            direct_rule.timeout_secs = 180;
             let res = run_governance_guards(GuardExecutionContext {
                 policy: &mk_policy(vec![make_rule.clone(), direct_rule.clone()]),
                 workspace_dir: &ws,

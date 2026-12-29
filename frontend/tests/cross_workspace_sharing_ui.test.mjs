@@ -1947,9 +1947,11 @@ test('rcy_90bb_f03_clear_auto_attach_and_lazy_origin_sync_mode', async () => {
 
   // Also ensure governance profile edit form source sends clear_auto_attach_rules: gpAutoAttachRules === null
   assert.ok(
-    appCodeRaw.includes(
-      'auto_attach_rules: gpAutoAttachRules,\n        clear_auto_attach_rules: gpAutoAttachRules === null,'
-    ),
+    appCodeRaw
+      .replace(/\r\n/g, '\n')
+      .includes(
+        'auto_attach_rules: gpAutoAttachRules,\n        clear_auto_attach_rules: gpAutoAttachRules === null,'
+      ),
     'expected governance profile edit submit to send clear_auto_attach_rules'
   );
 

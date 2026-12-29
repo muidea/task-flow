@@ -966,7 +966,9 @@ test('v2.14 DRF-9D2590 member_enabled disabled warning in MEMBER view, token mod
     'fed-member-enabled-toggle must be disabled while saving'
   );
   assert.ok(
-    appSrc.includes("if (id === 'fed-member-enabled-toggle') {\n    if (state.federation.saving) return;"),
+    appSrc
+      .replace(/\r\n/g, '\n')
+      .includes("if (id === 'fed-member-enabled-toggle') {\n    if (state.federation.saving) return;"),
     'toggle handler must guard against concurrent saving'
   );
 });
