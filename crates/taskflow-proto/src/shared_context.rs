@@ -406,6 +406,406 @@ pub fn extract_markdown_headings(content: &str) -> Vec<SharedDocHeading> {
     out
 }
 
+fn push_bounded_heading(
+    out: &mut Vec<SharedDocHeading>,
+    lines: &[&str],
+    level: u8,
+    title: String,
+    start_idx: usize,
+    end_idx_inclusive: usize,
+) {
+    if out.len() >= 64 || title.is_empty() || lines.is_empty() {
+        return;
+    }
+    let s = start_idx.min(lines.len() - 1);
+    let e = end_idx_inclusive.max(s).min(lines.len() - 1);
+    let section_text = lines[s..=e].join("\n");
+    let full_hash = compute_sha256_hex(section_text.as_bytes());
+    let short_hash = full_hash[..full_hash.len().min(12)].to_string();
+    out.push(SharedDocHeading {
+        level,
+        title,
+        start_line: (s + 1) as u32,
+        end_line: (e + 1) as u32,
+        content_hash: short_hash,
+    });
+}
+
+fn strip_yaml_key(raw_trimmed: &str) -> Option<&str> {
+    let key_part = if let Some(rest) = raw_trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let after = rest[end + 1..].trim_start();
+        if !after.starts_with(':') {
+            return None;
+        }
+        &rest[..end]
+    } else if let Some(rest) = raw_trimmed.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        let after = rest[end + 1..].trim_start();
+        if !after.starts_with(':') {
+            return None;
+        }
+        &rest[..end]
+    } else {
+        let colon = raw_trimmed.find(':')?;
+        let after = &raw_trimmed[colon + 1..];
+        if !after.is_empty() && !after.starts_with(' ') && !after.starts_with('\t') {
+            return None;
+        }
+        raw_trimmed[..colon].trim()
+    };
+    if key_part.is_empty() {
+        None
+    } else {
+        Some(key_part)
+    }
+}
+
+fn extract_openapi_json_headings(content: &str) -> Vec<SharedDocHeading> {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut depth: i32 = 0;
+    let mut section: Option<(&'static str, i32)> = None;
+    let mut in_components_depth: Option<i32> = None;
+    let mut active_entry: Option<(String, usize, i32)> = None;
+    let mut pending_section: Option<&'static str> = None;
+    let mut pending_entry: Option<String> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let mut in_str = false;
+        let mut escape = false;
+        let mut first_key: Option<String> = None;
+        let line_start_depth = depth;
+
+        if trimmed.starts_with('"') {
+            let mut key_end = None;
+            let bytes = trimmed.as_bytes();
+            let mut i = 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    key_end = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            if let Some(end) = key_end {
+                let after = trimmed[end + 1..].trim_start();
+                if after.starts_with(':') {
+                    first_key = Some(trimmed[1..end].to_string());
+                }
+            }
+        }
+
+        if let Some(ref k) = first_key {
+            if line_start_depth == 1 && k == "paths" {
+                pending_section = Some("path");
+            } else if line_start_depth == 1 && k == "components" {
+                if trimmed.contains('{') {
+                    in_components_depth = Some(line_start_depth + 1);
+                } else {
+                    pending_section = Some("components");
+                }
+            } else if in_components_depth == Some(line_start_depth) && k == "schemas" {
+                pending_section = Some("schema");
+            } else if let Some((kind, sec_depth)) = section
+                && line_start_depth == sec_depth
+                && active_entry.is_none()
+            {
+                let valid = if kind == "path" {
+                    k.starts_with('/')
+                } else {
+                    true
+                };
+                if valid {
+                    pending_entry = Some(format!("{kind} {k}"));
+                }
+            }
+        }
+
+        for ch in trimmed.chars() {
+            if in_str {
+                if escape {
+                    escape = false;
+                } else if ch == '\\' {
+                    escape = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '{' => {
+                    depth += 1;
+                    if let Some(ps) = pending_section.take() {
+                        if ps == "components" {
+                            in_components_depth = Some(depth);
+                        } else {
+                            section = Some((ps, depth));
+                        }
+                    } else if let Some(title) = pending_entry.take() {
+                        active_entry = Some((clip_heading_title(&title, 80), idx, depth));
+                    }
+                }
+                '}' => {
+                    if let Some((ref title, start_idx, entry_depth)) = active_entry
+                        && depth == entry_depth
+                    {
+                        push_bounded_heading(&mut out, &lines, 2, title.clone(), start_idx, idx);
+                        active_entry = None;
+                    }
+                    if let Some((_, sec_depth)) = section
+                        && depth == sec_depth
+                    {
+                        section = None;
+                    }
+                    if in_components_depth == Some(depth) {
+                        in_components_depth = None;
+                    }
+                    depth = (depth - 1).max(0);
+                }
+                _ => {}
+            }
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    out
+}
+
+/// Extracts deterministic OpenAPI route (`paths`) and schema (`components.schemas`) entries
+/// with 1-based line ranges and 12-hex SHA-256 content hashes from YAML or JSON documents.
+pub fn extract_openapi_headings(content: &str) -> Vec<SharedDocHeading> {
+    if content.trim_start().starts_with('{') {
+        return extract_openapi_json_headings(content);
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum YamlSection {
+        None,
+        Paths,
+        Components,
+        Schemas,
+    }
+    let mut sec = YamlSection::None;
+    let mut sec_child_indent: Option<usize> = None;
+    let mut cur_entry: Option<(String, usize, usize)> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed_start = line.trim_start();
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - trimmed_start.len();
+
+        if let Some((ref title, start_idx, entry_indent)) = cur_entry
+            && indent <= entry_indent
+        {
+            let end_idx = idx.saturating_sub(1).max(start_idx);
+            push_bounded_heading(&mut out, &lines, 2, title.clone(), start_idx, end_idx);
+            cur_entry = None;
+        }
+
+        let Some(key) = strip_yaml_key(trimmed_start) else {
+            continue;
+        };
+
+        if indent == 0 {
+            sec_child_indent = None;
+            sec = match key {
+                "paths" => YamlSection::Paths,
+                "components" => YamlSection::Components,
+                _ => YamlSection::None,
+            };
+            continue;
+        }
+
+        match sec {
+            YamlSection::Components => {
+                if key == "schemas" {
+                    sec = YamlSection::Schemas;
+                    sec_child_indent = None;
+                }
+            }
+            YamlSection::Paths => {
+                let target_indent = *sec_child_indent.get_or_insert(indent);
+                if indent == target_indent && key.starts_with('/') {
+                    let title = clip_heading_title(&format!("path {key}"), 80);
+                    cur_entry = Some((title, idx, indent));
+                }
+            }
+            YamlSection::Schemas => {
+                let target_indent = *sec_child_indent.get_or_insert(indent);
+                if indent == target_indent {
+                    let title = clip_heading_title(&format!("schema {key}"), 80);
+                    cur_entry = Some((title, idx, indent));
+                }
+            }
+            YamlSection::None => {}
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+
+    if let Some((title, start_idx, _)) = cur_entry
+        && out.len() < 64
+    {
+        push_bounded_heading(&mut out, &lines, 2, title, start_idx, lines.len() - 1);
+    }
+    out
+}
+
+/// Extracts top-level Protocol Buffers `service`, `message`, and `enum` declarations with
+/// 1-based line ranges and 12-hex SHA-256 content hashes (ignoring `//` and `/* ... */` comments).
+pub fn extract_proto_headings(content: &str) -> Vec<SharedDocHeading> {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut depth: i32 = 0;
+    let mut in_block_comment = false;
+    let mut pending: Option<(u8, String, usize)> = None;
+    let mut active: Option<(u8, String, usize, i32)> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let mut cleaned = String::with_capacity(line.len());
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if in_block_comment {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'/' {
+                    break;
+                }
+                if bytes[i + 1] == b'*' {
+                    in_block_comment = true;
+                    i += 2;
+                    continue;
+                }
+            }
+            cleaned.push(bytes[i] as char);
+            i += 1;
+        }
+
+        let trimmed = cleaned.trim();
+        if depth == 0 && active.is_none() && pending.is_none() {
+            let mut parts = trimmed.split_whitespace();
+            if let (Some(kw), Some(raw_name)) = (parts.next(), parts.next()) {
+                let lvl = match kw {
+                    "service" => Some(1u8),
+                    "message" | "enum" => Some(2u8),
+                    _ => None,
+                };
+                if let Some(level) = lvl {
+                    let name: String = raw_name
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if !name.is_empty() {
+                        pending =
+                            Some((level, clip_heading_title(&format!("{kw} {name}"), 80), idx));
+                    }
+                }
+            }
+        }
+
+        let mut in_str = false;
+        let mut escape = false;
+        for ch in trimmed.chars() {
+            if in_str {
+                if escape {
+                    escape = false;
+                } else if ch == '\\' {
+                    escape = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '{' => {
+                    depth += 1;
+                    if let Some((lvl, title, start_idx)) = pending.take() {
+                        active = Some((lvl, title, start_idx, depth));
+                    }
+                }
+                '}' => {
+                    if let Some((lvl, ref title, start_idx, active_depth)) = active
+                        && depth == active_depth
+                    {
+                        push_bounded_heading(&mut out, &lines, lvl, title.clone(), start_idx, idx);
+                        active = None;
+                    }
+                    depth = (depth - 1).max(0);
+                }
+                _ => {}
+            }
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    out
+}
+
+/// Dispatches deterministic heading/section extraction for Markdown/text, OpenAPI (YAML/JSON),
+/// and Protocol Buffers files.
+pub fn extract_structured_doc_headings(rel_path: &str, content: &str) -> Vec<SharedDocHeading> {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".md")
+        || lower.ends_with(".markdown")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".rst")
+    {
+        return extract_markdown_headings(content);
+    }
+    if lower.ends_with(".proto") {
+        return extract_proto_headings(content);
+    }
+    if lower.ends_with(".yaml") || lower.ends_with(".yml") || lower.ends_with(".json") {
+        let head_len = content
+            .char_indices()
+            .nth(2048)
+            .map(|(i, _)| i)
+            .unwrap_or(content.len());
+        let head_low = content[..head_len].to_ascii_lowercase();
+        if lower.contains("openapi")
+            || lower.contains("swagger")
+            || head_low.contains("openapi:")
+            || head_low.contains("\"openapi\"")
+            || head_low.contains("swagger:")
+            || head_low.contains("\"swagger\"")
+        {
+            return extract_openapi_headings(content);
+        }
+    }
+    Vec::new()
+}
+
 /// Computes deterministic changed/new heading descriptions between two snapshots (capped at 4).
 pub fn compute_changed_heading_sections(
     prev_headings: &[SharedDocHeading],
@@ -983,6 +1383,10 @@ pub struct SharedContextBindingStatus {
     pub zero_hit_streak: u32,
     #[serde(default)]
     pub is_cold: bool,
+    #[serde(default)]
+    pub auto_sync_enabled: bool,
+    #[serde(default)]
+    pub section_hints: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1956,5 +2360,104 @@ mod tests {
             Some("192.168.1.10:8080/org/svc".to_string())
         );
         assert_eq!(normalize_git_repo_url_for_topology("   "), None);
+    }
+
+    #[test]
+    fn extract_structured_doc_headings_parses_openapi_yaml_json_and_proto() {
+        let yaml_v1 = r#"openapi: 3.1.0
+info:
+  title: Demo
+paths:
+  /v1/users:
+    get:
+      summary: list users
+  /v1/orders:
+    post:
+      summary: create order
+components:
+  schemas:
+    User:
+      type: object
+"#;
+        let yaml_v2 = yaml_v1.replace("list users", "list active users");
+        let h_y1 = extract_structured_doc_headings("api/openapi.yaml", yaml_v1);
+        let h_y2 = extract_structured_doc_headings("api/openapi.yaml", &yaml_v2);
+        assert!(
+            h_y1.iter()
+                .any(|h| h.title == "path /v1/users" && h.start_line == 5)
+        );
+        assert!(
+            h_y1.iter()
+                .any(|h| h.title == "path /v1/orders" && h.start_line == 8)
+        );
+        assert!(
+            h_y1.iter()
+                .any(|h| h.title == "schema User" && h.start_line == 13)
+        );
+        let y_chg = compute_changed_heading_sections(&h_y1, &h_y2);
+        assert!(y_chg.iter().any(|s| s.starts_with("path /v1/users (")));
+
+        let json_doc = r#"{
+  "openapi": "3.0.3",
+  "paths": {
+    "/health": {
+      "get": { "responses": { "200": {} } }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Status": {
+        "type": "object"
+      }
+    }
+  }
+}"#;
+        let h_j = extract_structured_doc_headings("spec.json", json_doc);
+        assert!(
+            h_j.iter()
+                .any(|h| h.title == "path /health" && h.start_line == 4)
+        );
+        assert!(
+            h_j.iter()
+                .any(|h| h.title == "schema Status" && h.start_line == 10)
+        );
+
+        let proto_v1 = r#"syntax = "proto3";
+// service FakeComment { rpc X(A) returns (B); }
+/*
+message Ignored { string a = 1; }
+*/
+service OrderService {
+  rpc Create(OrderReq) returns (OrderResp);
+}
+message OrderReq {
+  string id = 1;
+}
+enum OrderState {
+  ORDER_STATE_UNSPECIFIED = 0;
+}
+"#;
+        let proto_v2 = proto_v1.replace("string id = 1;", "string id = 1;\n  int64 qty = 2;");
+        let h_p1 = extract_structured_doc_headings("proto/order.proto", proto_v1);
+        let h_p2 = extract_structured_doc_headings("proto/order.proto", &proto_v2);
+        assert!(
+            !h_p1
+                .iter()
+                .any(|h| h.title.contains("FakeComment") || h.title.contains("Ignored"))
+        );
+        assert!(
+            h_p1.iter()
+                .any(|h| h.level == 1 && h.title == "service OrderService")
+        );
+        assert!(
+            h_p1.iter()
+                .any(|h| h.level == 2 && h.title == "message OrderReq")
+        );
+        assert!(
+            h_p1.iter()
+                .any(|h| h.level == 2 && h.title == "enum OrderState")
+        );
+        let p_chg = compute_changed_heading_sections(&h_p1, &h_p2);
+        assert!(p_chg.iter().any(|s| s.starts_with("message OrderReq (")));
     }
 }

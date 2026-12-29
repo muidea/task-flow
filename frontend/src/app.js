@@ -44139,6 +44139,7 @@ async function openGovernanceProfileModal(profileId = null) {
   document.getElementById('gp-desc').value = profile?.description || '';
   const p0El = document.getElementById('gp-p0-invariants');
   if (p0El) p0El.value = (spec.p0_invariants || []).join('\n');
+  hydrateAutoAttachForm('gp', profile?.auto_attach_rules || null, true);
   document.getElementById('gp-charter-rules').value = (spec.charter_rules || []).join('\n');
   document.getElementById('gp-preflight').value = (spec.preflight_checklist || []).join('\n');
   document.getElementById('gp-rp-p2info').checked = rp.p2_as_info !== false;
@@ -45216,6 +45217,8 @@ function renderContextDrawerGovernanceReadOnlyHtml(wsId) {
   }
   const bindings = Array.isArray(gov.bindings) ? gov.bindings : [];
   const eff = gov.effective_policy || null;
+  const p0List = Array.isArray(eff?.p0_invariants) ? eff.p0_invariants.filter(Boolean) : [];
+  const subsumedList = Array.isArray(eff?.guard_subsumed) ? eff.guard_subsumed : [];
   const guards = Array.isArray(eff?.guard_rules) ? eff.guard_rules : [];
   const overrideCnt = bindings.reduce((acc, b) => acc + (Array.isArray(b.guard_overrides) ? b.guard_overrides.length : 0), 0);
   const extraGuardCnt = bindings.reduce((acc, b) => acc + (Array.isArray(b.extra_guard_rules) ? b.extra_guard_rules.length : 0), 0);
@@ -45225,6 +45228,7 @@ function renderContextDrawerGovernanceReadOnlyHtml(wsId) {
         <span class="font-bold text-slate-800">已挂载工程规程与托管门禁（严格只读）</span>
         <span class="px-2 py-0.5 rounded-full border border-emerald-200 bg-white text-[10px] font-mono text-emerald-800">policy_rev=${esc(gov.governance_policy_revision ?? 0)}${eff?.compiled_hash ? ` · ${esc(String(eff.compiled_hash).slice(0, 10))}` : ''}${overrideCnt || extraGuardCnt ? ` · L2覆写:${overrideCnt}/私有:${extraGuardCnt}` : ''}</span>
       </div>
+      ${p0List.length ? `<div id="ctx-drawer-gov-p0-invariants" class="p-2 rounded-lg border border-rose-200 bg-rose-50/70 text-rose-900 text-[10.5px] space-y-0.5"><div class="font-semibold">P0 核心红线 · 永不折叠 (${p0List.length})</div><ul class="space-y-0.5 font-mono text-[10px]">${p0List.map(r => `<li>• ${esc(r)}</li>`).join('')}</ul></div>` : ''}
       ${bindings.length ? `<div class="flex flex-wrap gap-1.5">${bindings.map(b => `<span class="px-2 py-0.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-mono text-[10px]">${esc(b.profile_name)} (${esc(b.profile_slug)} rev.${esc(b.effective_revision)} · ${esc(b.version_mode)}${b.update_available ? ` · 有新版 rev.${esc(b.latest_revision)}` : ''})</span>`).join('')}</div>` : '<div class="text-slate-500">当前未挂载共享工程规程（按 1600 字基线运行）</div>'}
       ${eff?.t0_compiled_anchor ? `<pre class="gov-t0-preview-pre text-[10.5px]">${esc(eff.t0_compiled_anchor)}</pre>` : ''}
       ${eff ? '<div class="text-[10px] text-slate-500 font-mono">完整合并规程手册：$TASKFLOW_TMP_DIR/runtime/profiles/_effective_playbook.md</div>' : ''}
@@ -45234,8 +45238,59 @@ function renderContextDrawerGovernanceReadOnlyHtml(wsId) {
         const mk = Array.isArray(g.repo_marker_files) && g.repo_marker_files.length ? ` · marker=${g.repo_marker_files.join('|')}` : '';
         return `<span class="badge-mono inline-block mr-2">${esc(g.rule_id)}[${esc(g.enforcement)} · ${esc(scope)}${esc(sel)}${esc(mk)}]</span>`;
       }).join('')}</div>` : ''}
+      ${subsumedList.length ? `<details id="ctx-drawer-gov-subsumed-details" class="rounded-lg border border-emerald-200/70 bg-white/80 px-3 py-1.5 text-[10.5px]"><summary class="cursor-pointer font-semibold text-emerald-900 select-none">展开查看已被 REQUIRED 门禁吸收退役的规则 (${subsumedList.length})</summary><ul class="mt-1.5 space-y-0.5 font-mono text-[10px] text-slate-700">${subsumedList.map(s => `<li class="break-all">${esc(s.text || s.rule_text || '')} <span class="text-emerald-700">[by ${esc(s.subsumed_by_rule_id || '--')}]</span></li>`).join('')}</ul></details>` : ''}
     </div>
   `;
+}
+
+function buildAutoAttachRulesPayload({ enabled, ownerGroups, stackMarkers, repoGlobs, defaultEnforcement }) {
+  const og = Array.isArray(ownerGroups) ? ownerGroups.filter(Boolean) : [];
+  const sm = Array.isArray(stackMarkers) ? stackMarkers.filter(Boolean) : [];
+  const rg = Array.isArray(repoGlobs) ? repoGlobs.filter(Boolean) : [];
+  if (!enabled && og.length === 0 && sm.length === 0 && rg.length === 0) return null;
+  const payload = {
+    enabled: Boolean(enabled),
+    owner_groups: og,
+    stack_markers: sm,
+    repo_url_globs: rg,
+  };
+  if (defaultEnforcement) payload.default_enforcement = defaultEnforcement;
+  return payload;
+}
+
+function hydrateAutoAttachForm(prefix, rules, includeEnforcement) {
+  const detailsEl = document.getElementById(`${prefix}-auto-attach-details`);
+  const enEl = document.getElementById(`${prefix}-aa-enabled`);
+  const ogEl = document.getElementById(`${prefix}-aa-owner-groups`);
+  const smEl = document.getElementById(`${prefix}-aa-stack-markers`);
+  const rgEl = document.getElementById(`${prefix}-aa-repo-globs`);
+  const enfEl = includeEnforcement ? document.getElementById(`${prefix}-aa-enforcement`) : null;
+  const r = rules && typeof rules === 'object' ? rules : null;
+  if (enEl) enEl.checked = Boolean(r?.enabled);
+  if (ogEl) ogEl.value = Array.isArray(r?.owner_groups) ? r.owner_groups.join(', ') : '';
+  if (smEl) smEl.value = Array.isArray(r?.stack_markers) ? r.stack_markers.join(', ') : '';
+  if (rgEl) rgEl.value = Array.isArray(r?.repo_url_globs) ? r.repo_url_globs.join('\n') : '';
+  if (enfEl) enfEl.value = r?.default_enforcement || 'ADVISORY';
+  if (detailsEl) {
+    detailsEl.open = Boolean(
+      r && (r.enabled || (r.owner_groups || []).length || (r.stack_markers || []).length || (r.repo_url_globs || []).length)
+    );
+  }
+}
+
+function readAutoAttachFormPayload(prefix, includeEnforcement) {
+  const enEl = document.getElementById(`${prefix}-aa-enabled`);
+  const ogEl = document.getElementById(`${prefix}-aa-owner-groups`);
+  const smEl = document.getElementById(`${prefix}-aa-stack-markers`);
+  const rgEl = document.getElementById(`${prefix}-aa-repo-globs`);
+  const enfEl = includeEnforcement ? document.getElementById(`${prefix}-aa-enforcement`) : null;
+  return buildAutoAttachRulesPayload({
+    enabled: Boolean(enEl?.checked),
+    ownerGroups: splitCsv(ogEl?.value || ''),
+    stackMarkers: splitCsv(smEl?.value || ''),
+    repoGlobs: parseGovLines(rgEl?.value || ''),
+    defaultEnforcement: enfEl ? enfEl.value || 'ADVISORY' : undefined,
+  });
 }
 
 // Scene 5: Promote Lesson Modal
@@ -45740,6 +45795,7 @@ document.getElementById('gov-profile-form')?.addEventListener('submit', async e 
     playbook_markdown: document.getElementById('gp-playbook')?.value || '',
   };
   const submitSeq = state.govEditorState.reqSeq;
+  const gpAutoAttachRules = readAutoAttachFormPayload('gp', true);
   state.govEditorState.submitting = true;
   syncGovEditorActionLocks();
   try {
@@ -45754,6 +45810,7 @@ document.getElementById('gov-profile-form')?.addEventListener('submit', async e 
         spec,
         change_note: document.getElementById('gp-change-note')?.value.trim() || '',
         auto_sync: Boolean(document.getElementById('gp-auto-sync')?.checked),
+        auto_attach_rules: gpAutoAttachRules,
       });
       const msg = formatGovHotSyncToast(`已保存修订 rev.${res?.profile?.revision ?? '--'}`, res);
       toast(msg.text, msg.isError);
@@ -45767,6 +45824,7 @@ document.getElementById('gov-profile-form')?.addEventListener('submit', async e 
         description: document.getElementById('gp-desc')?.value.trim() || '',
         enabled: Boolean(document.getElementById('gp-enabled')?.checked),
         spec,
+        ...(gpAutoAttachRules ? { auto_attach_rules: gpAutoAttachRules } : {}),
       });
       toast(`已创建共享工程规程 ${slug}`);
     }
@@ -47536,7 +47594,16 @@ async function openSharedKnowledgePackModal(packId = null, prefill = null) {
       : [{ path: 'README.md', title: '概览', content_markdown: '# 共享知识包\n' }],
     refs: [],
     revisions: [],
-    originMetadata: !isEdit && prefill?.origin_metadata ? prefill.origin_metadata : null,
+    originMetadata:
+      !isEdit && prefill?.origin_metadata
+        ? {
+            ...prefill.origin_metadata,
+            sync_mode:
+              prefill.origin_metadata.sync_mode ||
+              state.gkAutomationSettings?.origin_default_sync_mode ||
+              'MANUAL',
+          }
+        : null,
     loading: isEdit,
     loadError: null,
     submitting: false,
@@ -47581,6 +47648,7 @@ async function openSharedKnowledgePackModal(packId = null, prefill = null) {
   if (revsListEl) revsListEl.innerHTML = isEdit ? '<div class="text-slate-400">加载中...</div>' : '';
   syncSkpAllowedWsVisibility();
   syncSkpOriginSyncPanel(state.skpEditorState.originMetadata);
+  hydrateAutoAttachForm('skp', null, false);
   renderSkpEditorEntries();
   syncSkpEditorActionLocks();
   openModal('skp-editor-modal');
@@ -47633,6 +47701,7 @@ async function openSharedKnowledgePackModal(packId = null, prefill = null) {
     state.skpEditorState.loadError = null;
     syncSkpAllowedWsVisibility();
     syncSkpOriginSyncPanel(state.skpEditorState.originMetadata);
+    hydrateAutoAttachForm('skp', detail.auto_attach_rules || null, false);
     renderSkpEditorEntries();
     syncSkpEditorActionLocks();
     if (refsCntEl) refsCntEl.textContent = refsLoaded ? String(state.skpEditorState.refs.length) : '--';
@@ -47801,6 +47870,7 @@ async function submitSharedKnowledgePackForm(e) {
         : {}),
     };
   })();
+  const skpAutoAttachRules = readAutoAttachFormPayload('skp', false);
   try {
     if (isEdit) {
       const resp = await callSharedContextApi('updateSharedKnowledgePack', targetPackId, {
@@ -47811,6 +47881,7 @@ async function submitSharedKnowledgePackForm(e) {
         visibility,
         allowed_workspace_ids: visibility === 'EXPLICIT_WORKSPACES' ? allowedWs : [],
         entries,
+        auto_attach_rules: skpAutoAttachRules,
         ...(nextOriginMeta ? { origin_metadata: nextOriginMeta } : {}),
       });
       const disp = Number(resp?.dispatched_count || 0);
@@ -47836,6 +47907,7 @@ async function submitSharedKnowledgePackForm(e) {
         visibility,
         allowed_workspace_ids: visibility === 'EXPLICIT_WORKSPACES' ? allowedWs : [],
         entries,
+        ...(skpAutoAttachRules ? { auto_attach_rules: skpAutoAttachRules } : {}),
         ...(nextOriginMeta ? { origin_metadata: nextOriginMeta } : {}),
       });
       toast(`已创建共享知识包 ${name}`);
@@ -48506,12 +48578,19 @@ function renderContextDrawerSharedContextReadOnlyHtml(wsId) {
               ? ' · 已降冷 · 零命中'
               : '';
         const modeTag = isZeroCopy ? ' · 零拷贝指针' : '';
+        const autoSyncTag = b.auto_sync_enabled ? ' · 自动同步' : '';
         const tip =
           b.quota_detail ||
           (isCold ? `连续 ${Number(b.zero_hit_streak || 0)} 轮零命中，已自动移出热锚点` : '') ||
           (isZeroCopy && b.pointer_mount_path ? `$TASKFLOW_DATA_DIR/${b.pointer_mount_path}` : '');
-        return `<span class="px-2 py-0.5 rounded-lg border ${badgeCls} font-mono text-[10px]"${tip ? ` title="${esc(tip)}"` : ''}>${esc(b.alias)} (${esc(b.source_label)} · ${esc(b.version_mode)}${b.upstream_newer_available ? ` · 有新版 ${esc(b.latest_version || '')}` : ''}${modeTag}${healthTag})</span>`;
+        return `<span class="px-2 py-0.5 rounded-lg border ${badgeCls} font-mono text-[10px]"${tip ? ` title="${esc(tip)}"` : ''}>${esc(b.alias)} (${esc(b.source_label)} · ${esc(b.version_mode)}${b.upstream_newer_available ? ` · 有新版 ${esc(b.latest_version || '')}` : ''}${modeTag}${autoSyncTag}${healthTag})</span>`;
       }).join('')}</div>` : '<div class="text-slate-500">当前未挂载共享知识包或上游工作区导出</div>'}
+      ${(() => {
+        const secItems = bindings
+          .filter(b => Array.isArray(b.section_hints) && b.section_hints.length > 0)
+          .map(b => `<li class="break-all"><strong class="text-sky-900">${esc(b.alias)}</strong>: ${b.section_hints.map(h => esc(h)).join(' · ')}</li>`);
+        return secItems.length ? `<details id="ctx-drawer-shared-sections-details" class="rounded-lg border border-sky-200/70 bg-white/80 px-3 py-1.5 text-[10.5px]"><summary class="cursor-pointer font-semibold text-sky-900 select-none">展开查看确定性章节索引 (${secItems.length})</summary><ul class="mt-1.5 space-y-0.5 font-mono text-[10px] text-slate-700">${secItems.join('')}</ul></details>` : '';
+      })()}
       ${updates.length ? `<div class="p-2 rounded-lg border border-amber-200 bg-amber-50/80 text-amber-900 text-[10.5px] space-y-0.5">${updates.map(u => `<div>• ${esc(u)}</div>`).join('')}</div>` : ''}
       ${files.length ? `<details id="ctx-drawer-shared-details" class="rounded-lg border border-sky-200/70 bg-white/80 px-3 py-1.5 text-[10.5px]"><summary class="cursor-pointer font-semibold text-sky-900 select-none">展开查看已物化只读文件 (${files.length}) · $TASKFLOW_TMP_DIR/runtime/shared/</summary><ul class="mt-1.5 space-y-0.5 font-mono text-[10px] text-slate-700">${files.map(f => `<li class="break-all">${esc(f.rel_path)} (${esc(f.size_bytes)} B)</li>`).join('')}</ul></details>` : ''}
     </div>

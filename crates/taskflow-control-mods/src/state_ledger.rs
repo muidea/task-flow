@@ -747,6 +747,39 @@ impl StateLedgerHandler {
                     )
                     .await;
                 }
+                let freshness = crate::shared_context_sync::ensure_workspace_freshness_before_turn(
+                    lease,
+                    self.git_handle.as_ref(),
+                    &self.transport,
+                    &ws_id,
+                )
+                .await;
+                if let Some(ref blocked) = freshness.blocked_reason {
+                    tracing::warn!(
+                        workspace_id = %ws_id,
+                        action = ?action,
+                        blocked_reason = %blocked,
+                        "manual start/resume dispatch deferred by pre-turn freshness barrier"
+                    );
+                    let _ = lease
+                        .reconcile_idle_if_no_active_items(
+                            &ws_id,
+                            node_id,
+                            updated.current_epoch,
+                            updated.instance_token.as_deref(),
+                        )
+                        .await;
+                    let final_ws = lease.get_workspace(&ws_id).await;
+                    return reply_result(final_ws);
+                }
+                if !freshness.warnings.is_empty() {
+                    tracing::warn!(
+                        workspace_id = %ws_id,
+                        action = ?action,
+                        warnings = ?freshness.warnings,
+                        "manual start/resume pre-turn freshness barrier completed with warnings"
+                    );
+                }
                 match Box::pin(dispatch_next_runnable_item_unlocked(
                     &self.repo_handle,
                     self.git_handle.as_ref(),
@@ -4903,6 +4936,7 @@ async fn dispatch_next_queued_turn_unlocked(
     }
 
     let mut freshness_checked = false;
+    let mut freshness_warnings: Vec<String> = Vec::new();
     for _ in 0..MAX_QUEUED_TURNS_PER_WORKSPACE {
         if lease.is_workspace_post_turn_closure_in_flight(workspace_id)
             || lease
@@ -4972,6 +5006,7 @@ async fn dispatch_next_queued_turn_unlocked(
                     warnings = ?freshness.warnings,
                     "queued-turn pre-turn freshness barrier completed with warnings"
                 );
+                freshness_warnings = freshness.warnings;
             }
         }
 
@@ -4986,6 +5021,11 @@ async fn dispatch_next_queued_turn_unlocked(
         } else {
             None
         };
+        let main_system_context =
+            crate::shared_context_sync::append_freshness_warnings_to_system_context(
+                main_system_context,
+                &freshness_warnings,
+            );
 
         let (task, item, reused_idle, created_new, prev_state) = match lease
             .ensure_session_turn_item_for_queued_turn(

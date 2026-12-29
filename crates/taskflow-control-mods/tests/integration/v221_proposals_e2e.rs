@@ -1276,3 +1276,372 @@ async fn rcy_055e_f03_f04_f05_f08_f10_regressions() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn v221_auto_attach_create_patch_origin_default_and_freshness_warning_e2e() {
+    use taskflow_proto::{
+        AutoAttachRules, CreateWorkspaceRequest, DataRepoConfig, DataRepoSyncPolicy,
+        DataStoreLayoutMode, GitRepoSource, GovernanceGuardRule, GuardCwdScope,
+        GuardEnforcementMode, OriginSyncMode, PatchWorkspaceRequest, ProcessDataStoreConfig,
+        SharedKnowledgePack, WorkspaceSeedFile,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let admin = "v221-gap-admin-token";
+    let (handle, base_url) = start_control(tmp.path(), admin).await;
+    let client = no_proxy_client();
+    let auth = format!("Bearer {admin}");
+    let db_url = format!("sqlite://{}", toml_path(&tmp.path().join("control.db")));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    // 1. origin_default_sync_mode = AUTO_ON_COMMIT applies when POST omits sync_mode; explicit MANUAL wins.
+    let set_resp = client
+        .put(format!(
+            "{base_url}/api/v1/governance-knowledge/automation-settings"
+        ))
+        .header("Authorization", &auth)
+        .json(&UpdateAutomationPolicySettingsRequest {
+            origin_default_sync_mode: Some(OriginSyncMode::AutoOnCommit),
+            auto_bind_autonomy_level: Some(AutonomyLevel::L2HumanApprovalRequired),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_resp.status(), reqwest::StatusCode::OK);
+
+    let orig_ws_resp = client
+        .post(format!("{base_url}/api/v1/workspaces"))
+        .header("Authorization", &auth)
+        .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: Some("WS-DEF-ORIG".into()),
+            name: "Origin Default".into(),
+            work_dir: None,
+            owner_group: "core".into(),
+            common_goal: "origin".into(),
+            retention_policy: Default::default(),
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: Default::default(),
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            process_data_store: None,
+            seed_files: vec![WorkspaceSeedFile {
+                path: "docs/a.md".into(),
+                content: "# A".into(),
+            }],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            auto_review_override: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            resource_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(orig_ws_resp.status(), reqwest::StatusCode::CREATED);
+
+    let pack_default_resp = client
+        .post(format!("{base_url}/api/v1/shared-knowledge/packs"))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "slug": "default-sync-mode-pack",
+            "name": "Default Sync Pack",
+            "owner_group": "core",
+            "visibility": "ALL_WORKSPACES",
+            "entries": [{ "path": "docs/a.md", "title": "A", "content_markdown": "# A" }],
+            "origin_metadata": {
+                "origin_workspace_id": "WS-DEF-ORIG",
+                "origin_rel_paths": ["docs/a.md"],
+                "origin_content_digest": "",
+                "synced_at": ""
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let pd_st = pack_default_resp.status();
+    let pd_txt = pack_default_resp.text().await.unwrap();
+    assert_eq!(
+        pd_st,
+        reqwest::StatusCode::CREATED,
+        "pack_default failed: {pd_txt}"
+    );
+    let pack_default: SharedKnowledgePack = serde_json::from_str(&pd_txt).unwrap();
+    assert_eq!(
+        pack_default.origin_metadata.as_ref().unwrap().sync_mode,
+        OriginSyncMode::AutoOnCommit
+    );
+
+    let pack_manual_resp = client
+        .post(format!("{base_url}/api/v1/shared-knowledge/packs"))
+        .header("Authorization", &auth)
+        .json(&json!({
+            "slug": "explicit-manual-pack",
+            "name": "Explicit Manual Pack",
+            "owner_group": "core",
+            "visibility": "ALL_WORKSPACES",
+            "entries": [{ "path": "docs/b.md", "title": "B", "content_markdown": "# B" }],
+            "origin_metadata": {
+                "origin_workspace_id": "WS-DEF-ORIG",
+                "origin_rel_paths": ["docs/b.md"],
+                "origin_content_digest": "",
+                "synced_at": "",
+                "sync_mode": "MANUAL"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let pm_st = pack_manual_resp.status();
+    let pm_txt = pack_manual_resp.text().await.unwrap();
+    assert_eq!(
+        pm_st,
+        reqwest::StatusCode::CREATED,
+        "pack_manual failed: {pm_txt}"
+    );
+    let pack_manual: SharedKnowledgePack = serde_json::from_str(&pm_txt).unwrap();
+    assert_eq!(
+        pack_manual.origin_metadata.as_ref().unwrap().sync_mode,
+        OriginSyncMode::Manual
+    );
+
+    // 2. Create governance profile with auto_attach_rules (stack marker = Cargo.toml, REQUIRED clamped to ADVISORY under L1).
+    let prof_aa = repo
+        .create_governance_profile(CreateGovernanceProfileRequest {
+            slug: "gap-aa-rust".into(),
+            name: "Gap AA Rust".into(),
+            category: GovernanceProfileCategory::Stack,
+            owner_group: "core".into(),
+            tags: vec![],
+            description: String::new(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "aa-fmt".into(),
+                    name: "Fmt".into(),
+                    file_globs: vec!["**/*.rs".into()],
+                    cwd_scope: GuardCwdScope::DataRepo,
+                    repo_selector: None,
+                    repo_marker_files: vec![],
+                    command: "cargo fmt --check".into(),
+                    enforcement: GuardEnforcementMode::Required,
+                    auto_run: true,
+                    timeout_secs: 60,
+                    platforms: vec![],
+                    required_tools: vec![],
+                    covers_rule_tags: vec![],
+                }],
+                ..Default::default()
+            },
+            auto_attach_rules: Some(AutoAttachRules {
+                enabled: true,
+                owner_groups: vec!["core".into()],
+                stack_markers: vec!["Cargo.toml".into()],
+                repo_url_globs: vec!["github.com/muidea/gap-api".into()],
+                default_enforcement: Some(GuardEnforcementMode::Required),
+            }),
+        })
+        .await
+        .unwrap();
+
+    // Under L2 (default), creating a workspace with seed_files=[Cargo.toml] produces a PENDING GovAutoBindWorkspace proposal.
+    let ws_l2_resp = client
+        .post(format!("{base_url}/api/v1/workspaces"))
+        .header("Authorization", &auth)
+        .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: Some("WS-AA-L2".into()),
+            name: "AA L2".into(),
+            work_dir: None,
+            owner_group: "core".into(),
+            common_goal: "l2".into(),
+            retention_policy: Default::default(),
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: Default::default(),
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            process_data_store: None,
+            seed_files: vec![WorkspaceSeedFile {
+                path: "Cargo.toml".into(),
+                content: "[package]\nname = \"demo\"\n".into(),
+            }],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            auto_review_override: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            resource_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_l2_resp.status(), reqwest::StatusCode::CREATED);
+    let l2_props = repo
+        .list_governance_knowledge_proposals(
+            Some(ProposalStatus::Pending),
+            Some(GovernanceKnowledgeProposalKind::GovAutoBindWorkspace),
+            Some("WS-AA-L2"),
+            None,
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(l2_props.total, 1);
+
+    // Switch auto_bind_autonomy_level to L1; patch_workspace(pds_patched) auto-applies GovAutoBindWorkspace as AUTO_APPLIED (clamped ADVISORY) with rollback!
+    let l1_set = client
+        .put(format!(
+            "{base_url}/api/v1/governance-knowledge/automation-settings"
+        ))
+        .header("Authorization", &auth)
+        .json(&UpdateAutomationPolicySettingsRequest {
+            auto_bind_autonomy_level: Some(AutonomyLevel::L1AutoVerifiedRollbackable),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(l1_set.status(), reqwest::StatusCode::OK);
+
+    let ws_l1_resp = client
+        .post(format!("{base_url}/api/v1/workspaces"))
+        .header("Authorization", &auth)
+        .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: Some("WS-AA-L1".into()),
+            name: "AA L1".into(),
+            work_dir: None,
+            owner_group: "core".into(),
+            common_goal: "l1".into(),
+            retention_policy: Default::default(),
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: Default::default(),
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            process_data_store: None,
+            seed_files: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            auto_review_override: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            resource_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_l1_resp.status(), reqwest::StatusCode::CREATED);
+
+    let patch_resp = client
+        .patch(format!("{base_url}/api/v1/workspaces/WS-AA-L1"))
+        .header("Authorization", &auth)
+        .json(&PatchWorkspaceRequest {
+            process_data_store: Some(ProcessDataStoreConfig {
+                enabled: true,
+                layout_mode: DataStoreLayoutMode::MultiSubdir,
+                repos: vec![DataRepoConfig {
+                    repo_id: "gap-api".into(),
+                    mount_path: "gap-api".into(),
+                    git_repo_url: "https://github.com/muidea/gap-api.git".into(),
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    enabled: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), reqwest::StatusCode::OK);
+
+    let l1_props = repo
+        .list_governance_knowledge_proposals(
+            Some(ProposalStatus::AutoApplied),
+            Some(GovernanceKnowledgeProposalKind::GovAutoBindWorkspace),
+            Some("WS-AA-L1"),
+            None,
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(l1_props.total, 1);
+    let gov_l1 = repo.get_workspace_governance("WS-AA-L1").await.unwrap();
+    assert_eq!(gov_l1.bindings.len(), 1);
+    assert_eq!(gov_l1.bindings[0].profile_id, prof_aa.profile_id);
+    assert_eq!(
+        gov_l1.bindings[0].guard_overrides[0].enforcement,
+        Some(GuardEnforcementMode::Advisory)
+    );
+    assert_eq!(
+        gov_l1.bindings[0].guard_overrides[0]
+            .repo_selector
+            .as_deref(),
+        Some("gap-api")
+    );
+
+    let rb_l1 = client
+        .post(format!(
+            "{base_url}/api/v1/governance-knowledge/proposals/{}/rollback",
+            l1_props.proposals[0].proposal_id
+        ))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rb_l1.status(), reqwest::StatusCode::OK);
+    let gov_after_rb = repo.get_workspace_governance("WS-AA-L1").await.unwrap();
+    assert!(gov_after_rb.bindings.is_empty());
+
+    // 3. Pre-Turn Freshness Barrier warning helper formats [Shared Sync Warning] cleanly.
+    let merged =
+        taskflow_control_mods::shared_context_sync::append_freshness_warnings_to_system_context(
+            Some("[Subsessions] idle".into()),
+            &[
+                "gov_drifted=true (503)".into(),
+                "shared_drifted=true".into(),
+            ],
+        )
+        .unwrap();
+    assert!(merged.contains(
+        "[Subsessions] idle\n[Shared Sync Warning] gov_drifted=true (503); shared_drifted=true"
+    ));
+
+    drop(repo);
+    handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await
+        .unwrap();
+}

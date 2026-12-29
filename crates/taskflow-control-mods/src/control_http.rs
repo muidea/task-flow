@@ -2837,6 +2837,27 @@ async fn create_workspace(
         .clone()
         .or_else(|| idem.clone())
         .unwrap_or_else(|| req.name.clone());
+    let seed_markers: Vec<String> = req
+        .seed_files
+        .iter()
+        .filter_map(|sf| {
+            let p = sf.path.replace('\\', "/");
+            let base = p.rsplit('/').next().unwrap_or(&p);
+            for known in [
+                "Cargo.toml",
+                "go.mod",
+                "package.json",
+                "pyproject.toml",
+                "Makefile",
+                "frontend/index.html",
+            ] {
+                if p.eq_ignore_ascii_case(known) || base.eq_ignore_ascii_case(known) {
+                    return Some(known.to_string());
+                }
+            }
+            None
+        })
+        .collect();
     let handle = s
         .external
         .request::<_, Value>(
@@ -2858,17 +2879,20 @@ async fn create_workspace(
         .map_err(map_hub_err)?;
     let ws: Workspace = decode_reply(reply)?;
     if let Ok(lease) = s.repo_handle.acquire()
-        && let Ok(level) = lease.get_automation_policy_auto_bind_level().await
-        && level == "L1_AUTO_VERIFIED_ROLLBACKABLE"
-    {
-        let _ = crate::auto_attach::apply_workspace_auto_attach_l1(
+        && let Err(err) = crate::auto_attach::trigger_workspace_auto_attach_by_policy(
             &lease,
             Some(&s.git_handle),
             &s.transport,
             &ws.workspace_id,
-            &[],
+            &seed_markers,
         )
-        .await;
+        .await
+    {
+        tracing::warn!(
+            workspace_id = %ws.workspace_id,
+            error = %err,
+            "workspace auto-attach evaluation failed after create_workspace"
+        );
     }
     s.triage_coord
         .notify_workspace_catalog_changed("workspace_created");
@@ -3317,6 +3341,22 @@ async fn patch_workspace(
                 .mark_workspace_governance_synced(&updated.workspace_id, rev)
                 .await;
         }
+    }
+    if pds_patched
+        && let Err(err) = crate::auto_attach::trigger_workspace_auto_attach_by_policy(
+            &lease,
+            Some(&s.git_handle),
+            &s.transport,
+            &updated.workspace_id,
+            &[],
+        )
+        .await
+    {
+        tracing::warn!(
+            workspace_id = %updated.workspace_id,
+            error = %err,
+            "workspace auto-attach evaluation failed after patch_workspace pds update"
+        );
     }
     if catalog_relevant {
         s.triage_coord
@@ -15363,7 +15403,7 @@ async fn submit_workspace_turn_inner(
         Err(e) => return Err(e),
     };
 
-    let main_system_context = if preflight.session_key == "main" {
+    let mut main_system_context = if preflight.session_key == "main" {
         crate::subsession_lifecycle::build_workspace_subsession_status_context(&lease, &ws_id)
             .await
             .ok()
@@ -15371,6 +15411,42 @@ async fn submit_workspace_turn_inner(
     } else {
         None
     };
+
+    let ws_pre = lease.get_workspace(&ws_id).await?;
+    let needs_start_or_resume = ws_pre.status == WorkspaceStatus::Unbound
+        || ws_pre.assigned_node_id.is_none()
+        || matches!(
+            ws_pre.status,
+            WorkspaceStatus::Paused | WorkspaceStatus::Blocked
+        )
+        || preflight.target_change;
+
+    if !needs_start_or_resume {
+        let freshness = crate::shared_context_sync::ensure_workspace_freshness_before_turn(
+            &lease,
+            Some(&s.git_handle),
+            &s.transport,
+            &ws_id,
+        )
+        .await;
+        if let Some(ref blocked) = freshness.blocked_reason {
+            return Err(AppHttpError::from(TaskFlowError::Conflict(format!(
+                "pre-turn freshness barrier blocked: {blocked}"
+            ))));
+        }
+        if !freshness.warnings.is_empty() {
+            tracing::warn!(
+                workspace_id = %ws_id,
+                warnings = ?freshness.warnings,
+                "pre-turn freshness barrier completed with warnings"
+            );
+            main_system_context =
+                crate::shared_context_sync::append_freshness_warnings_to_system_context(
+                    main_system_context,
+                    &freshness.warnings,
+                );
+        }
+    }
 
     let (task, item, reused_idle, created_new, prev_state) = lease
         .ensure_session_turn_item_for_queued_turn(
@@ -15386,42 +15462,6 @@ async fn submit_workspace_turn_inner(
             None,
         )
         .await?;
-    let ws = lease.get_workspace(&ws_id).await?;
-
-    let needs_start_or_resume = ws.status == WorkspaceStatus::Unbound
-        || ws.assigned_node_id.is_none()
-        || matches!(
-            ws.status,
-            WorkspaceStatus::Paused | WorkspaceStatus::Blocked
-        )
-        || preflight.target_change;
-
-    if !needs_start_or_resume {
-        let freshness = crate::shared_context_sync::ensure_workspace_freshness_before_turn(
-            &lease,
-            Some(&s.git_handle),
-            &s.transport,
-            &ws_id,
-        )
-        .await;
-        if let Some(ref blocked) = freshness.blocked_reason {
-            if !reused_idle {
-                let _ = lease
-                    .rollback_queued_turn_item_prep(&ws_id, &item.item_id, created_new, prev_state)
-                    .await;
-            }
-            return Err(AppHttpError::from(TaskFlowError::Conflict(format!(
-                "pre-turn freshness barrier blocked: {blocked}"
-            ))));
-        }
-        if !freshness.warnings.is_empty() {
-            tracing::warn!(
-                workspace_id = %ws_id,
-                warnings = ?freshness.warnings,
-                "pre-turn freshness barrier completed with warnings"
-            );
-        }
-    }
 
     let prev_idle_patch = if reused_idle {
         Some((item.driver_config.clone(), item.exec_command.clone()))

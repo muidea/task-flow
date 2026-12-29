@@ -175,13 +175,27 @@ async fn populate_pack_origin_metadata(
 pub(crate) async fn create_shared_knowledge_pack(
     State(s): State<HttpState>,
     headers: HeaderMap,
-    Json(mut req): Json<CreateSharedKnowledgePackRequest>,
+    Json(raw_body): Json<serde_json::Value>,
 ) -> Result<(StatusCode, Json<SharedKnowledgePack>), AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    let explicit_sync_mode = raw_body
+        .pointer("/origin_metadata/sync_mode")
+        .is_some_and(|v| !v.is_null());
+    let mut req: CreateSharedKnowledgePackRequest =
+        serde_json::from_value(raw_body).map_err(|e| {
+            TaskFlowError::InvalidRequest(format!("invalid knowledge pack request: {e}"))
+        })?;
     let lease = s
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    if !explicit_sync_mode
+        && let Some(ref mut meta) = req.origin_metadata
+        && !meta.origin_workspace_id.trim().is_empty()
+        && let Ok(settings) = lease.get_automation_policy_settings().await
+    {
+        meta.sync_mode = settings.origin_default_sync_mode;
+    }
     populate_pack_origin_metadata(&s, &lease, &mut req.origin_metadata, false).await?;
     let pack = lease.create_shared_knowledge_pack(req).await?;
     Ok((StatusCode::CREATED, Json(pack)))

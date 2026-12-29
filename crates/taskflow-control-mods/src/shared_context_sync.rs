@@ -406,6 +406,8 @@ pub async fn resolve_workspace_shared_context_with_options(
                         pointer_mount_path: None,
                         zero_hit_streak: 0,
                         is_cold: false,
+                        auto_sync_enabled: false,
+                        section_hints: Vec::new(),
                     });
                     continue;
                 };
@@ -447,6 +449,8 @@ pub async fn resolve_workspace_shared_context_with_options(
                         pointer_mount_path: None,
                         zero_hit_streak: 0,
                         is_cold: false,
+                        auto_sync_enabled: false,
+                        section_hints: Vec::new(),
                     });
                     continue;
                 }
@@ -482,6 +486,7 @@ pub async fn resolve_workspace_shared_context_with_options(
                 let source_label = format!("pack:{}@r{resolved_rev}", pack.slug);
                 let mut key_rel_paths = Vec::new();
                 let mut b_resolved_files = Vec::new();
+                let mut b_section_hints = Vec::new();
                 for entry in raw_entries {
                     let (scrubbed, hits) =
                         scrub_shared_text(&entry.content_markdown, &empty_secrets);
@@ -491,6 +496,17 @@ pub async fn resolve_workspace_shared_context_with_options(
                     if !seen_rel_paths.insert(rel_path.to_ascii_lowercase()) {
                         conflicts.push(format!("duplicate materialized path '{rel_path}'"));
                         continue;
+                    }
+                    if b_section_hints.len() < 4 {
+                        for h in
+                            taskflow_proto::extract_structured_doc_headings(&rel_path, &scrubbed)
+                        {
+                            if b_section_hints.len() >= 4 {
+                                break;
+                            }
+                            b_section_hints
+                                .push(format!("{} (L{}-L{})", h.title, h.start_line, h.end_line));
+                        }
                     }
                     let size_bytes = scrubbed.len() as u64;
                     let sha256 = compute_sha256_hex(scrubbed.as_bytes());
@@ -611,6 +627,14 @@ pub async fn resolve_workspace_shared_context_with_options(
                     pointer_mount_path: None,
                     zero_hit_streak: b_zero_hit_streak,
                     is_cold: b_is_cold,
+                    auto_sync_enabled: pack.origin_metadata.as_ref().is_some_and(|m| {
+                        m.sync_mode != OriginSyncMode::Manual && !m.auto_sync_paused
+                    }),
+                    section_hints: if sync_health == SharedBindingSyncHealth::QuotaIsolated {
+                        Vec::new()
+                    } else {
+                        b_section_hints
+                    },
                 });
             }
             SharedContextBindingSource::WorkspaceExport {
@@ -655,6 +679,8 @@ pub async fn resolve_workspace_shared_context_with_options(
                         pointer_mount_path: None,
                         zero_hit_streak: 0,
                         is_cold: false,
+                        auto_sync_enabled: false,
+                        section_hints: Vec::new(),
                     });
                     continue;
                 };
@@ -702,6 +728,8 @@ pub async fn resolve_workspace_shared_context_with_options(
                         pointer_mount_path: None,
                         zero_hit_streak: 0,
                         is_cold: false,
+                        auto_sync_enabled: false,
+                        section_hints: Vec::new(),
                     });
                     continue;
                 }
@@ -1105,6 +1133,42 @@ pub async fn resolve_workspace_shared_context_with_options(
                 }
 
                 raw_unisolated_bytes = raw_unisolated_bytes.saturating_add(b_bytes);
+                let mut b_section_hints: Vec<String> = Vec::new();
+                for f in &b_resolved_files {
+                    if b_section_hints.len() >= 4 {
+                        break;
+                    }
+                    for h in
+                        taskflow_proto::extract_structured_doc_headings(&f.rel_path, &f.content)
+                    {
+                        if b_section_hints.len() >= 4 {
+                            break;
+                        }
+                        b_section_hints
+                            .push(format!("{} (L{}-L{})", h.title, h.start_line, h.end_line));
+                    }
+                }
+                if b_section_hints.len() < 4 {
+                    for cp in &b_contract_pointers {
+                        if b_section_hints.len() >= 4 {
+                            break;
+                        }
+                        for cf in &cp.files {
+                            if b_section_hints.len() >= 4 {
+                                break;
+                            }
+                            for h in &cf.headings {
+                                if b_section_hints.len() >= 4 {
+                                    break;
+                                }
+                                b_section_hints.push(format!(
+                                    "{} (L{}-L{})",
+                                    h.title, h.start_line, h.end_line
+                                ));
+                            }
+                        }
+                    }
+                }
                 let exceeds_per_binding = b_bytes > effective_per_binding_max_bytes;
                 let exceeds_total = accepted_files_bytes
                     .saturating_add(b_bytes)
@@ -1215,6 +1279,12 @@ pub async fn resolve_workspace_shared_context_with_options(
                     pointer_mount_path: binding_pointer_mount,
                     zero_hit_streak: b_zero_hit_streak,
                     is_cold: b_is_cold,
+                    auto_sync_enabled: false,
+                    section_hints: if sync_health == SharedBindingSyncHealth::QuotaIsolated {
+                        Vec::new()
+                    } else {
+                        b_section_hints
+                    },
                 });
             }
         }
@@ -1744,6 +1814,45 @@ pub async fn compute_workspace_export_content_digest(
             .await?
             .full_digest,
     )
+}
+
+/// Formats non-empty pre-turn freshness barrier warnings as a single compact `[Shared Sync Warning]` line.
+pub fn format_pre_turn_freshness_warning_line(warnings: &[String]) -> Option<String> {
+    let cleaned: Vec<&str> = warnings
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let joined = cleaned.join("; ");
+    let max_chars = 320usize;
+    let body = if joined.chars().count() > max_chars {
+        let mut out = String::new();
+        for ch in joined.chars().take(max_chars.saturating_sub(1)) {
+            out.push(ch);
+        }
+        out.push('…');
+        out
+    } else {
+        joined
+    };
+    Some(format!("[Shared Sync Warning] {body}"))
+}
+
+/// Appends formatted pre-turn freshness barrier warnings to an optional ACP `system_context`.
+pub fn append_freshness_warnings_to_system_context(
+    base: Option<String>,
+    warnings: &[String],
+) -> Option<String> {
+    let Some(warn_line) = format_pre_turn_freshness_warning_line(warnings) else {
+        return base;
+    };
+    match base {
+        Some(prev) if !prev.trim().is_empty() => Some(format!("{prev}\n{warn_line}")),
+        _ => Some(warn_line),
+    }
 }
 
 /// Pre-Turn Freshness Barrier: idempotently aligns drifted governance revision and shared context

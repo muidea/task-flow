@@ -653,7 +653,7 @@ function createSharingHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v213 = { state, api, setResourcesSubTab, renderResourcesPage, applyHashRoute, openSharedKnowledgePackModal, openSharedKnowledgePackPreviewModal, submitSharedKnowledgePackForm, openPatchWorkspaceModal, loadPatchSharedContext, closeModal, openContextDrawer, renderContextDrawerSharedContextReadOnlyHtml, renderContextRefreshWizard, savePwContextExport, addPwSharedBinding, upgradePwSharedBindingToLatest, previewPwSharedContext, savePwSharedBindings, syncPwSharedContext, loadGkProposals, openGkProposalModal, handleGkProposalAction, saveGkAutomationSettings };\n'
+      '\n;globalThis.__v213 = { state, api, setResourcesSubTab, renderResourcesPage, applyHashRoute, openSharedKnowledgePackModal, openSharedKnowledgePackPreviewModal, submitSharedKnowledgePackForm, openPatchWorkspaceModal, loadPatchSharedContext, closeModal, openContextDrawer, renderContextDrawerSharedContextReadOnlyHtml, renderContextDrawerGovernanceReadOnlyHtml, hydrateAutoAttachForm, readAutoAttachFormPayload, buildAutoAttachRulesPayload, renderContextRefreshWizard, savePwContextExport, addPwSharedBinding, upgradePwSharedBindingToLatest, previewPwSharedContext, savePwSharedBindings, syncPwSharedContext, loadGkProposals, openGkProposalModal, handleGkProposalAction, saveGkAutomationSettings };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
   return {
@@ -1779,4 +1779,122 @@ test('v2.21 Phase 3: proposals sub-tab, diff modal scrollTop reset, apply mutex,
   assert.ok(indexHtmlRaw.includes('id="res-subtab-proposals"'));
   assert.ok(indexHtmlRaw.includes('id="gk-proposal-modal"'));
   assert.ok(indexHtmlRaw.includes('id="gk-automation-settings-form"'));
+});
+
+test('v2.21 gap closure: auto_attach_rules forms, AUTO_SYNC badge, section_hints, p0_invariants & guard_subsumed drawer', () => {
+  const { hooks, domById } = createSharingHarness();
+  const indexHtmlRaw = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+
+  // 1) Static HTML anchors and zero-inline CSP
+  for (const id of [
+    'gp-auto-attach-details',
+    'gp-aa-enabled',
+    'gp-aa-owner-groups',
+    'gp-aa-stack-markers',
+    'gp-aa-repo-globs',
+    'gp-aa-enforcement',
+    'skp-auto-attach-details',
+    'skp-aa-enabled',
+    'skp-aa-owner-groups',
+    'skp-aa-stack-markers',
+    'skp-aa-repo-globs',
+  ]) {
+    assert.ok(indexHtmlRaw.includes(`id="${id}"`), `missing #${id}`);
+  }
+  assert.ok(!/\son[a-z]+\s*=/i.test(indexHtmlRaw.slice(indexHtmlRaw.indexOf('gp-auto-attach-details'), indexHtmlRaw.indexOf('gp-auto-attach-details') + 1800)));
+
+  // 2) auto_attach_rules hydrate, serialize & reset cleanly
+  hooks.hydrateAutoAttachForm(
+    'gp',
+    {
+      enabled: true,
+      owner_groups: ['core', 'platform'],
+      stack_markers: ['Cargo.toml', 'go.mod'],
+      repo_url_globs: ['github.com/muidea/*'],
+      default_enforcement: 'REQUIRED',
+    },
+    true
+  );
+  assert.equal(domById.get('gp-aa-enabled').checked, true);
+  assert.equal(domById.get('gp-auto-attach-details').open, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(hooks.readAutoAttachFormPayload('gp', true))), {
+    enabled: true,
+    owner_groups: ['core', 'platform'],
+    stack_markers: ['Cargo.toml', 'go.mod'],
+    repo_url_globs: ['github.com/muidea/*'],
+    default_enforcement: 'REQUIRED',
+  });
+  hooks.hydrateAutoAttachForm('gp', null, true);
+  assert.equal(domById.get('gp-aa-enabled').checked, false);
+  assert.equal(domById.get('gp-aa-owner-groups').value, '');
+  assert.equal(domById.get('gp-auto-attach-details').open, false);
+  assert.equal(hooks.readAutoAttachFormPayload('gp', true), null);
+
+  hooks.hydrateAutoAttachForm(
+    'skp',
+    { enabled: true, owner_groups: ['core'], stack_markers: ['package.json'], repo_url_globs: [] },
+    false
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(hooks.readAutoAttachFormPayload('skp', false))), {
+    enabled: true,
+    owner_groups: ['core'],
+    stack_markers: ['package.json'],
+    repo_url_globs: [],
+  });
+  hooks.hydrateAutoAttachForm('skp', null, false);
+  assert.equal(hooks.readAutoAttachFormPayload('skp', false), null);
+
+  // 3) Read-only governance drawer renders p0_invariants & guard_subsumed with zero interactive controls
+  hooks.state.wsGovernanceById = {
+    'WS-GOV-RO': {
+      governance_policy_revision: 5,
+      bindings: [],
+      effective_policy: {
+        compiled_hash: '0123456789abcdef',
+        p0_invariants: ['Never leak secrets', 'Keep zero-inline CSP'],
+        guard_subsumed: [
+          { text: 'Enforce [tag:fmt-check]', subsumed_by_rule_id: 'rust-fmt' },
+        ],
+        guard_rules: [],
+        t0_compiled_anchor: '[T0 Policy]',
+      },
+    },
+  };
+  const govDrawerHtml = hooks.renderContextDrawerGovernanceReadOnlyHtml('WS-GOV-RO');
+  assert.ok(govDrawerHtml.includes('ctx-drawer-gov-p0-invariants'));
+  assert.ok(govDrawerHtml.includes('Never leak secrets'));
+  assert.ok(govDrawerHtml.includes('ctx-drawer-gov-subsumed-details'));
+  assert.ok(govDrawerHtml.includes('rust-fmt'));
+  assert.ok(!/<(?:button|input|select|textarea|form)\b/i.test(govDrawerHtml));
+  assert.ok(!/\son[a-z]+\s*=/i.test(govDrawerHtml));
+
+  // 4) Read-only shared context drawer renders AUTO_SYNC badge & section_hints with zero interactive controls
+  hooks.state.wsSharedContextById['WS-SH-RO'] = {
+    workspace_id: 'WS-SH-RO',
+    shared_context_digest: 'abcdef0123456789',
+    node_synced_shared_context_digest: 'abcdef0123456789',
+    pending_sync: false,
+    upstream_newer_available: false,
+    upstream_updates: [],
+    files: [],
+    bindings: [
+      {
+        alias: 'api-contract',
+        source_label: 'pack:api@r2',
+        version_mode: 'FOLLOW_LATEST',
+        authorized: true,
+        sync_health: 'OK',
+        materialization_mode: 'PROJECTED',
+        auto_sync_enabled: true,
+        section_hints: ['path /v1/users (L5-L7)', 'service OrderService (L6-L8)'],
+      },
+    ],
+  };
+  const shDrawerHtml = hooks.renderContextDrawerSharedContextReadOnlyHtml('WS-SH-RO');
+  assert.ok(shDrawerHtml.includes('自动同步'));
+  assert.ok(shDrawerHtml.includes('ctx-drawer-shared-sections-details'));
+  assert.ok(shDrawerHtml.includes('path /v1/users (L5-L7)'));
+  assert.ok(shDrawerHtml.includes('service OrderService (L6-L8)'));
+  assert.ok(!/<(?:button|input|select|textarea|form)\b/i.test(shDrawerHtml));
+  assert.ok(!/\son[a-z]+\s*=/i.test(shDrawerHtml));
 });

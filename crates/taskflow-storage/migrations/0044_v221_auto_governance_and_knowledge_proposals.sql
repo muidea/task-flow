@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS automation_policy_settings (
     freshness_barrier_failure_policy TEXT NOT NULL DEFAULT 'WARN_AND_PROCEED',
     per_binding_max_bytes           INTEGER NOT NULL DEFAULT 524288,
     cold_binding_zero_hit_turns     INTEGER NOT NULL DEFAULT 30,
+    kind_autonomy_overrides_json    TEXT NOT NULL DEFAULT '{}',
     updated_at                      TEXT NOT NULL DEFAULT '1970-01-01T00:00:00Z'
 );
 

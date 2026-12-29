@@ -10,7 +10,7 @@ use taskflow_proto::{
     ResolvedSharedContextPayload, ResolvedWorkspaceResourcesPayload, SHARED_INDEX_FILENAME,
     SHARED_MANIFEST_FILENAME, SharedContextManifest, SharedManifestBindingEntry,
     SharedManifestFileEntry, TaskFlowError, TaskFlowResult, compute_changed_heading_sections,
-    extract_markdown_headings, validate_shared_materialization_rel_path,
+    validate_shared_materialization_rel_path,
 };
 
 pub const RUNTIME_DIR_REL: &str = "runtime";
@@ -1278,16 +1278,7 @@ pub fn materialize_shared_context(
             Err(_) => continue,
         };
         let alias = extract_alias_from_rel(&norm);
-        let lower = norm.to_ascii_lowercase();
-        let is_doc = lower.ends_with(".md")
-            || lower.ends_with(".markdown")
-            || lower.ends_with(".txt")
-            || lower.ends_with(".rst");
-        let headings = if is_doc {
-            extract_markdown_headings(&f.content)
-        } else {
-            Vec::new()
-        };
+        let headings = taskflow_proto::extract_structured_doc_headings(&norm, &f.content);
         let line_count = f.content.lines().count() as u32;
         let changed_sections = match prev_files_by_rel.get(&norm) {
             Some(prev_f) if prev_f.sha256 != f.sha256 => {

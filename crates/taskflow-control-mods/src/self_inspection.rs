@@ -5229,8 +5229,14 @@ impl SelfInspectionCoordinator {
                 warnings: warnings.clone(),
             })
             .await?;
-        crate::proposals::emit_proposals_from_self_inspection_findings(repo, &output.findings)
-            .await;
+        crate::proposals::emit_proposals_from_self_inspection_findings(
+            repo,
+            git_handle,
+            coord.map(|c| &c.transport),
+            &output.inspected_workspace_ids,
+            &output.findings,
+        )
+        .await;
         if let Some(c) = coord {
             let f_len = output.findings.len();
             c.update_live_progress(run_id, |p| {

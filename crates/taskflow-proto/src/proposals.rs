@@ -363,6 +363,8 @@ pub struct AutomationPolicySettings {
     #[serde(default = "default_cold_binding_zero_hit_turns")]
     pub cold_binding_zero_hit_turns: u32,
     #[serde(default)]
+    pub kind_autonomy_overrides: std::collections::BTreeMap<String, AutonomyLevel>,
+    #[serde(default)]
     pub updated_at: String,
 }
 
@@ -382,6 +384,7 @@ impl Default for AutomationPolicySettings {
             freshness_barrier_failure_policy: FreshnessBarrierFailurePolicy::WarnAndProceed,
             per_binding_max_bytes: default_per_binding_max_bytes(),
             cold_binding_zero_hit_turns: DEFAULT_COLD_BINDING_ZERO_HIT_TURNS,
+            kind_autonomy_overrides: std::collections::BTreeMap::new(),
             updated_at: String::new(),
         }
     }

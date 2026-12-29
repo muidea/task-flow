@@ -98,11 +98,14 @@ struct AutomationPolicyRow {
     freshness_barrier_failure_policy: String,
     per_binding_max_bytes: i64,
     cold_binding_zero_hit_turns: i64,
+    kind_autonomy_overrides_json: String,
     updated_at: String,
 }
 
 impl AutomationPolicyRow {
     fn into_model(self) -> AutomationPolicySettings {
+        let kind_autonomy_overrides: BTreeMap<String, AutonomyLevel> =
+            serde_json::from_str(&self.kind_autonomy_overrides_json).unwrap_or_default();
         AutomationPolicySettings {
             origin_default_sync_mode: OriginSyncMode::parse(&self.origin_default_sync_mode)
                 .unwrap_or(OriginSyncMode::Manual),
@@ -124,6 +127,7 @@ impl AutomationPolicyRow {
                     MAX_COLD_BINDING_ZERO_HIT_TURNS,
                 )
             },
+            kind_autonomy_overrides,
             updated_at: self.updated_at,
         }
     }
@@ -174,7 +178,7 @@ async fn ensure_automation_policy_row_tx(
         r#"
         SELECT origin_default_sync_mode, auto_bind_autonomy_level,
                freshness_barrier_failure_policy, per_binding_max_bytes,
-               cold_binding_zero_hit_turns, updated_at
+               cold_binding_zero_hit_turns, kind_autonomy_overrides_json, updated_at
         FROM automation_policy_settings
         WHERE singleton_id = 1
         "#,
@@ -591,6 +595,14 @@ impl TaskFlowRepo {
         if let Some(v) = req.cold_binding_zero_hit_turns {
             cur.cold_binding_zero_hit_turns = v;
         }
+        for (raw_key, level) in &req.kind_autonomy_overrides {
+            let norm_key = raw_key.trim().to_ascii_uppercase();
+            if !norm_key.is_empty() {
+                cur.kind_autonomy_overrides.insert(norm_key, *level);
+            }
+        }
+        let overrides_json = serde_json::to_string(&cur.kind_autonomy_overrides)
+            .unwrap_or_else(|_| "{}".to_string());
         cur.updated_at = now_utc_str();
 
         sqlx::query(
@@ -601,6 +613,7 @@ impl TaskFlowRepo {
                 freshness_barrier_failure_policy = ?,
                 per_binding_max_bytes = ?,
                 cold_binding_zero_hit_turns = ?,
+                kind_autonomy_overrides_json = ?,
                 updated_at = ?
             WHERE singleton_id = 1
             "#,
@@ -610,6 +623,7 @@ impl TaskFlowRepo {
         .bind(cur.freshness_barrier_failure_policy.as_str())
         .bind(cur.per_binding_max_bytes as i64)
         .bind(cur.cold_binding_zero_hit_turns as i64)
+        .bind(&overrides_json)
         .bind(&cur.updated_at)
         .execute(&mut *tx)
         .await
@@ -1052,6 +1066,26 @@ mod tests {
             FreshnessBarrierFailurePolicy::BlockOnRequiredGov
         );
         assert_eq!(updated.cold_binding_zero_hit_turns, 15);
+
+        let mut valid_ov = BTreeMap::new();
+        valid_ov.insert(
+            "gov_rule_marker_fix".to_string(),
+            AutonomyLevel::L1AutoVerifiedRollbackable,
+        );
+        repo.update_automation_policy_settings(&UpdateAutomationPolicySettingsRequest {
+            kind_autonomy_overrides: valid_ov,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let reloaded = repo.get_automation_policy_settings().await.unwrap();
+        assert_eq!(
+            reloaded
+                .kind_autonomy_overrides
+                .get("GOV_RULE_MARKER_FIX")
+                .copied(),
+            Some(AutonomyLevel::L1AutoVerifiedRollbackable)
+        );
     }
 
     #[tokio::test]

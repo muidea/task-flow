@@ -10099,16 +10099,7 @@ fn collect_data_repo_export_snapshots(
             let sha256 = taskflow_proto::compute_sha256_hex(&bytes);
             let text = String::from_utf8_lossy(&bytes).into_owned();
             let line_count = text.lines().count() as u32;
-            let lower = rel.to_ascii_lowercase();
-            let headings = if lower.ends_with(".md")
-                || lower.ends_with(".markdown")
-                || lower.ends_with(".txt")
-                || lower.ends_with(".rst")
-            {
-                taskflow_proto::extract_markdown_headings(&text)
-            } else {
-                Vec::new()
-            };
+            let headings = taskflow_proto::extract_structured_doc_headings(&rel, &text);
             let content = if total_content_bytes.saturating_add(text.len())
                 <= taskflow_proto::MAX_KNOWLEDGE_PACK_TOTAL_BYTES
             {

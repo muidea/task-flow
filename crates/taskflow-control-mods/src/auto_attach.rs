@@ -436,6 +436,198 @@ pub async fn apply_workspace_auto_attach_l1(
     Ok(eval)
 }
 
+const KNOWN_STACK_MARKERS: &[&str] = &[
+    "Cargo.toml",
+    "go.mod",
+    "package.json",
+    "pyproject.toml",
+    "Makefile",
+    "frontend/index.html",
+];
+
+async fn infer_workspace_stack_markers(
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    ws: &Workspace,
+    explicit: &[String],
+) -> Vec<String> {
+    if !explicit.is_empty() {
+        return explicit.to_vec();
+    }
+    let mut found = BTreeSet::new();
+    let collect_from_path = |path: &str, out: &mut BTreeSet<String>| {
+        let norm = path.replace('\\', "/");
+        for &marker in KNOWN_STACK_MARKERS {
+            if norm.eq_ignore_ascii_case(marker)
+                || norm
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(marker))
+            {
+                out.insert(marker.to_string());
+            }
+        }
+    };
+    if let Some(ref cm) = ws.context_manifest {
+        for p in &cm.tier0_charter_files {
+            collect_from_path(p, &mut found);
+        }
+        for p in &cm.tier2_index_files {
+            collect_from_path(p, &mut found);
+        }
+        for f in &cm.feature_context_map {
+            for doc in &f.spec_files {
+                collect_from_path(doc, &mut found);
+            }
+            for pref in &f.path_prefixes {
+                collect_from_path(pref, &mut found);
+            }
+        }
+    }
+    if found.is_empty()
+        && let Some(gh) = git_handle
+        && let Some(ref head_sha) = ws.head_commit_sha
+        && let Ok(git_svc) = gh.acquire()
+        && let Ok(blobs) = git_svc
+            .list_tree_blobs_at_commit(&ws.workspace_id, head_sha)
+            .await
+    {
+        for b in blobs {
+            collect_from_path(&b.path, &mut found);
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// Evaluates workspace auto-attach recommendations and routes every match through the unified
+/// Proposal engine (`upsert_and_maybe_auto_apply_proposal`), creating `PENDING` L2 proposals by
+/// default or auto-applying as `AUTO_APPLIED` (rollbackable) when cluster policy opts into L1.
+pub async fn trigger_workspace_auto_attach_by_policy(
+    repo: &TaskFlowRepo,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    transport: &AgentTransport,
+    ws_id: &str,
+    detected_stack_markers: &[String],
+) -> TaskFlowResult<WorkspaceAutoAttachEvaluationResponse> {
+    let ws = repo.get_workspace(ws_id).await?;
+    let effective_markers =
+        infer_workspace_stack_markers(git_handle, &ws, detected_stack_markers).await;
+    let mut eval = evaluate_workspace_auto_attach(repo, &ws, &effective_markers).await?;
+
+    for rec in &eval.governance_recommendations {
+        let inp = taskflow_proto::UpsertPendingProposalInput {
+            fingerprint: format!("auto_attach:gov:{ws_id}:{}", rec.target_id),
+            kind: taskflow_proto::GovernanceKnowledgeProposalKind::GovAutoBindWorkspace,
+            autonomy_level: taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
+            target_kind: taskflow_proto::ProposalTargetKind::WorkspaceBinding,
+            target_id: ws_id.to_string(),
+            title: format!("建议绑定工程规程 '{}' ({ws_id})", rec.label),
+            summary: format!(
+                "根据 {} 自动推荐绑定工程规程 {}。",
+                rec.reason, rec.target_id
+            ),
+            diff_json: serde_json::json!({
+                "profile_id": rec.target_id,
+                "repo_selector": rec.repo_selector,
+                "enforcement": "ADVISORY",
+                "reason": rec.reason,
+            }),
+            affected_workspace_ids: vec![ws_id.to_string()],
+            budget_impact_json: serde_json::json!({}),
+            reason_evidence_json: serde_json::json!({
+                "source": "AUTO_ATTACH",
+                "reason": rec.reason,
+            }),
+            base_revision: 0,
+        };
+        if let Some(prop) = crate::proposals::upsert_and_maybe_auto_apply_proposal(
+            repo,
+            git_handle,
+            Some(transport),
+            inp,
+        )
+        .await?
+            && prop.status == taskflow_proto::ProposalStatus::AutoApplied
+        {
+            eval.applied_governance_profile_ids
+                .push(rec.target_id.clone());
+        }
+    }
+
+    let cur_shared = repo.list_workspace_shared_context_bindings(ws_id).await?;
+    let mut used_aliases: BTreeSet<String> = cur_shared.iter().map(|b| b.alias.clone()).collect();
+    for rec in &eval.shared_recommendations {
+        let base_alias = sanitize_alias(&rec.target_id);
+        let mut alias = base_alias.clone();
+        let mut seq = 2usize;
+        while !used_aliases.insert(alias.clone()) {
+            alias = format!("{base_alias}-{seq}");
+            seq += 1;
+        }
+        let source = match rec.target_kind.as_str() {
+            "KNOWLEDGE_PACK" => SharedContextBindingSource::KnowledgePack {
+                pack_id: rec.target_id.clone(),
+                version_mode: SharedVersionMode::FollowLatest,
+                pinned_revision: None,
+            },
+            "WORKSPACE_EXPORT" => SharedContextBindingSource::WorkspaceExport {
+                source_workspace_id: rec.target_id.clone(),
+                version_mode: SharedVersionMode::FollowLatest,
+                pinned_commit_sha: None,
+                selected_paths: Vec::new(),
+                include_delivery_summary: true,
+            },
+            _ => continue,
+        };
+        let binding_input = WorkspaceSharedContextBindingInput {
+            alias: alias.clone(),
+            source,
+            match_keywords: Vec::new(),
+            sort_order: 0,
+            read_only_notice: Some("Auto-attached by TaskFlow v2.21".to_string()),
+        };
+        let binding_json = serde_json::to_value(&binding_input).unwrap_or_default();
+        let inp = taskflow_proto::UpsertPendingProposalInput {
+            fingerprint: format!(
+                "auto_attach:shared:{ws_id}:{}:{}",
+                rec.target_kind, rec.target_id
+            ),
+            kind: taskflow_proto::GovernanceKnowledgeProposalKind::SharedBindingAutoAttach,
+            autonomy_level: taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
+            target_kind: taskflow_proto::ProposalTargetKind::WorkspaceBinding,
+            target_id: ws_id.to_string(),
+            title: format!("建议挂载共享上下文 '{}' ({ws_id})", rec.label),
+            summary: format!("根据 {} 自动推荐挂载 {}。", rec.reason, rec.target_id),
+            diff_json: serde_json::json!({
+                "action": "ATTACH_AUTO_RECOMMENDATION",
+                "binding": binding_json,
+                "reason": rec.reason,
+            }),
+            affected_workspace_ids: vec![ws_id.to_string()],
+            budget_impact_json: serde_json::json!({}),
+            reason_evidence_json: serde_json::json!({
+                "source": "AUTO_ATTACH",
+                "reason": rec.reason,
+            }),
+            base_revision: 0,
+        };
+        if let Some(prop) = crate::proposals::upsert_and_maybe_auto_apply_proposal(
+            repo,
+            git_handle,
+            Some(transport),
+            inp,
+        )
+        .await?
+            && prop.status == taskflow_proto::ProposalStatus::AutoApplied
+        {
+            eval.applied_shared_aliases.push(alias);
+        }
+    }
+
+    eval.applied =
+        !eval.applied_governance_profile_ids.is_empty() || !eval.applied_shared_aliases.is_empty();
+    Ok(eval)
+}
+
 pub(crate) async fn post_evaluate_workspace_auto_attach(
     State(s): State<HttpState>,
     headers: HeaderMap,
