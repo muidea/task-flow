@@ -37,6 +37,7 @@ struct GovernanceProfileRow {
     revision: i64,
     spec_json: String,
     bound_workspace_count: i64,
+    auto_attach_rules_json: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -56,6 +57,10 @@ impl GovernanceProfileRow {
                 self.profile_id
             ))
         })?;
+        let auto_attach_rules = self
+            .auto_attach_rules_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<taskflow_proto::AutoAttachRules>(raw).ok());
         Ok(GovernanceProfile {
             profile_id: self.profile_id,
             slug: self.slug,
@@ -69,6 +74,7 @@ impl GovernanceProfileRow {
             revision: self.revision,
             spec,
             bound_workspace_count: self.bound_workspace_count.max(0) as u64,
+            auto_attach_rules,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -208,6 +214,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                     "3. P2 优化建议按 `INFO` 提示处理，不阻塞 `LGTM` 客观收口；追修最多 1 轮避免震荡。",
                 ]
                 .join("\n"),
+                p0_invariants: Vec::new(),
             },
         },
         BuiltinSeed {
@@ -241,6 +248,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         timeout_secs: 120,
                         platforms: vec![],
                         required_tools: vec![],
+                        covers_rule_tags: Vec::new(),
                     },
                     GovernanceGuardRule {
                         rule_id: "fe-csp-inline-scan".to_string(),
@@ -258,6 +266,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         timeout_secs: 60,
                         platforms: vec![],
                         required_tools: vec![],
+                        covers_rule_tags: Vec::new(),
                     },
                 ],
                 playbook_markdown: [
@@ -267,6 +276,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                     "- 命中 `frontend/**` 文件改动后，平台将自动串行执行 `fe-syntax-and-tests` 与 `fe-csp-inline-scan`。",
                 ]
                 .join("\n"),
+                p0_invariants: Vec::new(),
             },
         },
         BuiltinSeed {
@@ -300,6 +310,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         timeout_secs: 120,
                         platforms: vec![],
                         required_tools: vec![],
+                        covers_rule_tags: Vec::new(),
                     },
                     GovernanceGuardRule {
                         rule_id: "rust-clippy".to_string(),
@@ -314,6 +325,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         timeout_secs: 300,
                         platforms: vec![],
                         required_tools: vec![],
+                        covers_rule_tags: Vec::new(),
                     },
                     GovernanceGuardRule {
                         rule_id: "rust-lib-unit".to_string(),
@@ -328,6 +340,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         timeout_secs: 240,
                         platforms: vec![],
                         required_tools: vec![],
+                        covers_rule_tags: Vec::new(),
                     },
                 ],
                 playbook_markdown: [
@@ -336,6 +349,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                     "- `rust-fmt` 与 `rust-clippy` 为 REQUIRED 硬门禁；`rust-lib-unit` 默认为 ADVISORY，可根据发布窗口需要切换为 REQUIRED。",
                 ]
                 .join("\n"),
+                p0_invariants: Vec::new(),
             },
         },
         BuiltinSeed {
@@ -381,6 +395,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         timeout_secs: 180,
                         platforms: vec![],
                         required_tools: vec!["node".to_string()],
+                        covers_rule_tags: Vec::new(),
                     },
                     GovernanceGuardRule {
                         rule_id: "node-pkg-test".to_string(),
@@ -408,6 +423,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         timeout_secs: 180,
                         platforms: vec![],
                         required_tools: vec!["node".to_string()],
+                        covers_rule_tags: Vec::new(),
                     },
                     GovernanceGuardRule {
                         rule_id: "node-pkg-build".to_string(),
@@ -435,6 +451,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                         timeout_secs: 300,
                         platforms: vec![],
                         required_tools: vec!["node".to_string()],
+                        covers_rule_tags: Vec::new(),
                     },
                 ],
                 playbook_markdown: [
@@ -444,6 +461,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
                     "- `node-pkg-check`（ADVISORY, 180s）执行 `lint`/`typecheck`；`node-pkg-test`（REQUIRED, 180s）执行真实 `test`（自动跳过 `no test specified` 占位）；`node-pkg-build`（ADVISORY, 300s）执行 `build`，避免重型构建超时阻塞主链路。",
                 ]
                 .join("\n"),
+                p0_invariants: Vec::new(),
             },
         },
     ]
@@ -795,7 +813,7 @@ impl TaskFlowRepo {
             SELECT p.profile_id, p.slug, p.name, p.category, p.owner_group, p.tags_json,
                    p.description, p.is_builtin, p.enabled, p.revision, p.spec_json,
                    COALESCE(COUNT(b.binding_id), 0) AS bound_workspace_count,
-                   p.created_at, p.updated_at
+                   p.auto_attach_rules_json, p.created_at, p.updated_at
             FROM governance_profiles p
             LEFT JOIN workspace_governance_bindings b ON b.profile_id = p.profile_id
             GROUP BY p.profile_id
@@ -862,7 +880,7 @@ impl TaskFlowRepo {
             SELECT p.profile_id, p.slug, p.name, p.category, p.owner_group, p.tags_json,
                    p.description, p.is_builtin, p.enabled, p.revision, p.spec_json,
                    COALESCE(COUNT(b.binding_id), 0) AS bound_workspace_count,
-                   p.created_at, p.updated_at
+                   p.auto_attach_rules_json, p.created_at, p.updated_at
             FROM governance_profiles p
             LEFT JOIN workspace_governance_bindings b ON b.profile_id = p.profile_id
             WHERE p.profile_id = ?
@@ -892,7 +910,7 @@ impl TaskFlowRepo {
             SELECT p.profile_id, p.slug, p.name, p.category, p.owner_group, p.tags_json,
                    p.description, p.is_builtin, p.enabled, p.revision, p.spec_json,
                    COALESCE(COUNT(b.binding_id), 0) AS bound_workspace_count,
-                   p.created_at, p.updated_at
+                   p.auto_attach_rules_json, p.created_at, p.updated_at
             FROM governance_profiles p
             LEFT JOIN workspace_governance_bindings b ON b.profile_id = p.profile_id
             WHERE LOWER(p.slug) = LOWER(?)
@@ -999,6 +1017,16 @@ impl TaskFlowRepo {
         let mut spec = req.spec;
         validate_governance_profile_spec(&spec).map_err(TaskFlowError::InvalidRequest)?;
         normalize_governance_profile_spec(&mut spec);
+        if let Some(ref aa) = req.auto_attach_rules {
+            taskflow_proto::validate_auto_attach_rules(aa)
+                .map_err(TaskFlowError::InvalidRequest)?;
+        }
+        let auto_attach_rules_json = req
+            .auto_attach_rules
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| TaskFlowError::Internal(format!("serialize auto_attach_rules: {e}")))?;
 
         let profile_id = format!("gov-{slug}");
         let owner_group = if req.owner_group.trim().is_empty() {
@@ -1046,8 +1074,9 @@ impl TaskFlowRepo {
             r#"
             INSERT INTO governance_profiles (
                 profile_id, slug, name, category, owner_group, tags_json,
-                description, is_builtin, enabled, revision, spec_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?)
+                description, is_builtin, enabled, revision, spec_json,
+                auto_attach_rules_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?, ?)
             "#,
         )
         .bind(&profile_id)
@@ -1059,6 +1088,7 @@ impl TaskFlowRepo {
         .bind(req.description.trim())
         .bind(if req.enabled { 1 } else { 0 })
         .bind(&spec_json)
+        .bind(&auto_attach_rules_json)
         .bind(&now)
         .bind(&now)
         .execute(&mut *tx)
@@ -1096,6 +1126,10 @@ impl TaskFlowRepo {
         let mut spec = req.spec;
         validate_governance_profile_spec(&spec).map_err(TaskFlowError::InvalidRequest)?;
         normalize_governance_profile_spec(&mut spec);
+        if let Some(ref aa) = req.auto_attach_rules {
+            taskflow_proto::validate_auto_attach_rules(aa)
+                .map_err(TaskFlowError::InvalidRequest)?;
+        }
 
         let owner_group = if req.owner_group.trim().is_empty() {
             "default".to_string()
@@ -1140,11 +1174,26 @@ impl TaskFlowRepo {
         let next_rev = current.revision + 1;
         let include_pinned = current.enabled != req.enabled;
 
+        let next_auto_attach_json = match req.auto_attach_rules.as_ref() {
+            Some(aa) => Some(serde_json::to_string(aa).map_err(|e| {
+                TaskFlowError::Internal(format!("serialize auto_attach_rules: {e}"))
+            })?),
+            None => current
+                .auto_attach_rules
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| {
+                    TaskFlowError::Internal(format!("serialize auto_attach_rules: {e}"))
+                })?,
+        };
+
         sqlx::query(
             r#"
             UPDATE governance_profiles
             SET name = ?, category = ?, owner_group = ?, tags_json = ?,
-                description = ?, enabled = ?, revision = ?, spec_json = ?, updated_at = ?
+                description = ?, enabled = ?, revision = ?, spec_json = ?,
+                auto_attach_rules_json = ?, updated_at = ?
             WHERE profile_id = ?
             "#,
         )
@@ -1156,6 +1205,7 @@ impl TaskFlowRepo {
         .bind(if req.enabled { 1 } else { 0 })
         .bind(next_rev)
         .bind(&spec_json)
+        .bind(&next_auto_attach_json)
         .bind(&now)
         .bind(profile_id)
         .execute(&mut *tx)
@@ -2146,6 +2196,7 @@ impl TaskFlowRepo {
                         bound_workspace_count: 1,
                         created_at: row.profile_created_at,
                         updated_at: row.profile_updated_at,
+                        auto_attach_rules: None,
                     },
                     resolved_revision: effective_revision,
                     resolved_spec,
@@ -2208,6 +2259,20 @@ impl TaskFlowRepo {
         Ok(row.unwrap_or((0, 0)))
     }
 
+    /// Reads the singleton `automation_policy_settings.auto_bind_autonomy_level` setting.
+    pub async fn get_automation_policy_auto_bind_level(&self) -> TaskFlowResult<String> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT auto_bind_autonomy_level FROM automation_policy_settings WHERE singleton_id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row
+            .map(|(v,)| v)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "L2_HUMAN_APPROVAL_REQUIRED".to_string()))
+    }
+
     pub async fn preview_effective_governance_policy(
         &self,
         req: PreviewEffectiveGovernanceRequest,
@@ -2217,7 +2282,7 @@ impl TaskFlowRepo {
             r#"
             SELECT p.profile_id, p.slug, p.name, p.category, p.owner_group, p.tags_json,
                    p.description, p.is_builtin, p.enabled, p.revision, p.spec_json,
-                   0 AS bound_workspace_count, p.created_at, p.updated_at
+                   0 AS bound_workspace_count, p.auto_attach_rules_json, p.created_at, p.updated_at
             FROM governance_profiles p
             "#,
         )
@@ -2792,6 +2857,7 @@ fn compile_from_join_rows(
                 bound_workspace_count: 1,
                 created_at: row.profile_created_at,
                 updated_at: row.profile_updated_at,
+                auto_attach_rules: None,
             },
             resolved_revision: effective_revision,
             resolved_spec,
@@ -4117,6 +4183,7 @@ mod tests {
                     spec: core.spec.clone(),
                     change_note: "bump to rev 2".to_string(),
                     auto_sync: true,
+                    auto_attach_rules: None,
                 },
             )
             .await
@@ -4424,9 +4491,11 @@ mod tests {
                         timeout_secs: 60,
                         platforms: vec![],
                         required_tools: vec!["go".to_string()],
+                        covers_rule_tags: Vec::new(),
                     }],
                     ..Default::default()
                 },
+                auto_attach_rules: None,
             })
             .await
             .unwrap();
@@ -4454,11 +4523,13 @@ mod tests {
                             timeout_secs: 60,
                             platforms: vec![],
                             required_tools: vec![],
+                            covers_rule_tags: Vec::new(),
                         }],
                         ..Default::default()
                     },
                     change_note: "replace guard-a with guard-b".to_string(),
                     auto_sync: false,
+                    auto_attach_rules: None,
                 },
             )
             .await
@@ -4603,6 +4674,7 @@ mod tests {
                     spec: custom_v2.spec.clone(),
                     change_note: "disable profile".to_string(),
                     auto_sync: true,
+                    auto_attach_rules: None,
                 },
             )
             .await
@@ -4814,6 +4886,7 @@ mod tests {
                     spec: rust_prof.spec.clone(),
                     change_note: "rev 2".to_string(),
                     auto_sync: false,
+                    auto_attach_rules: None,
                 },
             )
             .await
@@ -4842,6 +4915,7 @@ mod tests {
                     spec: custom_spec.clone(),
                     change_note: "rev 3 custom globs".to_string(),
                     auto_sync: false,
+                    auto_attach_rules: None,
                 },
             )
             .await
@@ -5092,9 +5166,11 @@ mod tests {
                         timeout_secs: 60,
                         platforms: vec![],
                         required_tools: vec![],
+                        covers_rule_tags: Vec::new(),
                     }],
                     ..Default::default()
                 },
+                auto_attach_rules: None,
             })
             .await
             .unwrap();
@@ -5651,6 +5727,7 @@ mod tests {
                         timeout_secs: 60,
                         platforms: vec![],
                         required_tools: vec![],
+                        covers_rule_tags: Vec::new(),
                     }],
                     sort_order: 1,
                 }],
@@ -5689,6 +5766,7 @@ mod tests {
                 timeout_secs: 60,
                 platforms: vec![],
                 required_tools: vec![],
+                covers_rule_tags: Vec::new(),
             }
         };
         let dup_cross = vec![
@@ -5846,6 +5924,7 @@ mod tests {
             timeout_secs: 300,
             platforms: vec![],
             required_tools: vec!["node".into()],
+            covers_rule_tags: Vec::new(),
         });
         legacy.guard_rules.push(GovernanceGuardRule {
             rule_id: "custom-user-check".into(),
@@ -5860,6 +5939,7 @@ mod tests {
             timeout_secs: 30,
             platforms: vec![],
             required_tools: vec![],
+            covers_rule_tags: Vec::new(),
         });
         let legacy_json = serde_json::to_string(&legacy).unwrap();
         let repaired_json =
@@ -6090,6 +6170,7 @@ mod tests {
             timeout_secs: 60,
             platforms: vec!["linux".into()],
             required_tools: vec!["bash".into()],
+            covers_rule_tags: Vec::new(),
         };
         let mut extra_warnings = Vec::new();
         assert!(
@@ -6475,6 +6556,7 @@ mod tests {
                             timeout_secs: 120,
                             platforms: vec![],
                             required_tools: vec![],
+                            covers_rule_tags: Vec::new(),
                         }],
                         sort_order: 1,
                     }],

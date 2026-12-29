@@ -4202,6 +4202,7 @@ mod tests {
                 metadata_version: 1,
                 governance_policy_revision: 0,
                 effective_governance_policy: None,
+                data_repo_exports: Vec::new(),
             },
             scoped_git_token: None,
             resolved_resources: None,

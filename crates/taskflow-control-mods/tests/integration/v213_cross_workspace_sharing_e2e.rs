@@ -582,6 +582,7 @@ async fn t1_knowledge_pack_crud_visibility_and_quotas() {
                 content_markdown: "# ADR 001 v1\n".into(),
             }],
             origin_metadata: None,
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -647,6 +648,7 @@ async fn t1_knowledge_pack_crud_visibility_and_quotas() {
                 content_markdown: too_big_doc,
             }],
             origin_metadata: None,
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -674,6 +676,7 @@ async fn t1_knowledge_pack_crud_visibility_and_quotas() {
             allowed_workspace_ids: vec![],
             entries: too_big_pack_entries,
             origin_metadata: None,
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -700,6 +703,7 @@ async fn t1_knowledge_pack_crud_visibility_and_quotas() {
             allowed_workspace_ids: vec![],
             entries: too_many_entries,
             origin_metadata: None,
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -724,6 +728,7 @@ async fn t1_knowledge_pack_crud_visibility_and_quotas() {
                     content_markdown: "no".into(),
                 }],
                 origin_metadata: None,
+                auto_attach_rules: None,
             })
             .send()
             .await
@@ -876,6 +881,7 @@ async fn t2_workspace_export_opt_in_whitelist_security_and_offline_read() {
             exclude_globs: vec![],
             include_delivery_summary: false,
             summary_max_entries: 5,
+            data_repo_exports: vec![],
         })
         .send()
         .await
@@ -998,6 +1004,7 @@ async fn t3_agent_readonly_materialization_preserved_across_resources_gov_and_tm
                 content_markdown: "# Shared Guide\n".into(),
             }],
             origin_metadata: None,
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -1210,6 +1217,7 @@ async fn t4_blob_hash_dedup_prevents_storm_and_active_workspace_non_interrupting
             exclude_globs: vec![],
             include_delivery_summary: false,
             summary_max_entries: 5,
+            data_repo_exports: vec![],
         })
         .send()
         .await
@@ -1489,6 +1497,7 @@ async fn t5_pinned_version_immutability_and_bidirectional_one_hop_anti_loop() {
                 content_markdown: "PACK_V1\n".into(),
             }],
             origin_metadata: None,
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -1539,6 +1548,7 @@ async fn t5_pinned_version_immutability_and_bidirectional_one_hop_anti_loop() {
                 exclude_globs: vec![],
                 include_delivery_summary: false,
                 summary_max_entries: 5,
+                data_repo_exports: vec![],
             })
             .send()
             .await
@@ -1788,6 +1798,7 @@ async fn t6_deep_secret_scrubbing_and_orchestrator_token_least_privilege() {
             exclude_globs: vec![],
             include_delivery_summary: true,
             summary_max_entries: 5,
+            data_repo_exports: vec![],
         })
         .send()
         .await
@@ -1875,6 +1886,7 @@ async fn t6_deep_secret_scrubbing_and_orchestrator_token_least_privilege() {
             turn_changed_files: vec![],
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: vec![],
         },
     )
     .await
@@ -2046,6 +2058,7 @@ async fn t7_cross_node_migration_wipes_source_and_rebuilds_target() {
                 content_markdown: "# Contract v1\n".into(),
             }],
             origin_metadata: None,
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -2201,6 +2214,7 @@ async fn t8_coexistence_with_resources_governance_anchor_budget_and_context_refr
             exclude_globs: vec![],
             include_delivery_summary: false,
             summary_max_entries: 5,
+            data_repo_exports: vec![],
         })
         .send()
         .await
@@ -2223,6 +2237,7 @@ async fn t8_coexistence_with_resources_governance_anchor_budget_and_context_refr
                 content_markdown: "# Terms\n".into(),
             }],
             origin_metadata: None,
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -2494,6 +2509,7 @@ async fn t9_state_commit_idle_suspend_and_periodic_safepoint_trigger_downstream_
             exclude_globs: vec![],
             include_delivery_summary: false,
             summary_max_entries: 5,
+            data_repo_exports: vec![],
         })
         .send()
         .await
@@ -2572,6 +2588,7 @@ async fn t9_state_commit_idle_suspend_and_periodic_safepoint_trigger_downstream_
             turn_changed_files: vec![],
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: vec![],
         };
         let r = client
             .post(format!("{ctrl}/internal/v1/workspaces/WS-UP-SC/states"))
@@ -2643,6 +2660,7 @@ async fn t10_pinned_commit_validation_and_concurrent_sync_digest_preservation() 
             exclude_globs: vec![],
             include_delivery_summary: false,
             summary_max_entries: 5,
+            data_repo_exports: vec![],
         })
         .send()
         .await
@@ -2883,6 +2901,7 @@ async fn t11_oversized_recompute_guard_and_upstream_delete_cleans_consumer_files
                 allowed_workspace_ids: vec![],
                 entries: make_entries(3, 110_000, fill),
                 origin_metadata: None,
+                auto_attach_rules: None,
             })
             .send()
             .await
@@ -3027,6 +3046,7 @@ async fn t11_oversized_recompute_guard_and_upstream_delete_cleans_consumer_files
             exclude_globs: vec![],
             include_delivery_summary: false,
             summary_max_entries: 5,
+            data_repo_exports: vec![],
         })
         .send()
         .await

@@ -426,6 +426,40 @@ pub(crate) async fn put_workspace_context_export(
             }
         }
     }
+    // Forward updated data_repo_exports to live node so next checkpoint scans the new rules immediately.
+    if let Ok(source_ws) = lease.get_workspace(&ws_id).await
+        && matches!(
+            source_ws.status,
+            taskflow_proto::WorkspaceStatus::Idle
+                | taskflow_proto::WorkspaceStatus::Active
+                | taskflow_proto::WorkspaceStatus::Blocked
+        )
+        && let Some(ref node_id) = source_ws.assigned_node_id
+        && source_ws.current_epoch > 0
+        && s.transport.is_tunnel_connected(node_id).await
+    {
+        let meta_req = taskflow_proto::SyncWorkspaceMetadataRequest {
+            workspace_id: ws_id.clone(),
+            epoch: source_ws.current_epoch,
+            instance_token: source_ws.instance_token.clone().unwrap_or_default(),
+            data_repo_exports: Some(if policy.enabled {
+                policy.data_repo_exports.clone()
+            } else {
+                Vec::new()
+            }),
+            ..Default::default()
+        };
+        let path = format!("/agent/v1/workspaces/{ws_id}/metadata/sync");
+        let _ = s
+            .transport
+            .post_json(
+                node_id,
+                &path,
+                &meta_req,
+                Some(std::time::Duration::from_secs(10)),
+            )
+            .await;
+    }
     let (dispatched_count, pending_sync_count, _) =
         crate::shared_context_sync::recompute_and_propagate_shared_context_updates(
             &lease,

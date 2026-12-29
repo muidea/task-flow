@@ -611,6 +611,7 @@ async fn commit_active_item_session_idle(client: &reqwest::Client, ctrl_url: &st
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: vec![],
         })
         .send()
         .await
@@ -1640,6 +1641,7 @@ async fn queued_turns_e2e_hardening_covers_dedup_concurrency_pty_completion_prom
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: vec![],
         })
         .send()
         .await
@@ -3948,6 +3950,7 @@ async fn e2e_submit_turn_and_preflight_heal_orphaned_single_turn_session_idle() 
                     data_repos_state: vec![],
                     turn_telemetry: None,
                     diagnostic_snapshot: None,
+                    data_repo_export_snapshots: vec![],
                 })
                 .send()
                 .await
@@ -4070,6 +4073,7 @@ async fn e2e_submit_turn_and_preflight_heal_orphaned_single_turn_session_idle() 
             data_repos_state: vec![],
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: vec![],
         })
         .send()
         .await
@@ -4346,6 +4350,7 @@ async fn e2e_dispatch_next_preferred_item_and_item_start_heal_orphaned_single_tu
                     data_repos_state: vec![],
                     turn_telemetry: None,
                     diagnostic_snapshot: None,
+                    data_repo_export_snapshots: vec![],
                 })
                 .send()
                 .await
@@ -4509,6 +4514,7 @@ async fn e2e_dispatch_next_preferred_item_and_item_start_heal_orphaned_single_tu
             data_repos_state: vec![],
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: vec![],
         })
         .send()
         .await
@@ -5944,6 +5950,7 @@ async fn queued_turns_wait_for_current_task_closure_across_complete_fail_cancel_
             turn_changed_files: vec![],
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: vec![],
         })
         .send()
         .await
@@ -6552,6 +6559,7 @@ async fn rcy_8f73b9539a5c_f01_f02_f03_fencing_review_settlement_and_off_mode() {
             turn_changed_files: vec![],
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: vec![],
         })
         .send()
         .await
@@ -6613,6 +6621,7 @@ async fn rcy_8f73b9539a5c_f01_f02_f03_fencing_review_settlement_and_off_mode() {
             turn_changed_files: vec![],
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: vec![],
         })
         .send()
         .await
@@ -7123,6 +7132,7 @@ async fn queued_turns_e2e_main_single_turn_work_task_allows_mid_turn_append_and_
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: vec![],
         })
         .send()
         .await

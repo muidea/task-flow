@@ -14,6 +14,9 @@ pub const MAX_SHARED_MATCH_KEYWORDS: usize = 16;
 pub const DEFAULT_EXPORT_SUMMARY_ENTRIES: u32 = 5;
 pub const MAX_EXPORT_SUMMARY_ENTRIES: u32 = 20;
 pub const MAX_EXPORT_EXCLUDE_GLOBS: usize = 32;
+pub const MAX_DATA_REPO_EXPORT_RULES: usize = 8;
+pub const MAX_DATA_REPO_EXPORT_FILES_PER_REPO: usize = 32;
+pub const CONTRACT_POINTER_MAX_JSON_BYTES: usize = 2048;
 pub const SHARED_CONTEXT_ANCHOR_MAX_CHARS: usize = 220;
 pub const SHARED_DELTA_ANCHOR_MAX_CHARS: usize = 260;
 pub const SHARED_INDEX_FILENAME: &str = "_shared_index.md";
@@ -74,6 +77,198 @@ pub struct SharedManifestFileEntry {
     pub changed_sections: Vec<String>,
 }
 
+/// Materialization mode for a shared-context binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SharedMaterializationMode {
+    #[default]
+    Projected,
+    ZeroCopyPointer,
+    QuotaIsolated,
+    StaleWarning,
+}
+
+impl SharedMaterializationMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Projected => "PROJECTED",
+            Self::ZeroCopyPointer => "ZERO_COPY_POINTER",
+            Self::QuotaIsolated => "QUOTA_ISOLATED",
+            Self::StaleWarning => "STALE_WARNING",
+        }
+    }
+}
+
+/// Normalizes HTTP(S), SSH URL, and SCP-style Git URLs into lowercase `host[:nondefault_port]/path`
+/// without credentials, `.git` suffix, or trailing slashes for read/write topology matching.
+pub fn normalize_git_repo_url_for_topology(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (host_port, path) = if let Some(idx) = trimmed.find("://") {
+        let scheme = trimmed[..idx].to_ascii_lowercase();
+        let rest = &trimmed[idx + 3..];
+        let (auth_host, raw_path) = match rest.find('/') {
+            Some(slash) => (&rest[..slash], &rest[slash + 1..]),
+            None => (rest, ""),
+        };
+        let host_part = auth_host.rsplit('@').next().unwrap_or(auth_host).trim();
+        let normalized_hp = if let Some((h, p)) = host_part.rsplit_once(':') {
+            let is_default = matches!(
+                (scheme.as_str(), p),
+                ("https", "443") | ("http", "80") | ("ssh", "22")
+            );
+            if is_default { h } else { host_part }
+        } else {
+            host_part
+        };
+        (normalized_hp.to_ascii_lowercase(), raw_path)
+    } else {
+        let colon = trimmed.find(':')?;
+        let left = &trimmed[..colon];
+        let right = &trimmed[colon + 1..];
+        if left.contains('/') || left.contains('\\') || right.is_empty() {
+            return None;
+        }
+        let host = left.rsplit('@').next().unwrap_or(left).trim();
+        (host.to_ascii_lowercase(), right)
+    };
+    if host_port.is_empty() {
+        return None;
+    }
+    let mut clean_path = path
+        .trim()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_ascii_lowercase();
+    if let Some(stripped) = clean_path.strip_suffix(".git") {
+        clean_path = stripped.trim_end_matches('/').to_string();
+    }
+    if clean_path.is_empty() {
+        return None;
+    }
+    Some(format!("{host_port}/{clean_path}"))
+}
+
+/// Declarative Track 2 export rule targeting a writable `$DATA` repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DataRepoExportRule {
+    #[serde(default)]
+    pub repo_id: String,
+    #[serde(default)]
+    pub globs: Vec<String>,
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
+}
+
+/// Metadata (and optional bounded scrubbed text) for a single exported `$DATA` contract file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DataRepoExportedFileMeta {
+    #[serde(default)]
+    pub repo_id: String,
+    #[serde(default)]
+    pub rel_path: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub line_count: u32,
+    #[serde(default)]
+    pub exceeds_limit: bool,
+    #[serde(default)]
+    pub headings: Vec<SharedDocHeading>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+/// Per-repository snapshot reported by Agent on checkpoint for declarative `$DATA` exports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DataRepoExportSnapshot {
+    #[serde(default)]
+    pub repo_id: String,
+    #[serde(default)]
+    pub git_repo_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub content_digest: String,
+    #[serde(default)]
+    pub files: Vec<DataRepoExportedFileMeta>,
+    #[serde(default)]
+    pub oversized_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ContractPointerFileRef {
+    #[serde(default)]
+    pub rel_path: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub line_count: u32,
+    #[serde(default)]
+    pub headings: Vec<SharedDocHeading>,
+}
+
+/// Lightweight zero-copy pointer (`< 2 KiB`) emitted when consumer mounts upstream repo read-only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ContractPointerEntry {
+    #[serde(default)]
+    pub alias: String,
+    #[serde(default)]
+    pub source_workspace_id: String,
+    #[serde(default)]
+    pub source_repo_id: String,
+    #[serde(default)]
+    pub consumer_repo_id: String,
+    #[serde(default)]
+    pub consumer_mount_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub files: Vec<ContractPointerFileRef>,
+    #[serde(default)]
+    pub oversized_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AutoAttachRecommendationItem {
+    #[serde(default)]
+    pub target_kind: String,
+    #[serde(default)]
+    pub target_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_enforcement: Option<crate::governance::GuardEnforcementMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WorkspaceAutoAttachEvaluationResponse {
+    #[serde(default)]
+    pub workspace_id: String,
+    #[serde(default)]
+    pub autonomy_level: String,
+    #[serde(default)]
+    pub applied: bool,
+    #[serde(default)]
+    pub governance_recommendations: Vec<AutoAttachRecommendationItem>,
+    #[serde(default)]
+    pub shared_recommendations: Vec<AutoAttachRecommendationItem>,
+    #[serde(default)]
+    pub applied_governance_profile_ids: Vec<String>,
+    #[serde(default)]
+    pub applied_shared_aliases: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SharedManifestBindingEntry {
     pub alias: String,
@@ -87,6 +282,10 @@ pub struct SharedManifestBindingEntry {
     pub upstream_newer_available: bool,
     #[serde(default)]
     pub sync_health: SharedBindingSyncHealth,
+    #[serde(default)]
+    pub materialization_mode: SharedMaterializationMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_mount_path: Option<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
     #[serde(default)]
@@ -297,6 +496,8 @@ pub struct SharedKnowledgePack {
     pub bound_workspace_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_metadata: Option<crate::SharedPackOriginMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_attach_rules: Option<crate::governance::AutoAttachRules>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -354,6 +555,8 @@ pub struct CreateSharedKnowledgePackRequest {
     pub entries: Vec<SharedKnowledgeEntryInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_metadata: Option<crate::SharedPackOriginMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_attach_rules: Option<crate::governance::AutoAttachRules>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -374,6 +577,8 @@ pub struct UpdateSharedKnowledgePackRequest {
     pub entries: Option<Vec<SharedKnowledgeEntryInput>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_metadata: Option<crate::SharedPackOriginMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_attach_rules: Option<crate::governance::AutoAttachRules>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -447,6 +652,14 @@ pub struct WorkspaceContextExportPolicy {
     pub files_export_revision: i64,
     #[serde(default)]
     pub last_files_content_digest: Option<String>,
+    #[serde(default)]
+    pub data_repo_exports: Vec<DataRepoExportRule>,
+    #[serde(default)]
+    pub data_export_revision: i64,
+    #[serde(default)]
+    pub last_data_content_digest: Option<String>,
+    #[serde(default)]
+    pub data_export_snapshots: Vec<DataRepoExportSnapshot>,
 }
 
 impl Default for WorkspaceContextExportPolicy {
@@ -463,6 +676,10 @@ impl Default for WorkspaceContextExportPolicy {
             last_content_digest: None,
             files_export_revision: 0,
             last_files_content_digest: None,
+            data_repo_exports: Vec::new(),
+            data_export_revision: 0,
+            last_data_content_digest: None,
+            data_export_snapshots: Vec::new(),
         }
     }
 }
@@ -483,6 +700,8 @@ pub struct UpdateWorkspaceContextExportRequest {
     pub include_delivery_summary: bool,
     #[serde(default = "default_summary_max_entries")]
     pub summary_max_entries: u32,
+    #[serde(default)]
+    pub data_repo_exports: Vec<DataRepoExportRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -734,6 +953,10 @@ pub struct SharedContextBindingStatus {
     pub sync_health: SharedBindingSyncHealth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_detail: Option<String>,
+    #[serde(default)]
+    pub materialization_mode: SharedMaterializationMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_mount_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -826,6 +1049,10 @@ pub struct SharedContextAnchorEntry {
     pub sync_health: SharedBindingSyncHealth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_warning: Option<String>,
+    #[serde(default)]
+    pub materialization_mode: SharedMaterializationMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_mount_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -857,6 +1084,8 @@ pub struct ResolvedSharedContextPayload {
     pub upstream_updates: Vec<String>,
     #[serde(default)]
     pub sync_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contract_pointers: Vec<ContractPointerEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1206,6 +1435,137 @@ pub fn matches_export_policy_path(
         && !matches_any_export_exclude_glob(rel_path, exclude_globs)
 }
 
+const BLACKLISTED_DATA_REPO_EXPORT_DIRS: &[&str] =
+    &[".git", ".taskflow", "node_modules", "target", "vendor"];
+
+/// Validates Track 2 `$DATA` repository export globs (allows contract paths like `openapi.yaml`,
+/// `proto/*.proto`, `docs/**/*.md`, `**/*.md` while blocking hidden/internal/vendor/traversal paths).
+pub fn validate_data_repo_export_glob(raw: &str) -> TaskFlowResult<String> {
+    if raw.contains('\0') || raw.contains(':') || raw.chars().any(char::is_control) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "invalid data repo export glob '{raw}'"
+        )));
+    }
+    let replaced = raw.trim().replace('\\', "/");
+    let norm = replaced.strip_prefix("./").unwrap_or(&replaced);
+    if norm.is_empty() || norm.starts_with('/') {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "data repo export glob '{raw}' must be a non-empty relative path"
+        )));
+    }
+    let segments: Vec<&str> = norm.split('/').collect();
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == ".." || s.starts_with('.'))
+    {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "data repo export glob '{raw}' contains unsafe or hidden path segments"
+        )));
+    }
+    if segments.iter().any(|s| {
+        let lower = s.to_ascii_lowercase();
+        BLACKLISTED_DATA_REPO_EXPORT_DIRS.contains(&lower.as_str())
+    }) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "data repo export glob '{raw}' targets forbidden directory"
+        )));
+    }
+    GlobBuilder::new(norm)
+        .literal_separator(true)
+        .build()
+        .map_err(|e| {
+            TaskFlowError::InvalidRequest(format!("invalid data repo export glob '{raw}': {e}"))
+        })?;
+    Ok(norm.to_string())
+}
+
+/// Strict exportable path guard for writable `$DATA` repositories.
+pub fn is_exportable_data_repo_path(rel_path: &str) -> bool {
+    if rel_path.contains('\0')
+        || rel_path.contains(':')
+        || rel_path.contains('\\')
+        || rel_path.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') {
+        return false;
+    }
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == ".." || s.starts_with('.'))
+    {
+        return false;
+    }
+    !segments.iter().any(|s| {
+        let lower = s.to_ascii_lowercase();
+        BLACKLISTED_DATA_REPO_EXPORT_DIRS.contains(&lower.as_str())
+    })
+}
+
+fn compile_data_repo_glob_set(raw_globs: &[String]) -> Option<globset::GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    let mut added = false;
+    for raw_glob in raw_globs {
+        let Ok(clean_glob) = validate_data_repo_export_glob(raw_glob) else {
+            continue;
+        };
+        if let Ok(glob) = GlobBuilder::new(&clean_glob)
+            .literal_separator(true)
+            .build()
+        {
+            builder.add(glob);
+            added = true;
+        }
+        if let Some(prefix) = clean_glob.strip_suffix("/**")
+            && let Ok(direct_glob) = GlobBuilder::new(&format!("{prefix}/*"))
+                .literal_separator(true)
+                .build()
+        {
+            builder.add(direct_glob);
+            added = true;
+        }
+        if let Some(suffix) = clean_glob.strip_prefix("**/")
+            && !suffix.is_empty()
+            && let Ok(root_glob) = GlobBuilder::new(suffix).literal_separator(true).build()
+        {
+            builder.add(root_glob);
+            added = true;
+        }
+    }
+    if !added {
+        return None;
+    }
+    builder.build().ok()
+}
+
+/// Returns `true` iff `rel_path` passes `$DATA` safety guards, matches `export_globs`, and is not
+/// excluded by `exclude_globs`.
+pub fn matches_data_repo_export_path(
+    rel_path: &str,
+    export_globs: &[String],
+    exclude_globs: &[String],
+) -> bool {
+    if export_globs.is_empty() || !is_exportable_data_repo_path(rel_path) {
+        return false;
+    }
+    let path = rel_path.trim();
+    let Some(inc) = compile_data_repo_glob_set(export_globs) else {
+        return false;
+    };
+    if !inc.is_match(path) {
+        return false;
+    }
+    if let Some(exc) = compile_data_repo_glob_set(exclude_globs)
+        && exc.is_match(path)
+    {
+        return false;
+    }
+    true
+}
+
 pub fn compute_sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -1546,5 +1906,29 @@ mod tests {
         assert!(validate_pinned_commit_sha(&"a".repeat(41)).is_err());
         assert!(validate_pinned_commit_sha(&"a".repeat(64)).is_err());
         assert!(validate_pinned_commit_sha(&format!("{}z", "a".repeat(39))).is_err());
+    }
+
+    #[test]
+    fn normalize_git_repo_url_for_topology_matches_https_ssh_and_scp() {
+        let expected = Some("github.com/muidea/task-flow".to_string());
+        assert_eq!(
+            normalize_git_repo_url_for_topology(
+                "https://user:tok@github.com:443/MuIdea/Task-Flow.git/"
+            ),
+            expected
+        );
+        assert_eq!(
+            normalize_git_repo_url_for_topology("ssh://git@github.com:22/muidea/task-flow.git"),
+            expected
+        );
+        assert_eq!(
+            normalize_git_repo_url_for_topology("git@github.com:MuIdea/task-flow.git"),
+            expected
+        );
+        assert_eq!(
+            normalize_git_repo_url_for_topology("http://192.168.1.10:8080/org/svc.git"),
+            Some("192.168.1.10:8080/org/svc".to_string())
+        );
+        assert_eq!(normalize_git_repo_url_for_topology("   "), None);
     }
 }

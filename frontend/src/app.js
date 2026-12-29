@@ -44086,6 +44086,8 @@ async function openGovernanceProfileModal(profileId = null) {
   document.getElementById('gp-tags').value = (profile?.tags || []).join(', ');
   document.getElementById('gp-enabled').checked = profile ? Boolean(profile.enabled) : true;
   document.getElementById('gp-desc').value = profile?.description || '';
+  const p0El = document.getElementById('gp-p0-invariants');
+  if (p0El) p0El.value = (spec.p0_invariants || []).join('\n');
   document.getElementById('gp-charter-rules').value = (spec.charter_rules || []).join('\n');
   document.getElementById('gp-preflight').value = (spec.preflight_checklist || []).join('\n');
   document.getElementById('gp-rp-p2info').checked = rp.p2_as_info !== false;
@@ -45646,7 +45648,10 @@ document.getElementById('gov-profile-form')?.addEventListener('submit', async e 
     Array.isArray(existingBlocking) && existingBlocking.length ? [...existingBlocking] : ['P0', 'P1'];
   const existingSensitiveGlobs = existingProfile?.spec?.review_policy?.sensitive_path_globs;
   const existingSoftTimeout = existingProfile?.spec?.review_policy?.review_cycle_soft_timeout_secs;
+  const p0El = document.getElementById('gp-p0-invariants');
+  const p0Invariants = p0El ? parseGovLines(p0El.value) : (existingProfile?.spec?.p0_invariants || []);
   const spec = {
+    p0_invariants: p0Invariants,
     charter_rules: parseGovLines(document.getElementById('gp-charter-rules')?.value),
     preflight_checklist: parseGovLines(document.getElementById('gp-preflight')?.value),
     review_policy: {
@@ -47862,6 +47867,34 @@ function syncPwScExpAllowedVisibility() {
     ?.classList.toggle('hidden', vis !== 'EXPLICIT_WORKSPACES');
 }
 
+function formatDataRepoExportRules(rules) {
+  if (!Array.isArray(rules) || !rules.length) return '';
+  return rules
+    .map(r => {
+      const id = String(r?.repo_id || '').trim();
+      const globs = Array.isArray(r?.globs) ? r.globs.map(g => String(g).trim()).filter(Boolean) : [];
+      return id && globs.length ? `${id}: ${globs.join(', ')}` : '';
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
+function parseDataRepoExportRules(raw) {
+  const out = [];
+  for (const line of String(raw || '').split(/[\r\n]+/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const colon = trimmed.indexOf(':');
+    if (colon <= 0) continue;
+    const repo_id = trimmed.slice(0, colon).trim();
+    const globs = splitCsvOrLines(trimmed.slice(colon + 1));
+    if (repo_id && globs.length) {
+      out.push({ repo_id, globs, exclude_globs: [] });
+    }
+  }
+  return out;
+}
+
 function hydratePwScExportInputs(policy) {
   const p = policy || {};
   const enabledEl = document.getElementById('pw-sc-exp-enabled');
@@ -47869,6 +47902,7 @@ function hydratePwScExportInputs(policy) {
   const allowedEl = document.getElementById('pw-sc-exp-allowed');
   const globsEl = document.getElementById('pw-sc-exp-globs');
   const excludeGlobsEl = document.getElementById('pw-sc-exp-exclude-globs');
+  const dataReposEl = document.getElementById('pw-sc-exp-data-repos');
   const sumEl = document.getElementById('pw-sc-exp-summary');
   const sumMaxEl = document.getElementById('pw-sc-exp-summary-max');
   if (enabledEl) enabledEl.checked = Boolean(p.enabled);
@@ -47876,6 +47910,7 @@ function hydratePwScExportInputs(policy) {
   if (allowedEl) allowedEl.value = (p.allowed_consumer_workspace_ids || []).join(', ');
   if (globsEl) globsEl.value = (p.export_globs || []).join('\n');
   if (excludeGlobsEl) excludeGlobsEl.value = (p.exclude_globs || []).join('\n');
+  if (dataReposEl) dataReposEl.value = formatDataRepoExportRules(p.data_repo_exports);
   if (sumEl) sumEl.checked = Boolean(p.include_delivery_summary);
   if (sumMaxEl) sumMaxEl.value = String(p.summary_max_entries || 5);
   syncPwScExpAllowedVisibility();
@@ -48065,6 +48100,7 @@ async function savePwContextExport() {
   const allowed = splitCsvOrLines(document.getElementById('pw-sc-exp-allowed')?.value);
   const globs = splitCsvOrLines(document.getElementById('pw-sc-exp-globs')?.value);
   const excludeGlobs = splitCsvOrLines(document.getElementById('pw-sc-exp-exclude-globs')?.value);
+  const dataRepoExports = parseDataRepoExportRules(document.getElementById('pw-sc-exp-data-repos')?.value);
   const includeSummary = Boolean(document.getElementById('pw-sc-exp-summary')?.checked);
   const summaryMax = Number(document.getElementById('pw-sc-exp-summary-max')?.value || 5);
   state.pwScSubmitting = true;
@@ -48076,6 +48112,7 @@ async function savePwContextExport() {
       allowed_consumer_workspace_ids: visibility === 'EXPLICIT_WORKSPACES' ? allowed : [],
       export_globs: globs,
       exclude_globs: excludeGlobs,
+      data_repo_exports: dataRepoExports,
       include_delivery_summary: includeSummary,
       summary_max_entries: Number.isFinite(summaryMax) ? Math.max(1, Math.min(20, Math.round(summaryMax))) : 5,
     });
@@ -48396,15 +48433,21 @@ function renderContextDrawerSharedContextReadOnlyHtml(wsId) {
       </div>
       ${bindings.length ? `<div class="flex flex-wrap gap-1.5">${bindings.map(b => {
         const health = String(b.sync_health || 'OK').toUpperCase();
+        const mode = String(b.materialization_mode || 'PROJECTED').toUpperCase();
         const isQuota = health === 'QUOTA_ISOLATED';
         const isStale = health === 'STALE_WARNING';
+        const isZeroCopy = mode === 'ZERO_COPY_POINTER';
         const badgeCls = !b.authorized
           ? 'border-rose-200 bg-rose-50 text-rose-700'
           : isQuota || isStale
             ? 'border-amber-300 bg-amber-50 text-amber-900'
-            : 'border-slate-200 bg-white text-slate-700';
+            : isZeroCopy
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+              : 'border-slate-200 bg-white text-slate-700';
         const healthTag = isQuota ? ' · 配额隔离' : isStale ? ' · 同步告警' : '';
-        return `<span class="px-2 py-0.5 rounded-lg border ${badgeCls} font-mono text-[10px]"${b.quota_detail ? ` title="${esc(b.quota_detail)}"` : ''}>${esc(b.alias)} (${esc(b.source_label)} · ${esc(b.version_mode)}${b.upstream_newer_available ? ` · 有新版 ${esc(b.latest_version || '')}` : ''}${healthTag})</span>`;
+        const modeTag = isZeroCopy ? ' · 零拷贝指针' : '';
+        const tip = b.quota_detail || (isZeroCopy && b.pointer_mount_path ? `$TASKFLOW_DATA_DIR/${b.pointer_mount_path}` : '');
+        return `<span class="px-2 py-0.5 rounded-lg border ${badgeCls} font-mono text-[10px]"${tip ? ` title="${esc(tip)}"` : ''}>${esc(b.alias)} (${esc(b.source_label)} · ${esc(b.version_mode)}${b.upstream_newer_available ? ` · 有新版 ${esc(b.latest_version || '')}` : ''}${modeTag}${healthTag})</span>`;
       }).join('')}</div>` : '<div class="text-slate-500">当前未挂载共享知识包或上游工作区导出</div>'}
       ${updates.length ? `<div class="p-2 rounded-lg border border-amber-200 bg-amber-50/80 text-amber-900 text-[10.5px] space-y-0.5">${updates.map(u => `<div>• ${esc(u)}</div>`).join('')}</div>` : ''}
       ${files.length ? `<details id="ctx-drawer-shared-details" class="rounded-lg border border-sky-200/70 bg-white/80 px-3 py-1.5 text-[10.5px]"><summary class="cursor-pointer font-semibold text-sky-900 select-none">展开查看已物化只读文件 (${files.length}) · $TASKFLOW_TMP_DIR/runtime/shared/</summary><ul class="mt-1.5 space-y-0.5 font-mono text-[10px] text-slate-700">${files.map(f => `<li class="break-all">${esc(f.rel_path)} (${esc(f.size_bytes)} B)</li>`).join('')}</ul></details>` : ''}

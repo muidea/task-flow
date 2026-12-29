@@ -4333,6 +4333,7 @@ mod tests {
                     data_repos_state: Vec::new(),
                     turn_telemetry: None,
                     diagnostic_snapshot: None,
+                    data_repo_export_snapshots: Vec::new(),
                 },
             )
             .await

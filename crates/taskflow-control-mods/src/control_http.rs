@@ -1178,6 +1178,10 @@ fn build_router(state: HttpState) -> Router {
             post(crate::shared_context_http::post_sync_workspace_shared_context),
         )
         .route(
+            "/api/v1/workspaces/{ws_id}/auto-attach/evaluate",
+            post(crate::auto_attach::post_evaluate_workspace_auto_attach),
+        )
+        .route(
             "/api/v1/workspaces/{ws_id}/shared-context",
             get(crate::shared_context_http::get_workspace_shared_context_view),
         )
@@ -2823,6 +2827,19 @@ async fn create_workspace(
         .await
         .map_err(map_hub_err)?;
     let ws: Workspace = decode_reply(reply)?;
+    if let Ok(lease) = s.repo_handle.acquire()
+        && let Ok(level) = lease.get_automation_policy_auto_bind_level().await
+        && level == "L1_AUTO_VERIFIED_ROLLBACKABLE"
+    {
+        let _ = crate::auto_attach::apply_workspace_auto_attach_l1(
+            &lease,
+            Some(&s.git_handle),
+            &s.transport,
+            &ws.workspace_id,
+            &[],
+        )
+        .await;
+    }
     s.triage_coord
         .notify_workspace_catalog_changed("workspace_created");
     Ok((StatusCode::CREATED, Json(ws)))
@@ -3488,6 +3505,7 @@ pub(crate) async fn send_workspace_metadata_sync_to_endpoint_full(
         governance_policy_revision,
         effective_governance_policy,
         clear_governance_policy,
+        data_repo_exports: None,
     };
     let timeout_secs = if meta_req.force_reanchor
         || meta_req.rebuild_t2_memory
@@ -17588,6 +17606,7 @@ async fn post_commit_state(
     Json(req): Json<CommitWorkspaceStateRequest>,
 ) -> Result<(StatusCode, Json<AuthoritativeWorkspaceState>), AppHttpError> {
     check_cluster_auth(&s, &headers)?;
+    let export_snaps = req.data_repo_export_snapshots.clone();
     let handle = s
         .external
         .request::<_, Value>(
@@ -17619,6 +17638,24 @@ async fn post_commit_state(
             return Err(err.into());
         }
     };
+    if !export_snaps.is_empty() {
+        let repo_h = s.repo_handle.clone();
+        let git_h = s.git_handle.clone();
+        let transport = s.transport.clone();
+        let up_ws = ws_id.clone();
+        tokio::spawn(async move {
+            if let Ok(lease) = repo_h.acquire() {
+                crate::shared_context_sync::ingest_workspace_data_repo_export_snapshots(
+                    &lease,
+                    Some(&git_h),
+                    &transport,
+                    &up_ws,
+                    export_snaps,
+                )
+                .await;
+            }
+        });
+    }
     Ok((StatusCode::CREATED, Json(state)))
 }
 
@@ -17840,6 +17877,17 @@ async fn get_recovery_context(
         )
     };
 
+    let data_repo_exports = if let Ok(l) = s.repo_handle.acquire() {
+        l.get_workspace_context_export_if_enabled(&ws.workspace_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|p| p.data_repo_exports)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     Ok(Json(WorkspaceRecoveryContextResponse {
         workspace_id: ws.workspace_id,
         assigned_node_id: ws.assigned_node_id,
@@ -17865,6 +17913,7 @@ async fn get_recovery_context(
         metadata_version: ws.metadata_version,
         governance_policy_revision: gov_policy_rev,
         effective_governance_policy: effective_gov,
+        data_repo_exports,
     }))
 }
 
@@ -20951,6 +21000,7 @@ mod tests {
                 data_repos_state: vec![],
                 turn_telemetry: None,
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: Vec::new(),
             },
         )
         .await
@@ -21025,6 +21075,7 @@ mod tests {
                 data_repos_state: vec![],
                 turn_telemetry: None,
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: Vec::new(),
             },
         )
         .await

@@ -749,6 +749,7 @@ pub struct HostedWorkspaceRuntime {
     pub metadata_version: i64,
     pub governance_policy_revision: i64,
     pub effective_governance_policy: Option<EffectiveGovernancePolicy>,
+    pub data_repo_exports: Vec<taskflow_proto::DataRepoExportRule>,
     pub pending_goal_anchor_refresh: bool,
     pub layout_hint_generation: u64,
     pub reanchor_generation: u64,
@@ -2298,6 +2299,7 @@ async fn activate_workspace_session(
         metadata_version: req.runtime_spec.metadata_version.max(1),
         governance_policy_revision: req.runtime_spec.governance_policy_revision.max(0),
         effective_governance_policy: req.runtime_spec.effective_governance_policy.clone(),
+        data_repo_exports: req.runtime_spec.data_repo_exports.clone(),
         pending_goal_anchor_refresh: false,
         layout_hint_generation: 0,
         reanchor_generation: 0,
@@ -3731,6 +3733,9 @@ async fn handle_sync_workspace_metadata(
             } else if req.metadata_version == 0 && (meta_fields_changed || force_ops_requested) {
                 g.metadata_version = g.metadata_version.saturating_add(1);
             }
+        }
+        if let Some(ref next_exports) = req.data_repo_exports {
+            g.data_repo_exports = next_exports.clone();
         }
         if gov_update_allowed {
             let prev_gov_hash = g
@@ -5703,6 +5708,7 @@ async fn spawn_item_into_runtime(
                         pty_data_dir,
                         pty_pds_cfg,
                         pty_t2_files,
+                        pty_export_rules,
                     ) = {
                         let mut g = rt_clone.lock().await;
                         if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
@@ -5738,6 +5744,7 @@ async fn spawn_item_into_runtime(
                             g.active_data_dir.clone(),
                             g.process_data_store.clone(),
                             g.context_manifest.tier2_index_files.clone(),
+                            g.data_repo_exports.clone(),
                         )
                     };
 
@@ -5769,6 +5776,26 @@ async fn spawn_item_into_runtime(
                         .await;
                     }
                     let pty_diag_snap = cached_pty_diag_snap.clone();
+                    let pty_export_snaps = if !pty_export_rules.is_empty()
+                        && let Some(ref ddir) = pty_data_dir
+                    {
+                        let ddir_cl = ddir.clone();
+                        let pds_cl = pty_pds_cfg.clone();
+                        let rules_cl = pty_export_rules.clone();
+                        let states_cl = drepos_state.clone();
+                        tokio::task::spawn_blocking(move || {
+                            collect_data_repo_export_snapshots(
+                                &ddir_cl,
+                                pds_cl.as_ref(),
+                                &rules_cl,
+                                &states_cl,
+                            )
+                        })
+                        .await
+                        .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     match post_workspace_state_commit(
                         &http,
                         &config,
@@ -5820,6 +5847,7 @@ async fn spawn_item_into_runtime(
                             Some(tel)
                         },
                         pty_diag_snap,
+                        pty_export_snaps,
                     )
                     .await
                     {
@@ -6887,6 +6915,7 @@ async fn quiesce_workspace_inner_impl(
         g.shared_context_upstream_updates.clear();
         g.shared_context_alias_versions.clear();
         g.shared_context_changed_sections.clear();
+        g.data_repo_exports.clear();
         g.resource_env_vars.clear();
         g.acp_llm_env_vars.clear();
         g.review_acp_llm_env_vars.clear();
@@ -7395,13 +7424,23 @@ async fn quiesce_workspace_inner_impl(
         } else {
             (active_task_id.clone(), active_item_id.clone())
         };
-        let (is_fenced, quiesce_dirty_opt, quiesce_repos_state) = {
+        let (
+            is_fenced,
+            quiesce_dirty_opt,
+            quiesce_repos_state,
+            q_data_dir,
+            q_pds_cfg,
+            q_export_rules,
+        ) = {
             let g = rt.lock().await;
             let has_pds = g.process_data_store.as_ref().is_some_and(|p| p.enabled);
             (
                 g.fenced,
                 has_pds.then_some(g.data_repo_dirty_count),
                 g.data_repos_state.clone(),
+                g.active_data_dir.clone(),
+                g.process_data_store.clone(),
+                g.data_repo_exports.clone(),
             )
         };
         if is_fenced {
@@ -7409,6 +7448,23 @@ async fn quiesce_workspace_inner_impl(
                 "workspace {workspace_id} is fenced before state commit"
             )));
         }
+        let quiesce_export_snaps = if !q_export_rules.is_empty()
+            && let Some(ddir) = q_data_dir
+        {
+            let states_cl = quiesce_repos_state.clone();
+            tokio::task::spawn_blocking(move || {
+                collect_data_repo_export_snapshots(
+                    &ddir,
+                    q_pds_cfg.as_ref(),
+                    &q_export_rules,
+                    &states_cl,
+                )
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         match post_workspace_state_commit(
             http,
             config,
@@ -7434,6 +7490,7 @@ async fn quiesce_workspace_inner_impl(
             Vec::new(),
             None,
             None,
+            quiesce_export_snaps,
         )
         .await
         {
@@ -8900,6 +8957,7 @@ async fn recover_workspace_after_restart(
     let mut recovered_metadata_version: Option<i64> = None;
     let mut recovered_gov_rev: Option<i64> = None;
     let mut recovered_gov_policy: Option<EffectiveGovernancePolicy> = None;
+    let mut recovered_data_repo_exports: Vec<taskflow_proto::DataRepoExportRule> = Vec::new();
     let tmp_dir = git_lease.workspace_tmp_dir(&rec.workspace_id);
 
     match fetch_recovery_context_with_retry(http, config, &rec.workspace_id).await {
@@ -8968,6 +9026,7 @@ async fn recover_workspace_after_restart(
             recovered_metadata_version = Some(ctx_resp.metadata_version);
             recovered_gov_rev = Some(ctx_resp.governance_policy_revision);
             recovered_gov_policy = ctx_resp.effective_governance_policy;
+            recovered_data_repo_exports = ctx_resp.data_repo_exports;
         }
         RecoveryContextFetch::Unreachable => {}
     }
@@ -9303,6 +9362,7 @@ async fn recover_workspace_after_restart(
         metadata_version: eff_rec_meta_ver,
         governance_policy_revision: eff_rec_gov_rev,
         effective_governance_policy: eff_rec_gov_policy,
+        data_repo_exports: recovered_data_repo_exports,
         pending_goal_anchor_refresh: false,
         layout_hint_generation: 0,
         reanchor_generation: 0,
@@ -9883,6 +9943,206 @@ async fn handle_git_status_observed(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Deterministically scans writable `$DATA` repositories matching declarative `DataRepoExportRule`s.
+/// Never truncates files exceeding `MAX_SHARED_DOC_BYTES`; instead records `exceeds_limit=true` and
+/// `oversized_paths[]` so consumers receive an explicit `EXPORT_FILE_EXCEEDS_LIMIT` warning.
+fn collect_data_repo_export_snapshots(
+    data_dir: &Path,
+    pds_config: Option<&ProcessDataStoreConfig>,
+    rules: &[taskflow_proto::DataRepoExportRule],
+    repos_state: &[DataRepoRuntimeState],
+) -> Vec<taskflow_proto::DataRepoExportSnapshot> {
+    let Some(pds) = pds_config.filter(|p| p.enabled) else {
+        return Vec::new();
+    };
+    if rules.is_empty() || !data_dir.is_dir() {
+        return Vec::new();
+    }
+    let state_by_repo: BTreeMap<&str, &DataRepoRuntimeState> = repos_state
+        .iter()
+        .map(|s| (s.repo_id.as_str(), s))
+        .collect();
+
+    fn walk_repo_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if meta.is_dir() {
+                if matches!(
+                    name.as_str(),
+                    ".git" | "node_modules" | "target" | "vendor" | ".taskflow"
+                ) {
+                    continue;
+                }
+                walk_repo_files(root, &path, out);
+            } else if meta.is_file()
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                let rel_str = rel
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_start_matches('/')
+                    .to_string();
+                if !rel_str.is_empty() {
+                    out.push(rel_str);
+                }
+            }
+        }
+    }
+
+    let mut snapshots = Vec::new();
+    for rule in rules {
+        let rule_repo_id = rule.repo_id.trim();
+        if rule_repo_id.is_empty() || rule.globs.is_empty() {
+            continue;
+        }
+        let target: Option<(String, String, PathBuf)> =
+            if pds.layout_mode == DataStoreLayoutMode::SingleRoot && pds.repos.is_empty() {
+                if pds.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+                    None
+                } else {
+                    Some((
+                        rule_repo_id.to_string(),
+                        pds.git_repo_url.clone(),
+                        data_dir.to_path_buf(),
+                    ))
+                }
+            } else {
+                pds.repos
+                    .iter()
+                    .find(|r| {
+                        r.enabled
+                            && r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull
+                            && r.repo_id.trim() == rule_repo_id
+                    })
+                    .and_then(|r| {
+                        let mp = r.effective_mount_path();
+                        if mp.is_empty()
+                            || mp.contains("..")
+                            || mp.starts_with('/')
+                            || mp.contains('\0')
+                        {
+                            return None;
+                        }
+                        let dir = data_dir.join(&mp);
+                        dir.is_dir()
+                            .then(|| (r.repo_id.clone(), r.git_repo_url.clone(), dir))
+                    })
+            };
+        let Some((repo_id, git_repo_url, repo_root)) = target else {
+            continue;
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&repo_root)
+            && meta.file_type().is_symlink()
+        {
+            continue;
+        }
+        let mut all_rels = Vec::new();
+        walk_repo_files(&repo_root, &repo_root, &mut all_rels);
+        all_rels.sort();
+        all_rels.dedup();
+        let matched: Vec<String> = all_rels
+            .into_iter()
+            .filter(|rel| {
+                taskflow_proto::matches_data_repo_export_path(rel, &rule.globs, &rule.exclude_globs)
+            })
+            .take(taskflow_proto::MAX_DATA_REPO_EXPORT_FILES_PER_REPO)
+            .collect();
+
+        let commit_sha = state_by_repo
+            .get(repo_id.as_str())
+            .and_then(|s| s.head_sha.clone());
+        let mut files = Vec::new();
+        let mut oversized_paths = Vec::new();
+        let mut total_content_bytes = 0usize;
+        let mut digest_buf = format!("{repo_id}\n{}\n", commit_sha.as_deref().unwrap_or(""));
+
+        for rel in matched {
+            let full = repo_root.join(&rel);
+            let Ok(meta) = std::fs::symlink_metadata(&full) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let size_bytes = meta.len();
+            if size_bytes > taskflow_proto::MAX_SHARED_DOC_BYTES as u64 {
+                oversized_paths.push(rel.clone());
+                digest_buf.push_str(&format!("{rel}|OVER|{size_bytes}\n"));
+                files.push(taskflow_proto::DataRepoExportedFileMeta {
+                    repo_id: repo_id.clone(),
+                    rel_path: rel,
+                    sha256: String::new(),
+                    size_bytes,
+                    line_count: 0,
+                    exceeds_limit: true,
+                    headings: Vec::new(),
+                    content: None,
+                });
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&full) else {
+                continue;
+            };
+            if taskflow_proto::validate_shared_text_bytes(&bytes, &rel).is_err() {
+                continue;
+            }
+            let sha256 = taskflow_proto::compute_sha256_hex(&bytes);
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let line_count = text.lines().count() as u32;
+            let lower = rel.to_ascii_lowercase();
+            let headings = if lower.ends_with(".md")
+                || lower.ends_with(".markdown")
+                || lower.ends_with(".txt")
+                || lower.ends_with(".rst")
+            {
+                taskflow_proto::extract_markdown_headings(&text)
+            } else {
+                Vec::new()
+            };
+            let content = if total_content_bytes.saturating_add(text.len())
+                <= taskflow_proto::MAX_KNOWLEDGE_PACK_TOTAL_BYTES
+            {
+                total_content_bytes = total_content_bytes.saturating_add(text.len());
+                Some(text)
+            } else {
+                None
+            };
+            digest_buf.push_str(&format!("{rel}|{sha256}|{size_bytes}\n"));
+            files.push(taskflow_proto::DataRepoExportedFileMeta {
+                repo_id: repo_id.clone(),
+                rel_path: rel,
+                sha256,
+                size_bytes,
+                line_count,
+                exceeds_limit: false,
+                headings,
+                content,
+            });
+        }
+        let content_digest = taskflow_proto::compute_sha256_hex(digest_buf.as_bytes());
+        snapshots.push(taskflow_proto::DataRepoExportSnapshot {
+            repo_id,
+            git_repo_url,
+            commit_sha,
+            content_digest,
+            files,
+            oversized_paths,
+        });
+    }
+    snapshots
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn post_workspace_state_commit(
     http: &reqwest::Client,
     config: &SessionSupervisorConfig,
@@ -9908,6 +10168,7 @@ async fn post_workspace_state_commit(
     turn_changed_files: Vec<String>,
     turn_telemetry: Option<taskflow_proto::TurnTelemetry>,
     diagnostic_snapshot: Option<taskflow_proto::WorkspaceDiagnosticSnapshot>,
+    data_repo_export_snapshots: Vec<taskflow_proto::DataRepoExportSnapshot>,
 ) -> TaskFlowResult<Option<String>> {
     let url = format!(
         "{}/internal/v1/workspaces/{}/states",
@@ -9948,6 +10209,7 @@ async fn post_workspace_state_commit(
         turn_changed_files,
         turn_telemetry,
         diagnostic_snapshot,
+        data_repo_export_snapshots,
     };
     #[cfg(not(test))]
     const BACKOFFS_MS: [u64; 3] = [200, 600, 1500];
@@ -12581,21 +12843,27 @@ fn format_shared_ref_anchor_line_with_signals(
             .filter(|s| !s.is_empty())
             .take(2)
             .collect();
+        let source_disp = if entry.materialization_mode
+            == taskflow_proto::SharedMaterializationMode::ZeroCopyPointer
+            && let Some(ref mp) = entry.pointer_mount_path
+            && !mp.trim().is_empty()
+        {
+            format!("{}->$DATA/{}", entry.source_label, mp.trim())
+        } else {
+            entry.source_label.clone()
+        };
         // Atomic-unit fallback ladder: NEVER clip mid-path or mid-label.
         let mut candidates: Vec<String> = Vec::new();
         if paths.len() >= 2 {
             candidates.push(format!(
                 "{}({}): {},{}",
-                entry.alias, entry.source_label, paths[0], paths[1]
+                entry.alias, source_disp, paths[0], paths[1]
             ));
         }
         if let Some(first_p) = paths.first() {
-            candidates.push(format!(
-                "{}({}): {}",
-                entry.alias, entry.source_label, first_p
-            ));
+            candidates.push(format!("{}({}): {}", entry.alias, source_disp, first_p));
         }
-        candidates.push(format!("{}({})", entry.alias, entry.source_label));
+        candidates.push(format!("{}({})", entry.alias, source_disp));
         candidates.push(entry.alias.clone());
 
         let sep_len = if parts.is_empty() { 0 } else { 2 };
@@ -21308,6 +21576,7 @@ async fn commit_acp_turn_outcome(
                     acp_data_dir,
                     acp_pds_cfg,
                     acp_t2_files,
+                    acp_export_rules,
                 ) = {
                     let mut g = rt.lock().await;
                     if g.epoch != epoch || g.instance_token != instance_token || g.fenced {
@@ -21341,6 +21610,7 @@ async fn commit_acp_turn_outcome(
                         g.active_data_dir.clone(),
                         g.process_data_store.clone(),
                         g.context_manifest.tier2_index_files.clone(),
+                        g.data_repo_exports.clone(),
                     )
                 };
                 if rt.lock().await.fenced {
@@ -21380,6 +21650,26 @@ async fn commit_acp_turn_outcome(
                     .await;
                 }
                 let acp_diag_snap = cached_acp_diag_snap.clone();
+                let acp_export_snaps = if !acp_export_rules.is_empty()
+                    && let Some(ref ddir) = acp_data_dir
+                {
+                    let ddir_cl = ddir.clone();
+                    let pds_cl = acp_pds_cfg.clone();
+                    let rules_cl = acp_export_rules.clone();
+                    let states_cl = drepos_state.clone();
+                    tokio::task::spawn_blocking(move || {
+                        collect_data_repo_export_snapshots(
+                            &ddir_cl,
+                            pds_cl.as_ref(),
+                            &rules_cl,
+                            &states_cl,
+                        )
+                    })
+                    .await
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 match post_workspace_state_commit(
                     http,
                     config,
@@ -21427,6 +21717,7 @@ async fn commit_acp_turn_outcome(
                         None
                     },
                     acp_diag_snap,
+                    acp_export_snaps,
                 )
                 .await
                 {
@@ -23308,6 +23599,7 @@ async fn commit_idle_maintenance_checkpoint_sanitized(
                     Vec::new(),
                     None,
                     None,
+                    Vec::new(),
                 )
                 .await
                 {
@@ -27492,6 +27784,7 @@ while True:
             committing_outcome_notify: Arc::new(Notify::new()),
             last_tmp_ttl_cleaned_at: None,
             pending_turn_telemetry: HashMap::new(),
+            data_repo_exports: Vec::new(),
         }));
         let workspaces: WorkspaceMap = Arc::new(RwLock::new(HashMap::from([(
             ws_id.to_string(),
@@ -30204,6 +30497,7 @@ while True:
             Vec::new(),
             None,
             None,
+            Vec::new(),
         )
         .await
         .expect("503 followed by 201 should succeed");
@@ -30244,6 +30538,7 @@ while True:
             Vec::new(),
             None,
             None,
+            Vec::new(),
         )
         .await
         .unwrap_err();
@@ -30293,6 +30588,7 @@ while True:
             Vec::new(),
             None,
             None,
+            Vec::new(),
         )
         .await
         .expect("duplicate state commit on retry should resolve cleanly");
@@ -30450,6 +30746,7 @@ while True:
             Vec::new(),
             None,
             None,
+            Vec::new(),
         )
         .await
         .unwrap_err();
@@ -30496,6 +30793,7 @@ while True:
             Vec::new(),
             None,
             None,
+            Vec::new(),
         )
         .await
         .unwrap_err();
@@ -34844,8 +35142,11 @@ while True:
                 timeout_secs: 60,
                 platforms: Vec::new(),
                 required_tools: Vec::new(),
+                covers_rule_tags: Vec::new(),
             }],
             materializations: Vec::new(),
+            guard_subsumed: Vec::new(),
+            p0_invariants: Vec::new(),
         };
 
         let anchor_unbound = super::compose_budgeted_goal_anchor(&super::GoalAnchorInput {
@@ -36205,8 +36506,11 @@ for raw in sys.stdin:
                     timeout_secs: 30,
                     platforms: Vec::new(),
                     required_tools: Vec::new(),
+                    covers_rule_tags: Vec::new(),
                 }],
                 materializations: Vec::new(),
+                guard_subsumed: Vec::new(),
+                p0_invariants: Vec::new(),
             });
         }
         let mut sub = rt
@@ -37939,6 +38243,7 @@ for raw in sys.stdin:
                 timeout_secs: 60,
                 platforms: vec![],
                 required_tools: vec![],
+                covers_rule_tags: Vec::new(),
             }],
             ..Default::default()
         };
@@ -38174,6 +38479,7 @@ for raw in sys.stdin:
                 timeout_secs: 60,
                 platforms: vec![other_os.into()],
                 required_tools: vec![],
+                covers_rule_tags: Vec::new(),
             });
         let (sub_anchor, _, _) = super::compose_budgeted_goal_anchor_with_signals(
             &super::GoalAnchorInput {
@@ -39097,8 +39403,11 @@ for raw in sys.stdin:
                     timeout_secs: 30,
                     platforms: Vec::new(),
                     required_tools: Vec::new(),
+                    covers_rule_tags: Vec::new(),
                 }],
                 materializations: Vec::new(),
+                guard_subsumed: Vec::new(),
+                p0_invariants: Vec::new(),
             });
         }
         let mut sub = rt
@@ -39613,8 +39922,11 @@ time.sleep(8)
                     timeout_secs: 30,
                     platforms: Vec::new(),
                     required_tools: Vec::new(),
+                    covers_rule_tags: Vec::new(),
                 }],
                 materializations: Vec::new(),
+                guard_subsumed: Vec::new(),
+                p0_invariants: Vec::new(),
             });
         }
         let mut sub = rt
@@ -41198,6 +41510,8 @@ time.sleep(8)
             review_policy: Default::default(),
             guard_rules: vec![],
             materializations: vec![],
+            guard_subsumed: Vec::new(),
+            p0_invariants: Vec::new(),
         };
         let failed_guards = vec!["rust-clippy".to_string()];
         let micro = super::compose_continuation_policy_micro_anchor(
@@ -41260,6 +41574,7 @@ time.sleep(8)
                 timeout_secs: 120,
                 platforms: vec![],
                 required_tools: vec![],
+                covers_rule_tags: Vec::new(),
             }],
             ..gov_policy
         };
@@ -41621,6 +41936,7 @@ time.sleep(8)
                     timeout_secs: 30,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: Vec::new(),
                 }],
                 ..Default::default()
             });
@@ -42064,6 +42380,7 @@ time.sleep(8)
                 metadata_version: 1,
                 governance_policy_revision: 0,
                 effective_governance_policy: None,
+                data_repo_exports: Vec::new(),
             };
             let base_req = ActivateWorkspaceRequest {
                 workspace_id: "WS-SS-FIX".into(),
@@ -45352,6 +45669,7 @@ while True:
                     timeout_secs: 60,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: Vec::new(),
                 },
                 EffectiveGuardRule {
                     rule_id: "fe-csp".into(),
@@ -45368,6 +45686,7 @@ while True:
                     timeout_secs: 60,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: Vec::new(),
                 },
             ],
             ..Default::default()
@@ -45509,6 +45828,7 @@ while True:
                 timeout_secs: 60,
                 platforms: vec![],
                 required_tools: vec![],
+                covers_rule_tags: Vec::new(),
             }],
             ..Default::default()
         };
@@ -49419,6 +49739,87 @@ while True:
             fallback_extras.iter().any(|l| {
                 l == "[Shared Sync Warning] 1 binding warning(s) (see _shared_index.md)"
             })
+        );
+
+        let zc_entry = taskflow_proto::SharedContextAnchorEntry {
+            alias: "api".into(),
+            source_label: "ws:WS-API@d2".into(),
+            match_keywords: vec!["openapi".into()],
+            key_rel_paths: vec![],
+            materialization_mode: taskflow_proto::SharedMaterializationMode::ZeroCopyPointer,
+            pointer_mount_path: Some("repos/api".into()),
+            ..Default::default()
+        };
+        let (zc_line, zc_aliases) =
+            super::format_shared_ref_anchor_line(&[zc_entry], "check openapi", "API")
+                .expect("zero copy line");
+        assert_eq!(zc_aliases, vec!["api".to_string()]);
+        assert!(zc_line.contains("ws:WS-API@d2->$DATA/repos/api"));
+    }
+
+    #[test]
+    fn collect_data_repo_export_snapshots_handles_limits_and_skips_vendor_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("api-repo");
+        std::fs::create_dir_all(repo_dir.join("docs")).unwrap();
+        std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("vendor")).unwrap();
+        std::fs::write(
+            repo_dir.join("docs/openapi.md"),
+            "# API\n\n## Errors\n400\n",
+        )
+        .unwrap();
+        let huge = "x".repeat(taskflow_proto::MAX_SHARED_DOC_BYTES + 10);
+        std::fs::write(repo_dir.join("docs/huge.md"), huge).unwrap();
+        std::fs::write(repo_dir.join(".git/config"), "ignored").unwrap();
+        std::fs::write(repo_dir.join("vendor/third.md"), "ignored").unwrap();
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![taskflow_proto::DataRepoConfig {
+                repo_id: "api-repo".into(),
+                mount_path: "api-repo".into(),
+                git_repo_url: "https://github.com/muidea/api.git".into(),
+                sync_policy: taskflow_proto::DataRepoSyncPolicy::AutoCommitPush,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rules = vec![taskflow_proto::DataRepoExportRule {
+            repo_id: "api-repo".into(),
+            globs: vec!["**/*.md".into(), ".git/*".into()],
+            exclude_globs: vec![],
+        }];
+        let snaps = super::collect_data_repo_export_snapshots(tmp.path(), Some(&pds), &rules, &[]);
+        assert_eq!(snaps.len(), 1);
+        let snap = &snaps[0];
+        assert_eq!(snap.oversized_paths, vec!["docs/huge.md".to_string()]);
+        let ok_file = snap
+            .files
+            .iter()
+            .find(|f| f.rel_path == "docs/openapi.md")
+            .unwrap();
+        assert!(!ok_file.exceeds_limit);
+        assert!(
+            ok_file
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("# API"))
+        );
+        assert!(!ok_file.headings.is_empty());
+        let huge_file = snap
+            .files
+            .iter()
+            .find(|f| f.rel_path == "docs/huge.md")
+            .unwrap();
+        assert!(huge_file.exceeds_limit);
+        assert!(huge_file.content.is_none());
+        assert!(
+            snap.files
+                .iter()
+                .all(|f| !f.rel_path.contains(".git") && !f.rel_path.contains("vendor"))
         );
     }
 

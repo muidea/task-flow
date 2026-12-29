@@ -4,6 +4,13 @@ use std::collections::HashSet;
 
 pub const GOVERNANCE_MAX_CHARTER_RULES: usize = 6;
 pub const GOVERNANCE_MAX_CHARTER_RULE_CHARS: usize = 120;
+pub const GOVERNANCE_MAX_P0_INVARIANTS_PER_PROFILE: usize = 6;
+pub const GOVERNANCE_MAX_COMPILED_P0_INVARIANTS: usize = 6;
+pub const GOVERNANCE_MAX_P0_INVARIANT_CHARS: usize = 80;
+pub const GOVERNANCE_T0_P0_HARD_MAX_CHARS: usize = 760;
+pub const GOVERNANCE_MAX_COVERS_RULE_TAGS: usize = 8;
+pub const GOVERNANCE_MAX_RULE_TAG_CHARS: usize = 48;
+pub const GOVERNANCE_POLICY_INDEX_FILENAME: &str = "_effective_policy_index.json";
 pub const GOVERNANCE_MAX_PREFLIGHT_ITEMS: usize = 10;
 pub const GOVERNANCE_MAX_PREFLIGHT_ITEM_CHARS: usize = 180;
 pub const GOVERNANCE_MAX_GUARD_RULES: usize = 12;
@@ -768,10 +775,107 @@ pub struct GovernanceGuardRule {
     pub platforms: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covers_rule_tags: Vec<String>,
+}
+
+/// Optional declarative auto-attach criteria for governance profiles and shared knowledge packs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AutoAttachRules {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub owner_groups: Vec<String>,
+    #[serde(default)]
+    pub stack_markers: Vec<String>,
+    #[serde(default)]
+    pub repo_url_globs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_enforcement: Option<GuardEnforcementMode>,
+}
+
+pub fn validate_auto_attach_rules(rules: &AutoAttachRules) -> Result<(), String> {
+    if rules.owner_groups.len() > 32 {
+        return Err("auto_attach_rules.owner_groups exceeds limit of 32".to_string());
+    }
+    for g in &rules.owner_groups {
+        if has_control_or_newline(g) || g.trim().is_empty() || g.trim().chars().count() > 64 {
+            return Err("auto_attach_rules.owner_groups contains invalid entry".to_string());
+        }
+    }
+    if rules.stack_markers.len() > 32 {
+        return Err("auto_attach_rules.stack_markers exceeds limit of 32".to_string());
+    }
+    for m in &rules.stack_markers {
+        if has_control_or_newline(m) || m.trim().is_empty() || m.trim().chars().count() > 128 {
+            return Err("auto_attach_rules.stack_markers contains invalid entry".to_string());
+        }
+    }
+    if rules.repo_url_globs.len() > 32 {
+        return Err("auto_attach_rules.repo_url_globs exceeds limit of 32".to_string());
+    }
+    for pat in &rules.repo_url_globs {
+        let p = pat.trim();
+        if has_control_or_newline(pat) || p.is_empty() || p.chars().count() > 256 {
+            return Err("auto_attach_rules.repo_url_globs contains invalid entry".to_string());
+        }
+        globset::Glob::new(p)
+            .map_err(|err| format!("auto_attach_rules.repo_url_globs invalid glob '{p}': {err}"))?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SubsumedGovernanceRule {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub source_kind: String,
+    #[serde(default)]
+    pub subsumed_by_rule_id: String,
+    #[serde(default)]
+    pub matched_tag: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct EffectivePolicyIndexSection {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub start_line: u32,
+    #[serde(default)]
+    pub end_line: u32,
+}
+
+/// Machine-readable deterministic index materialized alongside `_effective_playbook.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct EffectivePolicyIndex {
+    #[serde(default)]
+    pub schema_version: String,
+    #[serde(default)]
+    pub workspace_id: String,
+    #[serde(default)]
+    pub policy_revision: i64,
+    #[serde(default)]
+    pub compiled_hash: String,
+    #[serde(default)]
+    pub p0_invariants: Vec<String>,
+    #[serde(default)]
+    pub active_charter_rules: Vec<String>,
+    #[serde(default)]
+    pub active_preflight_checklist: Vec<String>,
+    #[serde(default)]
+    pub guard_subsumed: Vec<SubsumedGovernanceRule>,
+    #[serde(default)]
+    pub guard_rule_ids: Vec<String>,
+    #[serde(default)]
+    pub sections: Vec<EffectivePolicyIndexSection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct GovernanceProfileSpec {
+    #[serde(default)]
+    pub p0_invariants: Vec<String>,
     #[serde(default)]
     pub charter_rules: Vec<String>,
     #[serde(default)]
@@ -802,6 +906,8 @@ pub struct GovernanceProfile {
     pub spec: GovernanceProfileSpec,
     #[serde(default)]
     pub bound_workspace_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_attach_rules: Option<AutoAttachRules>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -968,6 +1074,8 @@ pub struct EffectiveGuardRule {
     pub platforms: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covers_rule_tags: Vec<String>,
 }
 
 impl EffectiveGuardRule {
@@ -1044,10 +1152,14 @@ pub struct EffectiveGovernancePolicy {
     pub t0_compiled_anchor: String,
     #[serde(default)]
     pub source_profiles: Vec<EffectiveProfileSourceSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub p0_invariants: Vec<String>,
     #[serde(default)]
     pub charter_rules: Vec<String>,
     #[serde(default)]
     pub preflight_checklist: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guard_subsumed: Vec<SubsumedGovernanceRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profile_rules: Vec<EffectiveProfileRuleGroup>,
     #[serde(default)]
@@ -1119,6 +1231,8 @@ pub struct CreateGovernanceProfileRequest {
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub spec: GovernanceProfileSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_attach_rules: Option<AutoAttachRules>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1138,6 +1252,8 @@ pub struct UpdateGovernanceProfileRequest {
     pub change_note: String,
     #[serde(default = "default_true")]
     pub auto_sync: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_attach_rules: Option<AutoAttachRules>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2188,6 +2304,29 @@ pub fn validate_guard_rule(rule: &GovernanceGuardRule) -> Result<(), String> {
         }
     }
     validate_required_tools_list(&rule.rule_id, &rule.required_tools)?;
+    if rule.covers_rule_tags.len() > GOVERNANCE_MAX_COVERS_RULE_TAGS {
+        return Err(format!(
+            "guard '{}' covers_rule_tags count {} exceeds limit of {}",
+            rule.rule_id,
+            rule.covers_rule_tags.len(),
+            GOVERNANCE_MAX_COVERS_RULE_TAGS
+        ));
+    }
+    for tag in &rule.covers_rule_tags {
+        if has_control_or_newline(tag) {
+            return Err(format!(
+                "guard '{}' covers_rule_tags entry cannot contain control characters",
+                rule.rule_id
+            ));
+        }
+        let t = tag.trim();
+        if t.is_empty() || t.chars().count() > GOVERNANCE_MAX_RULE_TAG_CHARS {
+            return Err(format!(
+                "guard '{}' covers_rule_tags entry '{}' must be 1..={} chars",
+                rule.rule_id, tag, GOVERNANCE_MAX_RULE_TAG_CHARS
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -2286,6 +2425,35 @@ pub fn validate_workspace_binding_guards(
 }
 
 pub fn validate_governance_profile_spec(spec: &GovernanceProfileSpec) -> Result<(), String> {
+    if spec.p0_invariants.len() > GOVERNANCE_MAX_P0_INVARIANTS_PER_PROFILE {
+        return Err(format!(
+            "p0_invariants count {} exceeds limit of {}",
+            spec.p0_invariants.len(),
+            GOVERNANCE_MAX_P0_INVARIANTS_PER_PROFILE
+        ));
+    }
+    let mut p0_seen = HashSet::new();
+    for inv in &spec.p0_invariants {
+        if has_control_or_newline(inv) {
+            return Err(
+                "p0_invariants entry cannot contain newlines, NUL, or control characters"
+                    .to_string(),
+            );
+        }
+        let trimmed = inv.trim();
+        if trimmed.is_empty() {
+            return Err("p0_invariants entry cannot be empty".to_string());
+        }
+        if trimmed.chars().count() > GOVERNANCE_MAX_P0_INVARIANT_CHARS {
+            return Err(format!(
+                "p0_invariants entry '{}' exceeds {} chars",
+                trimmed, GOVERNANCE_MAX_P0_INVARIANT_CHARS
+            ));
+        }
+        if !p0_seen.insert(trimmed.to_ascii_lowercase()) {
+            return Err(format!("duplicate p0_invariant '{}'", trimmed));
+        }
+    }
     if spec.charter_rules.len() > GOVERNANCE_MAX_CHARTER_RULES {
         return Err(format!(
             "charter_rules count {} exceeds limit of {}",
@@ -2573,6 +2741,8 @@ pub fn compile_effective_governance_policy_with_workspace_context(
     });
 
     let mut source_profiles = Vec::with_capacity(ordered.len());
+    let mut p0_invariants = Vec::new();
+    let mut p0_seen = HashSet::new();
     let mut charter_rules = Vec::new();
     let mut charter_seen = HashSet::new();
     let mut preflight_checklist = Vec::new();
@@ -2642,6 +2812,16 @@ pub fn compile_effective_governance_policy_with_workspace_context(
             update_available: binding.version_mode == GovernanceVersionMode::PinnedRevision
                 && binding.resolved_revision < binding.profile.revision,
         });
+
+        for raw in &spec.p0_invariants {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && p0_invariants.len() < GOVERNANCE_MAX_COMPILED_P0_INVARIANTS
+                && p0_seen.insert(trimmed.to_ascii_lowercase())
+            {
+                p0_invariants.push(trimmed.to_string());
+            }
+        }
 
         let mut group_charter = Vec::new();
         for raw in &spec.charter_rules {
@@ -2721,6 +2901,12 @@ pub fn compile_effective_governance_policy_with_workspace_context(
                         .filter(|p| !p.is_empty())
                         .collect(),
                     required_tools: normalize_required_tools_list(&rule.required_tools),
+                    covers_rule_tags: rule
+                        .covers_rule_tags
+                        .iter()
+                        .map(|t| t.trim().to_ascii_lowercase())
+                        .filter(|t| !t.is_empty())
+                        .collect(),
                 };
                 if let Some(ov) = override_map.get(&rule_key) {
                     if let Some(ref sel) = ov.repo_selector {
@@ -2806,6 +2992,12 @@ pub fn compile_effective_governance_policy_with_workspace_context(
                         .filter(|p| !p.is_empty())
                         .collect(),
                     required_tools: normalize_required_tools_list(&rule.required_tools),
+                    covers_rule_tags: rule
+                        .covers_rule_tags
+                        .iter()
+                        .map(|t| t.trim().to_ascii_lowercase())
+                        .filter(|t| !t.is_empty())
+                        .collect(),
                 });
             }
         }
@@ -3004,21 +3196,71 @@ pub fn compile_effective_governance_policy_with_workspace_context(
         }
     }
 
+    let mut covered_tags: Vec<(String, String)> = Vec::new();
+    for rule in &guard_rules {
+        if rule.enforcement == GuardEnforcementMode::Required && rule.auto_run {
+            for tag in &rule.covers_rule_tags {
+                let norm = tag.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    covered_tags.push((norm, rule.rule_id.clone()));
+                }
+            }
+        }
+    }
+    let find_subsuming = |text: &str| -> Option<(String, String)> {
+        if covered_tags.is_empty() {
+            return None;
+        }
+        let low = text.to_ascii_lowercase();
+        for (tag, rule_id) in &covered_tags {
+            let bracketed = format!("[tag:{tag}]");
+            if low.contains(&bracketed) || low.contains(tag.as_str()) {
+                return Some((rule_id.clone(), tag.clone()));
+            }
+        }
+        None
+    };
+    let mut guard_subsumed: Vec<SubsumedGovernanceRule> = Vec::new();
+    let mut subsumed_text_keys: HashSet<String> = HashSet::new();
+    if !covered_tags.is_empty() {
+        for r in &charter_rules {
+            if let Some((rule_id, tag)) = find_subsuming(r)
+                && subsumed_text_keys.insert(r.to_ascii_lowercase())
+            {
+                guard_subsumed.push(SubsumedGovernanceRule {
+                    text: r.clone(),
+                    source_kind: "CHARTER_RULE".to_string(),
+                    subsumed_by_rule_id: rule_id,
+                    matched_tag: tag,
+                });
+            }
+        }
+        for r in &preflight_checklist {
+            if let Some((rule_id, tag)) = find_subsuming(r)
+                && subsumed_text_keys.insert(r.to_ascii_lowercase())
+            {
+                guard_subsumed.push(SubsumedGovernanceRule {
+                    text: r.clone(),
+                    source_kind: "PREFLIGHT_CHECK".to_string(),
+                    subsumed_by_rule_id: rule_id,
+                    matched_tag: tag,
+                });
+            }
+        }
+        for g in &mut profile_rules {
+            g.charter_rules
+                .retain(|r| !subsumed_text_keys.contains(&r.to_ascii_lowercase()));
+            g.preflight_checklist
+                .retain(|r| !subsumed_text_keys.contains(&r.to_ascii_lowercase()));
+        }
+        profile_rules.retain(|g| !g.charter_rules.is_empty() || !g.preflight_checklist.is_empty());
+    }
+
     let t0_compiled_anchor = build_t0_compiled_anchor(
         policy_revision,
         &source_profiles,
+        &p0_invariants,
         &profile_rules,
-        &charter_rules,
-        &preflight_checklist,
-        &review_policy,
-        &guard_rules,
-    );
-
-    let materializations = build_runtime_materializations(
-        workspace_id,
-        policy_revision,
-        &ordered,
-        &source_profiles,
         &charter_rules,
         &preflight_checklist,
         &review_policy,
@@ -3031,20 +3273,36 @@ pub fn compile_effective_governance_policy_with_workspace_context(
         compiled_hash: String::new(),
         t0_compiled_anchor,
         source_profiles,
+        p0_invariants,
         charter_rules,
         preflight_checklist,
+        guard_subsumed,
         profile_rules,
         review_policy,
         guard_rules,
-        materializations,
+        materializations: Vec::new(),
     };
     policy.compiled_hash = compute_effective_policy_hash(&policy);
+    policy.materializations = build_runtime_materializations(
+        workspace_id,
+        policy_revision,
+        &policy.compiled_hash,
+        &ordered,
+        &policy.source_profiles,
+        &policy.p0_invariants,
+        &policy.charter_rules,
+        &policy.preflight_checklist,
+        &policy.guard_subsumed,
+        &policy.review_policy,
+        &policy.guard_rules,
+    );
     Some(policy)
 }
 
 fn format_t0_compiled_anchor_with_items(
     policy_revision: i64,
     sources: &[EffectiveProfileSourceSummary],
+    p0_invariants: &[String],
     ordered_items: &[String],
     review_policy: &GovernanceReviewPolicy,
     guard_rules: &[EffectiveGuardRule],
@@ -3060,9 +3318,21 @@ fn format_t0_compiled_anchor_with_items(
         slugs.join(",")
     );
 
+    let p0_part = if p0_invariants.is_empty() {
+        String::new()
+    } else {
+        let joined: Vec<String> = p0_invariants
+            .iter()
+            .take(GOVERNANCE_MAX_COMPILED_P0_INVARIANTS)
+            .enumerate()
+            .map(|(i, s)| format!("{}) {}", i + 1, s.trim()))
+            .collect();
+        format!(" P0: {}", joined.join(" "))
+    };
+
     let raw_check_items: Vec<String> = ordered_items
         .iter()
-        .map(|item| truncate_chars_word_aware(item, 48))
+        .map(|item| item.trim().to_string())
         .filter(|item| !item.is_empty())
         .collect();
     let total_check_items = raw_check_items.len();
@@ -3070,7 +3340,7 @@ fn format_t0_compiled_anchor_with_items(
         .into_iter()
         .take(8)
         .enumerate()
-        .map(|(idx, short)| format!("{}) {short}", idx + 1))
+        .map(|(idx, full)| format!("{}) {full}", idx + 1))
         .collect();
 
     let stop_rule = format!(
@@ -3107,16 +3377,24 @@ fn format_t0_compiled_anchor_with_items(
     };
 
     let tail = format!("{stop_rule}{guard_part}");
+    let essential = format!("{header}{p0_part}{tail}");
+    let max_budget = if p0_invariants.is_empty() {
+        GOVERNANCE_T0_ANCHOR_MAX_CHARS
+    } else {
+        GOVERNANCE_T0_ANCHOR_MAX_CHARS
+            .max(essential.chars().count())
+            .min(GOVERNANCE_T0_P0_HARD_MAX_CHARS)
+    };
     if !check_items.is_empty() {
         for k in (1..=check_items.len()).rev() {
             let folded = total_check_items.saturating_sub(k);
             if folded > 0 && include_playbook_hint {
                 let hint_suffix = format!(" (+{folded}; see _effective_playbook.md)");
                 let candidate_hint = format!(
-                    "{header} SelfCheck: {}{hint_suffix}{tail}",
+                    "{header}{p0_part} SelfCheck: {}{hint_suffix}{tail}",
                     check_items[..k].join(" ")
                 );
-                if candidate_hint.chars().count() <= GOVERNANCE_T0_ANCHOR_MAX_CHARS {
+                if candidate_hint.chars().count() <= max_budget {
                     return candidate_hint;
                 }
             }
@@ -3126,18 +3404,23 @@ fn format_t0_compiled_anchor_with_items(
                 String::new()
             };
             let candidate = format!(
-                "{header} SelfCheck: {}{suffix}{tail}",
+                "{header}{p0_part} SelfCheck: {}{suffix}{tail}",
                 check_items[..k].join(" ")
             );
-            if candidate.chars().count() <= GOVERNANCE_T0_ANCHOR_MAX_CHARS {
+            if candidate.chars().count() <= max_budget {
                 return candidate;
             }
         }
     }
 
-    let essential = format!("{header}{tail}");
-    if essential.chars().count() <= GOVERNANCE_T0_ANCHOR_MAX_CHARS {
+    if essential.chars().count() <= max_budget {
         return essential;
+    }
+    if !p0_invariants.is_empty() {
+        let p0_only = format!("{header}{p0_part}");
+        if p0_only.chars().count() <= GOVERNANCE_T0_P0_HARD_MAX_CHARS {
+            return p0_only;
+        }
     }
 
     let base = format!("{header}{stop_rule}");
@@ -3172,9 +3455,11 @@ fn round_robin_rule_groups<'a, I>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_t0_compiled_anchor(
     policy_revision: i64,
     sources: &[EffectiveProfileSourceSummary],
+    p0_invariants: &[String],
     profile_rules: &[EffectiveProfileRuleGroup],
     charter_rules: &[String],
     preflight_checklist: &[String],
@@ -3218,6 +3503,7 @@ fn build_t0_compiled_anchor(
     format_t0_compiled_anchor_with_items(
         policy_revision,
         sources,
+        p0_invariants,
         &ordered_items,
         review_policy,
         guard_rules,
@@ -3225,17 +3511,12 @@ fn build_t0_compiled_anchor(
     )
 }
 
-/// Projects the most relevant rules into `[T0 Policy]` for the current turn's active stacks while
-/// strictly respecting `GOVERNANCE_T0_ANCHOR_MAX_CHARS`.
-///
-/// Priority: L2 workspace overrides -> active stack charter rules -> remaining charter rules ->
-/// active stack preflight checklist -> remaining preflight checklist.
 pub fn build_context_aware_t0_policy_anchor(
     policy: &EffectiveGovernancePolicy,
     active_profile_slugs: &[String],
     include_playbook_hint: bool,
 ) -> String {
-    if policy.profile_rules.is_empty() {
+    if policy.profile_rules.is_empty() && policy.p0_invariants.is_empty() {
         return truncate_chars_clean(&policy.t0_compiled_anchor, GOVERNANCE_T0_ANCHOR_MAX_CHARS);
     }
     let active_set: HashSet<String> = active_profile_slugs
@@ -3300,6 +3581,7 @@ pub fn build_context_aware_t0_policy_anchor(
     format_t0_compiled_anchor_with_items(
         policy.policy_revision,
         &policy.source_profiles,
+        &policy.p0_invariants,
         &ordered,
         &policy.review_policy,
         &policy.guard_rules,
@@ -3311,14 +3593,31 @@ pub fn build_context_aware_t0_policy_anchor(
 fn build_runtime_materializations(
     workspace_id: &str,
     policy_revision: i64,
+    compiled_hash: &str,
     ordered: &[&ResolvedGovernanceBinding],
     sources: &[EffectiveProfileSourceSummary],
+    p0_invariants: &[String],
     charter_rules: &[String],
     preflight_checklist: &[String],
+    guard_subsumed: &[SubsumedGovernanceRule],
     review_policy: &GovernanceReviewPolicy,
     guard_rules: &[EffectiveGuardRule],
 ) -> Vec<ProfileRuntimeMaterialization> {
-    let mut out = Vec::with_capacity(ordered.len() + 1);
+    let mut out = Vec::with_capacity(ordered.len() + 2);
+    let subsumed_keys: HashSet<String> = guard_subsumed
+        .iter()
+        .map(|s| s.text.to_ascii_lowercase())
+        .collect();
+    let active_charter: Vec<String> = charter_rules
+        .iter()
+        .filter(|r| !subsumed_keys.contains(&r.to_ascii_lowercase()))
+        .cloned()
+        .collect();
+    let active_preflight: Vec<String> = preflight_checklist
+        .iter()
+        .filter(|r| !subsumed_keys.contains(&r.to_ascii_lowercase()))
+        .cloned()
+        .collect();
 
     let mut effective_md = String::new();
     effective_md.push_str(&format!(
@@ -3336,16 +3635,31 @@ fn build_runtime_materializations(
             src.version_mode.as_str()
         ));
     }
-    if !charter_rules.is_empty() {
+    if !p0_invariants.is_empty() {
+        effective_md.push_str("\n## P0 Invariants (Always Enforced)\n");
+        for inv in p0_invariants {
+            effective_md.push_str(&format!("- [P0] {inv}\n"));
+        }
+    }
+    if !active_charter.is_empty() {
         effective_md.push_str("\n## Merged T0 Charter Rules\n");
-        for rule in charter_rules {
+        for rule in &active_charter {
             effective_md.push_str(&format!("- {rule}\n"));
         }
     }
-    if !preflight_checklist.is_empty() {
+    if !active_preflight.is_empty() {
         effective_md.push_str("\n## Preflight Self-Check Checklist\n");
-        for item in preflight_checklist {
+        for item in &active_preflight {
             effective_md.push_str(&format!("- [ ] {item}\n"));
+        }
+    }
+    if !guard_subsumed.is_empty() {
+        effective_md.push_str("\n## Guard-Subsumed Rules (Enforced by REQUIRED Guards)\n");
+        for sub in guard_subsumed {
+            effective_md.push_str(&format!(
+                "- [{}] {} *(subsumed by `{}` via tag `{}`)*\n",
+                sub.source_kind, sub.text, sub.subsumed_by_rule_id, sub.matched_tag
+            ));
         }
     }
     effective_md.push_str("\n## Effective Stop Policy\n");
@@ -3400,9 +3714,52 @@ fn build_runtime_materializations(
         }
     }
 
+    let pb_lines: Vec<&str> = effective_md.lines().collect();
+    let mut raw_secs: Vec<(String, usize)> = Vec::new();
+    for (idx, line) in pb_lines.iter().enumerate() {
+        if let Some(rest) = line.strip_prefix("## ") {
+            let title = rest.trim();
+            if !title.is_empty() {
+                raw_secs.push((title.to_string(), idx));
+            }
+        }
+    }
+    let sections: Vec<EffectivePolicyIndexSection> = raw_secs
+        .iter()
+        .enumerate()
+        .map(|(i, (title, start_idx))| {
+            let end_excl = raw_secs
+                .get(i + 1)
+                .map(|(_, next_idx)| *next_idx)
+                .unwrap_or(pb_lines.len());
+            EffectivePolicyIndexSection {
+                title: title.clone(),
+                start_line: (*start_idx + 1) as u32,
+                end_line: end_excl.max(*start_idx + 1).min(pb_lines.len()) as u32,
+            }
+        })
+        .collect();
+    let policy_index = EffectivePolicyIndex {
+        schema_version: "1".to_string(),
+        workspace_id: workspace_id.to_string(),
+        policy_revision,
+        compiled_hash: compiled_hash.to_string(),
+        p0_invariants: p0_invariants.to_vec(),
+        active_charter_rules: active_charter,
+        active_preflight_checklist: active_preflight,
+        guard_subsumed: guard_subsumed.to_vec(),
+        guard_rule_ids: guard_rules.iter().map(|r| r.rule_id.clone()).collect(),
+        sections,
+    };
+    let policy_index_json = serde_json::to_string_pretty(&policy_index).unwrap_or_default();
+
     out.push(ProfileRuntimeMaterialization {
         rel_path: "_effective_playbook.md".to_string(),
         content_markdown: effective_md,
+    });
+    out.push(ProfileRuntimeMaterialization {
+        rel_path: GOVERNANCE_POLICY_INDEX_FILENAME.to_string(),
+        content_markdown: policy_index_json,
     });
 
     for binding in ordered {
@@ -3449,8 +3806,10 @@ fn compute_effective_policy_hash(policy: &EffectiveGovernancePolicy) -> String {
         "policy_revision": policy.policy_revision,
         "t0_compiled_anchor": policy.t0_compiled_anchor,
         "source_profiles": policy.source_profiles,
+        "p0_invariants": policy.p0_invariants,
         "charter_rules": policy.charter_rules,
         "preflight_checklist": policy.preflight_checklist,
+        "guard_subsumed": policy.guard_subsumed,
         "profile_rules": policy.profile_rules,
         "review_policy": policy.review_policy,
         "guard_rules": policy.guard_rules,
@@ -4541,6 +4900,7 @@ mod tests {
             bound_workspace_count: 1,
             created_at: "2026-12-14T00:00:00Z".to_string(),
             updated_at: "2026-12-14T00:00:00Z".to_string(),
+            auto_attach_rules: None,
         }
     }
 
@@ -4579,6 +4939,7 @@ mod tests {
             timeout_secs: 120,
             platforms: vec!["linux".to_string()],
             required_tools: vec![],
+            covers_rule_tags: Vec::new(),
         }];
         assert!(validate_governance_profile_spec(&spec).is_err());
 
@@ -4610,6 +4971,7 @@ mod tests {
                 review_policy: GovernanceReviewPolicy::default(),
                 guard_rules: vec![],
                 playbook_markdown: "# Core".to_string(),
+                p0_invariants: Vec::new(),
             },
         );
         let p_fe = mk_profile(
@@ -4641,6 +5003,7 @@ mod tests {
                         timeout_secs: 120,
                         platforms: vec![],
                         required_tools: vec!["node".to_string()],
+                        covers_rule_tags: Vec::new(),
                     },
                     GovernanceGuardRule {
                         rule_id: "fe-visual".to_string(),
@@ -4655,9 +5018,11 @@ mod tests {
                         timeout_secs: 60,
                         platforms: vec![],
                         required_tools: vec![],
+                        covers_rule_tags: Vec::new(),
                     },
                 ],
                 playbook_markdown: "# FE".to_string(),
+                p0_invariants: Vec::new(),
             },
         );
 
@@ -4689,6 +5054,7 @@ mod tests {
                                 timeout_secs: 120,
                                 platforms: vec![],
                                 required_tools: vec!["node".to_string()],
+                                covers_rule_tags: Vec::new(),
                             },
                             GovernanceGuardRule {
                                 rule_id: "fe-visual".to_string(),
@@ -4703,9 +5069,11 @@ mod tests {
                                 timeout_secs: 60,
                                 platforms: vec![],
                                 required_tools: vec![],
+                                covers_rule_tags: Vec::new(),
                             },
                         ],
                         playbook_markdown: "# FE".to_string(),
+                        p0_invariants: Vec::new(),
                     },
                     version_mode: GovernanceVersionMode::PinnedRevision,
                     pinned_revision: Some(2),
@@ -4741,7 +5109,13 @@ mod tests {
         assert!(compiled.t0_compiled_anchor.chars().count() <= GOVERNANCE_T0_ANCHOR_MAX_CHARS);
         assert!(compiled.t0_compiled_anchor.contains("[T0 Policy (rev=7"));
         assert!(!compiled.compiled_hash.is_empty());
-        assert_eq!(compiled.materializations.len(), 3);
+        assert_eq!(compiled.materializations.len(), 4);
+        assert!(
+            compiled
+                .materializations
+                .iter()
+                .any(|m| m.rel_path == GOVERNANCE_POLICY_INDEX_FILENAME)
+        );
     }
 
     #[test]
@@ -4845,8 +5219,10 @@ mod tests {
                 timeout_secs: 120,
                 platforms: vec!["  Linux  ".to_string()],
                 required_tools: vec!["  node  ".to_string(), "go".to_string(), "node".to_string()],
+                covers_rule_tags: Vec::new(),
             }],
             playbook_markdown: "  # Playbook  ".to_string(),
+            p0_invariants: Vec::new(),
         };
         assert!(validate_governance_profile_spec(&spec).is_ok());
         normalize_governance_profile_spec(&mut spec);
@@ -4880,6 +5256,7 @@ mod tests {
                 timeout_secs: 120,
                 platforms: vec![],
                 required_tools: vec![],
+                covers_rule_tags: Vec::new(),
             })
             .collect();
         let anchor = build_t0_compiled_anchor(
@@ -4916,6 +5293,7 @@ mod tests {
                     update_available: false,
                 },
             ],
+            &[],
             &[],
             &[
                 "First complete governance self-check invariant rule must hold across turns"
@@ -4971,6 +5349,7 @@ mod tests {
             5,
             &long_slugs,
             &[],
+            &[],
             &[
                 "Long charter rule number one that cannot fit when header uses most space"
                     .to_string(),
@@ -5005,6 +5384,7 @@ mod tests {
                 version_mode: GovernanceVersionMode::FollowLatest,
                 update_available: false,
             }],
+            &[],
             &[],
             &ten_rules,
             &[],
@@ -5340,6 +5720,8 @@ mod tests {
             review_policy: GovernanceReviewPolicy::default(),
             guard_rules: vec![],
             materializations: vec![],
+            guard_subsumed: Vec::new(),
+            p0_invariants: Vec::new(),
         };
 
         // Clean STRUCTURED_BLOCK harvest infers LGTM + {0,0,0} and strips approval items
@@ -5717,12 +6099,15 @@ mod tests {
                     timeout_secs: 120,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: Vec::new(),
                 }],
                 playbook_markdown: String::new(),
+                p0_invariants: Vec::new(),
             },
             bound_workspace_count: 1,
             created_at: "2026-12-19T00:00:00Z".to_string(),
             updated_at: "2026-12-19T00:00:00Z".to_string(),
+            auto_attach_rules: None,
         };
         let bindings = vec![ResolvedGovernanceBinding {
             resolved_revision: 1,
@@ -5848,6 +6233,7 @@ mod tests {
             bound_workspace_count: 1,
             created_at: "2026-12-19T00:00:00Z".into(),
             updated_at: "2026-12-19T00:00:00Z".into(),
+            auto_attach_rules: None,
         };
         let bindings = vec![ResolvedGovernanceBinding {
             resolved_revision: 1,
@@ -6019,6 +6405,7 @@ mod tests {
             bound_workspace_count: 1,
             created_at: String::new(),
             updated_at: String::new(),
+            auto_attach_rules: None,
         };
         let core = mk_prof(
             "p-core",
@@ -6054,6 +6441,7 @@ mod tests {
                     timeout_secs: 120,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: Vec::new(),
                 }],
                 ..Default::default()
             },
@@ -6109,6 +6497,7 @@ mod tests {
                     timeout_secs: 120,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: Vec::new(),
                 }],
             },
             ResolvedGovernanceBinding {
@@ -6169,6 +6558,7 @@ mod tests {
             created_at: "2026-12-28T00:00:00Z".into(),
             updated_at: "2026-12-28T00:00:00Z".into(),
             bound_workspace_count: 0,
+            auto_attach_rules: None,
         };
         let core_spec = GovernanceProfileSpec {
             charter_rules: vec!["CoreRule1".into(), "CoreRule2".into()],
@@ -6306,6 +6696,7 @@ mod tests {
                 bound_workspace_count: 1,
                 created_at: String::new(),
                 updated_at: String::new(),
+                auto_attach_rules: None,
             },
             resolved_revision: 1,
             resolved_spec: GovernanceProfileSpec {
@@ -6422,6 +6813,7 @@ mod tests {
                     bound_workspace_count: 1,
                     created_at: String::new(),
                     updated_at: String::new(),
+                    auto_attach_rules: None,
                 },
                 resolved_revision: 1,
                 resolved_spec: GovernanceProfileSpec {
@@ -6721,12 +7113,14 @@ mod tests {
                     timeout_secs: 120,
                     platforms: vec!["Linux".into()],
                     required_tools: vec!["Go".into()],
+                    covers_rule_tags: Vec::new(),
                 }],
                 ..Default::default()
             },
             bound_workspace_count: 1,
             created_at: "2026-12-27T00:00:00Z".into(),
             updated_at: "2026-12-27T00:00:00Z".into(),
+            auto_attach_rules: None,
         };
         let compiled_base = compile_effective_governance_policy_with_workspace_context(
             "WS-FP",
@@ -6894,5 +7288,120 @@ mod tests {
         assert_eq!(ev.skip_reason, None);
         let reencoded = serde_json::to_string(&ev).unwrap();
         assert!(!reencoded.contains("skip_reason"));
+    }
+
+    #[test]
+    fn v221_phase2_p0_invariants_guard_subsumed_and_policy_index() {
+        let mut p1_spec = GovernanceProfileSpec {
+            p0_invariants: vec![
+                "Never leak credentials in logs or shared exports".to_string(),
+                "Maintain strict three-dir isolation".to_string(),
+            ],
+            charter_rules: vec![
+                "Enforce zero-inline CSP in frontend templates [tag:zero-inline-csp]".to_string(),
+                "Keep modal scrollTop reset on open".to_string(),
+            ],
+            guard_rules: vec![GovernanceGuardRule {
+                rule_id: "fe-csp-scan".to_string(),
+                name: "CSP Scan".to_string(),
+                file_globs: vec!["frontend/**".to_string()],
+                cwd_scope: GuardCwdScope::DataRoot,
+                repo_selector: None,
+                repo_marker_files: vec![],
+                command: "node scan.js".to_string(),
+                enforcement: GuardEnforcementMode::Required,
+                auto_run: true,
+                timeout_secs: 30,
+                platforms: vec![],
+                required_tools: vec![],
+                covers_rule_tags: vec!["zero-inline-csp".to_string()],
+            }],
+            ..Default::default()
+        };
+        assert!(validate_governance_profile_spec(&p1_spec).is_ok());
+
+        let mut too_many = p1_spec.clone();
+        too_many.p0_invariants = (1..=7).map(|i| format!("Invariant {i}")).collect();
+        assert!(validate_governance_profile_spec(&too_many).is_err());
+
+        p1_spec.p0_invariants = vec!["a".repeat(81)];
+        assert!(validate_governance_profile_spec(&p1_spec).is_err());
+        p1_spec.p0_invariants = vec![
+            "Never leak credentials in logs or shared exports".to_string(),
+            "Maintain strict three-dir isolation".to_string(),
+        ];
+
+        let binding = ResolvedGovernanceBinding {
+            profile: GovernanceProfile {
+                profile_id: "gp-1".into(),
+                slug: "core-engineering".into(),
+                name: "Core".into(),
+                category: GovernanceProfileCategory::Core,
+                owner_group: "core".into(),
+                tags: vec![],
+                description: String::new(),
+                is_builtin: false,
+                enabled: true,
+                revision: 1,
+                spec: p1_spec.clone(),
+                bound_workspace_count: 1,
+                auto_attach_rules: None,
+                created_at: "2026-12-29T00:00:00Z".into(),
+                updated_at: "2026-12-29T00:00:00Z".into(),
+            },
+            resolved_revision: 1,
+            resolved_spec: p1_spec,
+            version_mode: GovernanceVersionMode::FollowLatest,
+            pinned_revision: None,
+            disabled_guard_rule_ids: vec![],
+            extra_charter_rules: vec![],
+            guard_overrides: vec![],
+            extra_guard_rules: vec![],
+            sort_order: 0,
+        };
+        let compiled = compile_effective_governance_policy_pure("WS-P2", 4, &[binding]).unwrap();
+        assert_eq!(compiled.p0_invariants.len(), 2);
+        assert!(
+            compiled
+                .t0_compiled_anchor
+                .contains("P0: 1) Never leak credentials")
+        );
+        assert!(
+            compiled
+                .t0_compiled_anchor
+                .contains("2) Maintain strict three-dir isolation")
+        );
+        assert_eq!(compiled.guard_subsumed.len(), 1);
+        assert_eq!(
+            compiled.guard_subsumed[0].subsumed_by_rule_id,
+            "fe-csp-scan"
+        );
+        assert!(!compiled.t0_compiled_anchor.contains("zero-inline-csp"));
+        assert!(
+            compiled
+                .t0_compiled_anchor
+                .contains("Keep modal scrollTop reset on open")
+        );
+
+        let idx_mat = compiled
+            .materializations
+            .iter()
+            .find(|m| m.rel_path == GOVERNANCE_POLICY_INDEX_FILENAME)
+            .expect("_effective_policy_index.json must be materialized");
+        let parsed: EffectivePolicyIndex = serde_json::from_str(&idx_mat.content_markdown).unwrap();
+        assert_eq!(parsed.compiled_hash, compiled.compiled_hash);
+        assert_eq!(parsed.guard_subsumed.len(), 1);
+        assert!(
+            parsed
+                .sections
+                .iter()
+                .any(|s| s.title.contains("P0 Invariants") && s.start_line >= 1)
+        );
+        assert!(
+            parsed
+                .sections
+                .iter()
+                .any(|s| s.title.contains("Guard-Subsumed Rules"))
+        );
     }
 }

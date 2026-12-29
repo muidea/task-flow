@@ -36,6 +36,7 @@ struct KnowledgePackRow {
     entries_json: String,
     bound_workspace_count: i64,
     origin_metadata_json: Option<String>,
+    auto_attach_rules_json: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -62,6 +63,10 @@ impl KnowledgePackRow {
             .origin_metadata_json
             .as_deref()
             .and_then(|s| serde_json::from_str::<taskflow_proto::SharedPackOriginMetadata>(s).ok());
+        let auto_attach_rules = self
+            .auto_attach_rules_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<taskflow_proto::AutoAttachRules>(s).ok());
         Ok(SharedKnowledgePack {
             pack_id: self.pack_id,
             slug: self.slug,
@@ -75,6 +80,7 @@ impl KnowledgePackRow {
             entries,
             bound_workspace_count: self.bound_workspace_count.max(0) as u64,
             origin_metadata,
+            auto_attach_rules,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -136,6 +142,10 @@ struct WorkspaceExportRow {
     last_content_digest: Option<String>,
     files_export_revision: i64,
     last_files_content_digest: Option<String>,
+    data_repo_exports_json: String,
+    data_export_revision: i64,
+    last_data_content_digest: Option<String>,
+    data_export_snapshot_json: String,
 }
 
 impl WorkspaceExportRow {
@@ -148,6 +158,10 @@ impl WorkspaceExportRow {
             serde_json::from_str(&self.export_globs_json).unwrap_or_default();
         let exclude_globs: Vec<String> =
             serde_json::from_str(&self.exclude_globs_json).unwrap_or_default();
+        let data_repo_exports: Vec<taskflow_proto::DataRepoExportRule> =
+            serde_json::from_str(&self.data_repo_exports_json).unwrap_or_default();
+        let data_export_snapshots: Vec<taskflow_proto::DataRepoExportSnapshot> =
+            serde_json::from_str(&self.data_export_snapshot_json).unwrap_or_default();
         let summary_max_entries = if self.summary_max_entries <= 0 {
             DEFAULT_EXPORT_SUMMARY_ENTRIES
         } else {
@@ -171,6 +185,10 @@ impl WorkspaceExportRow {
             last_content_digest: self.last_content_digest,
             files_export_revision,
             last_files_content_digest: self.last_files_content_digest,
+            data_repo_exports,
+            data_export_revision: self.data_export_revision.max(0),
+            last_data_content_digest: self.last_data_content_digest,
+            data_export_snapshots,
         }
     }
 }
@@ -323,6 +341,7 @@ const PACK_SELECT_SQL: &str = r#"
            (SELECT COUNT(*) FROM workspace_shared_context_bindings b
             WHERE b.source_kind = 'KNOWLEDGE_PACK' AND b.source_ref_id = p.pack_id) AS bound_workspace_count,
            p.origin_metadata_json,
+           p.auto_attach_rules_json,
            p.created_at, p.updated_at
     FROM shared_knowledge_packs p
 "#;
@@ -351,7 +370,9 @@ impl TaskFlowRepo {
             SELECT enabled, visibility, allowed_consumer_workspace_ids_json,
                    export_globs_json, exclude_globs_json, include_delivery_summary,
                    summary_max_entries, export_revision, last_content_digest,
-                   files_export_revision, last_files_content_digest
+                   files_export_revision, last_files_content_digest,
+                   data_repo_exports_json, data_export_revision,
+                   last_data_content_digest, data_export_snapshot_json
             FROM workspace_context_exports
             WHERE workspace_id = ?
             "#,
@@ -703,8 +724,18 @@ impl TaskFlowRepo {
         )
         .await?;
 
+        if let Some(ref aa) = req.auto_attach_rules {
+            taskflow_proto::validate_auto_attach_rules(aa)
+                .map_err(TaskFlowError::InvalidRequest)?;
+        }
         let origin_metadata_json = req
             .origin_metadata
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(json_err)?;
+        let auto_attach_rules_json = req
+            .auto_attach_rules
             .as_ref()
             .map(serde_json::to_string)
             .transpose()
@@ -715,8 +746,8 @@ impl TaskFlowRepo {
             INSERT INTO shared_knowledge_packs (
                 pack_id, slug, name, owner_group, tags_json, description,
                 visibility, allowed_workspace_ids_json, revision, entries_json,
-                origin_metadata_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                origin_metadata_json, auto_attach_rules_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&pack_id)
@@ -729,6 +760,7 @@ impl TaskFlowRepo {
         .bind(&allowed_json)
         .bind(&entries_json)
         .bind(&origin_metadata_json)
+        .bind(&auto_attach_rules_json)
         .bind(&now)
         .bind(&now)
         .execute(&mut *tx)
@@ -842,12 +874,24 @@ impl TaskFlowRepo {
             .transpose()
             .map_err(json_err)?;
 
+        if let Some(ref aa) = req.auto_attach_rules {
+            taskflow_proto::validate_auto_attach_rules(aa)
+                .map_err(TaskFlowError::InvalidRequest)?;
+        }
+        let auto_attach_rules = req.auto_attach_rules.or(existing.auto_attach_rules);
+        let auto_attach_rules_json = auto_attach_rules
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(json_err)?;
+
         sqlx::query(
             r#"
             UPDATE shared_knowledge_packs
             SET name = ?, owner_group = ?, tags_json = ?, description = ?,
                 visibility = ?, allowed_workspace_ids_json = ?, revision = ?,
-                entries_json = ?, origin_metadata_json = ?, updated_at = ?
+                entries_json = ?, origin_metadata_json = ?, auto_attach_rules_json = ?,
+                updated_at = ?
             WHERE pack_id = ?
             "#,
         )
@@ -860,6 +904,7 @@ impl TaskFlowRepo {
         .bind(new_rev)
         .bind(&entries_json)
         .bind(&origin_metadata_json)
+        .bind(&auto_attach_rules_json)
         .bind(&now)
         .bind(pack_id)
         .execute(&mut *tx)
@@ -971,7 +1016,9 @@ impl TaskFlowRepo {
             SELECT enabled, visibility, allowed_consumer_workspace_ids_json,
                    export_globs_json, exclude_globs_json, include_delivery_summary,
                    summary_max_entries, export_revision, last_content_digest,
-                   files_export_revision, last_files_content_digest
+                   files_export_revision, last_files_content_digest,
+                   data_repo_exports_json, data_export_revision,
+                   last_data_content_digest, data_export_snapshot_json
             FROM workspace_context_exports
             WHERE workspace_id = ? AND enabled = 1
             "#,
@@ -1014,9 +1061,66 @@ impl TaskFlowRepo {
                 "exclude_globs exceeds limit ({MAX_EXPORT_EXCLUDE_GLOBS})"
             )));
         }
-        if req.enabled && export_globs.is_empty() && !req.include_delivery_summary {
+        if req.data_repo_exports.len() > taskflow_proto::MAX_DATA_REPO_EXPORT_RULES {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "data_repo_exports exceeds limit ({})",
+                taskflow_proto::MAX_DATA_REPO_EXPORT_RULES
+            )));
+        }
+        let mut data_repo_exports = Vec::with_capacity(req.data_repo_exports.len());
+        let mut seen_repo_ids = BTreeSet::new();
+        for rule in &req.data_repo_exports {
+            let repo_id = rule.repo_id.trim().to_string();
+            if repo_id.is_empty() || repo_id.contains('/') || repo_id.contains('\\') {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "invalid data_repo_exports repo_id '{}'",
+                    rule.repo_id
+                )));
+            }
+            if !seen_repo_ids.insert(repo_id.to_ascii_lowercase()) {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "duplicate data_repo_exports repo_id '{repo_id}'"
+                )));
+            }
+            let mut r_globs = Vec::new();
+            let mut seen_rg = BTreeSet::new();
+            for g in &rule.globs {
+                let norm = taskflow_proto::validate_data_repo_export_glob(g)?;
+                if seen_rg.insert(norm.clone()) {
+                    r_globs.push(norm);
+                }
+            }
+            if r_globs.is_empty() {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "data_repo_exports rule '{repo_id}' requires at least one glob"
+                )));
+            }
+            let mut r_excludes = Vec::new();
+            let mut seen_re = BTreeSet::new();
+            for g in &rule.exclude_globs {
+                let norm = taskflow_proto::validate_data_repo_export_glob(g)?;
+                if seen_re.insert(norm.clone()) {
+                    r_excludes.push(norm);
+                }
+            }
+            if r_excludes.len() > MAX_EXPORT_EXCLUDE_GLOBS {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "data_repo_exports '{repo_id}' exclude_globs exceeds limit ({MAX_EXPORT_EXCLUDE_GLOBS})"
+                )));
+            }
+            data_repo_exports.push(taskflow_proto::DataRepoExportRule {
+                repo_id,
+                globs: r_globs,
+                exclude_globs: r_excludes,
+            });
+        }
+        if req.enabled
+            && export_globs.is_empty()
+            && data_repo_exports.is_empty()
+            && !req.include_delivery_summary
+        {
             return Err(TaskFlowError::InvalidRequest(
-                "enabled context export requires at least one export_glob or include_delivery_summary=true"
+                "enabled context export requires at least one export_glob, data_repo_export, or include_delivery_summary=true"
                     .into(),
             ));
         }
@@ -1037,6 +1141,7 @@ impl TaskFlowRepo {
         let allowed_json = serde_json::to_string(&allowed_consumers).map_err(json_err)?;
         let globs_json = serde_json::to_string(&export_globs).map_err(json_err)?;
         let exclude_globs_json = serde_json::to_string(&exclude_globs).map_err(json_err)?;
+        let data_repo_exports_json = serde_json::to_string(&data_repo_exports).map_err(json_err)?;
         let now = now_utc_str();
 
         let mut tx = self.begin_write().await?;
@@ -1050,6 +1155,9 @@ impl TaskFlowRepo {
             || req.enabled != prev.enabled
             || effective_visibility != prev.visibility
             || prev.files_export_revision <= 0;
+        let data_config_changed = data_repo_exports != prev.data_repo_exports
+            || req.enabled != prev.enabled
+            || effective_visibility != prev.visibility;
         let new_files_rev = if files_config_changed {
             prev.files_export_revision + 1
         } else {
@@ -1060,6 +1168,23 @@ impl TaskFlowRepo {
         } else {
             prev.last_files_content_digest.clone()
         };
+        let new_data_rev = if data_config_changed {
+            prev.data_export_revision + 1
+        } else {
+            prev.data_export_revision
+        };
+        let next_data_digest = if data_config_changed {
+            None
+        } else {
+            prev.last_data_content_digest.clone()
+        };
+        let next_data_snapshots = if data_config_changed {
+            Vec::new()
+        } else {
+            prev.data_export_snapshots.clone()
+        };
+        let next_data_snapshots_json =
+            serde_json::to_string(&next_data_snapshots).map_err(json_err)?;
 
         sqlx::query(
             r#"
@@ -1067,8 +1192,10 @@ impl TaskFlowRepo {
                 workspace_id, enabled, visibility, allowed_consumer_workspace_ids_json,
                 export_globs_json, exclude_globs_json, include_delivery_summary,
                 summary_max_entries, export_revision, last_content_digest,
-                files_export_revision, last_files_content_digest, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                files_export_revision, last_files_content_digest,
+                data_repo_exports_json, data_export_revision,
+                last_data_content_digest, data_export_snapshot_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(workspace_id) DO UPDATE SET
                 enabled = excluded.enabled,
                 visibility = excluded.visibility,
@@ -1081,6 +1208,10 @@ impl TaskFlowRepo {
                 last_content_digest = NULL,
                 files_export_revision = excluded.files_export_revision,
                 last_files_content_digest = excluded.last_files_content_digest,
+                data_repo_exports_json = excluded.data_repo_exports_json,
+                data_export_revision = excluded.data_export_revision,
+                last_data_content_digest = excluded.last_data_content_digest,
+                data_export_snapshot_json = excluded.data_export_snapshot_json,
                 updated_at = excluded.updated_at
             "#,
         )
@@ -1095,6 +1226,10 @@ impl TaskFlowRepo {
         .bind(new_rev)
         .bind(new_files_rev)
         .bind(&next_files_digest)
+        .bind(&data_repo_exports_json)
+        .bind(new_data_rev)
+        .bind(&next_data_digest)
+        .bind(&next_data_snapshots_json)
         .bind(&now)
         .execute(&mut *tx)
         .await
@@ -1131,9 +1266,65 @@ impl TaskFlowRepo {
             last_content_digest: None,
             files_export_revision: new_files_rev,
             last_files_content_digest: next_files_digest,
+            data_repo_exports,
+            data_export_revision: new_data_rev,
+            last_data_content_digest: next_data_digest,
+            data_export_snapshots: next_data_snapshots,
         };
         tx.commit().await.map_err(db_err)?;
         Ok((updated, affected_consumers, revoked_consumers))
+    }
+
+    /// Records declarative `$DATA` export snapshots reported on Agent checkpoint.
+    /// Idempotently short-circuits when `last_data_content_digest` already matches `aggregate_digest`.
+    pub async fn record_workspace_data_export_snapshots(
+        &self,
+        workspace_id: &str,
+        snapshots: &[taskflow_proto::DataRepoExportSnapshot],
+        aggregate_digest: &str,
+    ) -> TaskFlowResult<Option<(i64, Vec<String>)>> {
+        let now = now_utc_str();
+        let mut tx = self.begin_write().await?;
+        let row: Option<(i64, i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT enabled, export_revision, data_export_revision, last_data_content_digest FROM workspace_context_exports WHERE workspace_id = ?",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some((enabled, export_rev, data_rev, prev_digest)) = row else {
+            return Ok(None);
+        };
+        if enabled == 0 || prev_digest.as_deref() == Some(aggregate_digest) {
+            return Ok(None);
+        }
+        let next_data_rev = data_rev.max(0) + 1;
+        let next_export_rev = export_rev.max(0) + 1;
+        let snap_json = serde_json::to_string(snapshots).map_err(json_err)?;
+        sqlx::query(
+            r#"
+            UPDATE workspace_context_exports
+            SET export_revision = ?,
+                data_export_revision = ?,
+                last_data_content_digest = ?,
+                data_export_snapshot_json = ?,
+                updated_at = ?
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(next_export_rev)
+        .bind(next_data_rev)
+        .bind(aggregate_digest)
+        .bind(&snap_json)
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let consumers =
+            Self::list_consumer_ws_ids_tx(&mut tx, "WORKSPACE_EXPORT", workspace_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(Some((next_data_rev, consumers)))
     }
 
     /// Sets the initial baseline `last_content_digest` for the given revision without bumping `export_revision`.
@@ -1696,7 +1887,7 @@ impl TaskFlowRepo {
             r#"
             SELECT p.pack_id, p.slug, p.name, p.owner_group, p.tags_json, p.description,
                    p.visibility, p.allowed_workspace_ids_json, p.revision, p.entries_json,
-                   p.origin_metadata_json, p.created_at, p.updated_at,
+                   p.origin_metadata_json, p.auto_attach_rules_json, p.created_at, p.updated_at,
                    COUNT(DISTINCT b.workspace_id) AS bound_workspace_count
             FROM shared_knowledge_packs p
             LEFT JOIN workspace_shared_context_bindings b
@@ -1848,6 +2039,7 @@ mod tests {
                     content_markdown: "# ADR 001\n".into(),
                 }],
                 origin_metadata: None,
+                auto_attach_rules: None,
             })
             .await
             .unwrap();
@@ -1866,6 +2058,7 @@ mod tests {
                 allowed_workspace_ids: vec![],
                 entries: vec![],
                 origin_metadata: None,
+                auto_attach_rules: None,
             })
             .await
             .unwrap_err();
@@ -2005,6 +2198,7 @@ mod tests {
                     exclude_globs: vec![],
                     include_delivery_summary: false,
                     summary_max_entries: 5,
+                    data_repo_exports: Vec::new(),
                 },
             )
             .await
@@ -2085,6 +2279,7 @@ mod tests {
                     exclude_globs: vec![],
                     include_delivery_summary: false,
                     summary_max_entries: 5,
+                    data_repo_exports: Vec::new(),
                 },
             )
             .await
@@ -2110,6 +2305,7 @@ mod tests {
                 exclude_globs: vec![],
                 include_delivery_summary: true,
                 summary_max_entries: 5,
+                data_repo_exports: Vec::new(),
             },
         )
         .await
@@ -2222,6 +2418,7 @@ mod tests {
                     exclude_globs: vec![],
                     include_delivery_summary: true,
                     summary_max_entries: 5,
+                    data_repo_exports: Vec::new(),
                 },
             )
             .await
@@ -2268,6 +2465,7 @@ mod tests {
                     exclude_globs: vec![],
                     include_delivery_summary: true,
                     summary_max_entries: 10,
+                    data_repo_exports: Vec::new(),
                 },
             )
             .await
@@ -2380,6 +2578,7 @@ mod tests {
                     vec!["artifacts/api.md"],
                     taskflow_proto::OriginSyncMode::AutoOnCommit,
                 )),
+                auto_attach_rules: None,
             })
             .await
             .unwrap();
@@ -2404,6 +2603,7 @@ mod tests {
                     vec!["artifacts/api.md"],
                     taskflow_proto::OriginSyncMode::AutoOnIdle,
                 )),
+                auto_attach_rules: None,
             })
             .await
             .unwrap_err();
@@ -2437,5 +2637,78 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn data_repo_exports_and_auto_attach_rules_persist_and_dedup() {
+        let repo = setup_repo_with_workspaces().await;
+        let auto_attach = taskflow_proto::AutoAttachRules {
+            enabled: true,
+            owner_groups: vec!["core".into()],
+            stack_markers: vec!["Cargo.toml".into()],
+            repo_url_globs: vec!["github.com/muidea/*".into()],
+            default_enforcement: Some(taskflow_proto::GuardEnforcementMode::Advisory),
+        };
+        let pack = repo
+            .create_shared_knowledge_pack(CreateSharedKnowledgePackRequest {
+                slug: "aa-pack".into(),
+                name: "AA Pack".into(),
+                owner_group: Some("core".into()),
+                tags: vec![],
+                description: String::new(),
+                visibility: KnowledgeVisibility::OwnerGroup,
+                allowed_workspace_ids: vec![],
+                entries: vec![SharedKnowledgeEntryInput {
+                    path: "guide.md".into(),
+                    title: "Guide".into(),
+                    content_markdown: "# Guide".into(),
+                }],
+                origin_metadata: None,
+                auto_attach_rules: Some(auto_attach.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(pack.auto_attach_rules.as_ref(), Some(&auto_attach));
+
+        // Pure $DATA export (empty export_globs) is allowed when data_repo_exports is non-empty.
+        let (pol, _, _) = repo
+            .upsert_workspace_context_export(
+                "WS-A",
+                UpdateWorkspaceContextExportRequest {
+                    enabled: true,
+                    visibility: WorkspaceExportVisibility::OwnerGroup,
+                    export_globs: vec![],
+                    data_repo_exports: vec![taskflow_proto::DataRepoExportRule {
+                        repo_id: "api-repo".into(),
+                        globs: vec!["openapi.yaml".into(), "docs/*.md".into()],
+                        exclude_globs: vec!["docs/drafts/**".into()],
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(pol.data_repo_exports.len(), 1);
+        assert_eq!(pol.data_export_revision, 1);
+
+        let snap = taskflow_proto::DataRepoExportSnapshot {
+            repo_id: "api-repo".into(),
+            git_repo_url: "https://github.com/muidea/api.git".into(),
+            commit_sha: Some("a".repeat(40)),
+            content_digest: "d1".into(),
+            files: vec![],
+            oversized_paths: vec![],
+        };
+        let first = repo
+            .record_workspace_data_export_snapshots("WS-A", std::slice::from_ref(&snap), "agg-1")
+            .await
+            .unwrap();
+        assert!(first.is_some());
+        // Identical aggregate digest must idempotently short-circuit.
+        let second = repo
+            .record_workspace_data_export_snapshots("WS-A", &[snap], "agg-1")
+            .await
+            .unwrap();
+        assert!(second.is_none());
     }
 }

@@ -8750,6 +8750,7 @@ mod tests {
                     content_markdown: "# ADR\n".into(),
                 }],
                 origin_metadata: None,
+                auto_attach_rules: None,
             })
             .await
             .unwrap();
@@ -8763,6 +8764,7 @@ mod tests {
                 exclude_globs: vec![],
                 include_delivery_summary: false,
                 summary_max_entries: 5,
+                data_repo_exports: Vec::new(),
             },
         )
         .await

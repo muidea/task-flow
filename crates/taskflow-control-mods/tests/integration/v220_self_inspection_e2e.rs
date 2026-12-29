@@ -396,6 +396,7 @@ async fn v220_self_inspection_phase1_e2e() {
                     ..Default::default()
                 }),
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: vec![],
             },
         )
         .await
@@ -448,6 +449,7 @@ async fn v220_self_inspection_phase1_e2e() {
                 turn_changed_files: vec![],
                 turn_telemetry: Some(TurnTelemetry::default()),
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: vec![],
             },
         )
         .await
@@ -1464,6 +1466,7 @@ async fn v220_self_inspection_skip_reason_convergence_e2e() {
                         turn_changed_files: vec![],
                         turn_telemetry: Some(TurnTelemetry::default()),
                         diagnostic_snapshot: None,
+                        data_repo_export_snapshots: vec![],
                     },
                 )
                 .await
@@ -1730,6 +1733,7 @@ async fn v220_batch_diagnostic_snapshot_piggyback_clearing_and_health_breakdown_
                 context_refresh_captured_at: None,
                 captured_at: String::new(),
             }),
+            data_repo_export_snapshots: vec![],
         },
     )
     .await

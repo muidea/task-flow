@@ -1490,6 +1490,13 @@ async fn activate_on_target(
             metadata_version: ws_after.metadata_version,
             governance_policy_revision: effective_gov_rev,
             effective_governance_policy: effective_gov,
+            data_repo_exports: lease
+                .get_workspace_context_export_if_enabled(&ws_after.workspace_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|p| p.data_repo_exports)
+                .unwrap_or_default(),
         },
         scoped_git_token: scoped_tok,
         resolved_resources,

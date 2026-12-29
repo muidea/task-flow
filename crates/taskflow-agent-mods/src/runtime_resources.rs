@@ -1006,8 +1006,8 @@ pub fn materialize_runtime_resources(
 
 fn validate_safe_profile_filename(rel: &str) -> TaskFlowResult<&str> {
     let trimmed = rel.trim();
-    if trimmed.len() <= 3
-        || !trimmed.ends_with(".md")
+    let is_policy_index = trimmed == taskflow_proto::GOVERNANCE_POLICY_INDEX_FILENAME;
+    if (!is_policy_index && (trimmed.len() <= 3 || !trimmed.ends_with(".md")))
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains("..")
@@ -1341,11 +1341,80 @@ pub fn materialize_shared_context(
             latest_version: entry.latest_version.clone(),
             upstream_newer_available: entry.upstream_newer_available,
             sync_health: entry.sync_health,
+            materialization_mode: entry.materialization_mode,
+            pointer_mount_path: entry.pointer_mount_path.clone(),
             warnings: entry.sync_warning.clone().into_iter().collect(),
             files: manifest_files_by_alias
                 .remove(&entry.alias)
                 .unwrap_or_default(),
         });
+    }
+    for cp in &payload.contract_pointers {
+        let mut cp_files = Vec::with_capacity(cp.files.len());
+        for f in &cp.files {
+            let rel_key = format!(
+                "pointer:{}/{}/{}",
+                cp.alias, cp.consumer_mount_path, f.rel_path
+            );
+            let changed_sections = match prev_files_by_rel.get(&rel_key) {
+                Some(prev_f) if prev_f.sha256 != f.sha256 => {
+                    let secs = compute_changed_heading_sections(&prev_f.headings, &f.headings);
+                    if secs.is_empty() {
+                        vec!["(内容更新)".to_string()]
+                    } else {
+                        secs
+                    }
+                }
+                None if prev_manifest.is_some() => vec!["(新增指针)".to_string()],
+                _ => Vec::new(),
+            };
+            if !changed_sections.is_empty() {
+                let short_file = f.rel_path.rsplit('/').next().unwrap_or(&f.rel_path);
+                let dst = changed_sections_by_alias
+                    .entry(cp.alias.clone())
+                    .or_default();
+                for sec in &changed_sections {
+                    if dst.len() >= 4 {
+                        break;
+                    }
+                    dst.push(format!("{short_file}[{sec}]"));
+                }
+            }
+            cp_files.push(SharedManifestFileEntry {
+                rel_path: rel_key,
+                sha256: f.sha256.clone(),
+                size_bytes: f.size_bytes,
+                line_count: f.line_count,
+                headings: f.headings.clone(),
+                changed_sections,
+            });
+        }
+        let mut cp_warnings: Vec<String> = cp
+            .oversized_paths
+            .iter()
+            .map(|p| format!("EXPORT_FILE_EXCEEDS_LIMIT: {p}"))
+            .collect();
+        if let Some(existing) = manifest_bindings.iter_mut().find(|b| b.alias == cp.alias) {
+            existing.materialization_mode =
+                taskflow_proto::SharedMaterializationMode::ZeroCopyPointer;
+            existing.pointer_mount_path = Some(cp.consumer_mount_path.clone());
+            existing.warnings.append(&mut cp_warnings);
+            existing.files.extend(cp_files);
+        } else {
+            covered_aliases.insert(cp.alias.clone());
+            manifest_bindings.push(SharedManifestBindingEntry {
+                alias: cp.alias.clone(),
+                source_label: format!("ws:{}@{}", cp.source_workspace_id, cp.source_repo_id),
+                resolved_version: cp.commit_sha.clone(),
+                latest_version: None,
+                upstream_newer_available: false,
+                sync_health: taskflow_proto::SharedBindingSyncHealth::Ok,
+                materialization_mode: taskflow_proto::SharedMaterializationMode::ZeroCopyPointer,
+                pointer_mount_path: Some(cp.consumer_mount_path.clone()),
+                warnings: cp_warnings,
+                files: cp_files,
+            });
+        }
     }
     for (alias, rem_files) in manifest_files_by_alias {
         if !covered_aliases.contains(&alias) {
@@ -2133,6 +2202,12 @@ mod tests {
         assert!(!is_blocked_tmp_runtime_rel_path(
             "runtime/profiles/_effective_playbook.md"
         ));
+        assert!(!is_blocked_tmp_runtime_rel_path(
+            "runtime/profiles/_effective_policy_index.json"
+        ));
+        assert!(validate_safe_profile_filename("_effective_policy_index.json").is_ok());
+        assert!(validate_safe_profile_filename("../escape.md").is_err());
+        assert!(validate_safe_profile_filename("evil.json").is_err());
         assert!(!is_blocked_runtime_secret_path(&ws, Some(&tmp), &playbook));
         assert!(is_blocked_runtime_secret_path(&ws, Some(&tmp), &ssh_key));
 
@@ -2242,6 +2317,7 @@ mod tests {
             anchor_entries: vec![],
             upstream_updates: vec![],
             sync_warnings: vec![],
+            contract_pointers: vec![],
         };
         let mat = materialize_shared_context(&tmp, Some(&payload)).unwrap();
         assert_eq!(mat.synced_digest.as_deref(), Some("sc-dig-1"));
@@ -2289,6 +2365,7 @@ mod tests {
             }],
             upstream_updates: vec![],
             sync_warnings: vec![],
+            contract_pointers: vec![],
         };
         let mat_v2 = materialize_shared_context(&tmp, Some(&payload_v2)).unwrap();
         assert!(

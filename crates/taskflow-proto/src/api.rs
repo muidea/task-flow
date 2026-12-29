@@ -1443,6 +1443,8 @@ pub struct CommitWorkspaceStateRequest {
     pub turn_telemetry: Option<crate::self_inspection::TurnTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic_snapshot: Option<crate::self_inspection::WorkspaceDiagnosticSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_repo_export_snapshots: Vec<crate::shared_context::DataRepoExportSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -372,6 +372,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 data_repos_state: Vec::new(),
                 turn_telemetry: None,
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: Vec::new(),
             },
         )
         .await
@@ -2172,6 +2173,7 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -3071,6 +3073,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -3283,6 +3286,7 @@ async fn pds_blank_work_branch_follows_base_ref_and_allows_non_active_branch_pat
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -4513,6 +4517,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -4669,6 +4674,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -4911,6 +4917,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -6574,6 +6581,7 @@ async fn draft_subsession_reopen_followup_main_and_idle_running_helpers() {
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -7368,6 +7376,7 @@ async fn draft_dispatch_acp_turn_atomic_commits_and_rolls_back_cleanly() {
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -7782,6 +7791,7 @@ async fn draft_dispatch_consistency_audit_and_reconcile_repairs_orphans_without_
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -9043,6 +9053,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -9343,6 +9354,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -9395,6 +9407,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
                 data_repos_state: Vec::new(),
                 turn_telemetry: None,
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: Vec::new(),
             },
         )
         .await
@@ -10099,6 +10112,7 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -10206,6 +10220,7 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -10247,6 +10262,7 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -10993,6 +11009,7 @@ async fn recompute_rollup_skips_unchanged_completed_task_updates() {
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -11037,6 +11054,7 @@ async fn recompute_rollup_skips_unchanged_completed_task_updates() {
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -12744,6 +12762,7 @@ async fn draft_completed_session_idle_guards_and_harvest_audit_cache_invalidatio
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -15305,6 +15324,7 @@ async fn same_seq_session_idle_state_commit_does_not_overwrite_premarked_running
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -15346,6 +15366,7 @@ async fn same_seq_session_idle_state_commit_does_not_overwrite_premarked_running
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -15443,6 +15464,7 @@ async fn same_seq_session_idle_state_commit_does_not_overwrite_premarked_running
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -15855,6 +15877,7 @@ async fn create_workspace_validates_explicit_node_pds_and_commit_syncs_data_repo
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -16244,6 +16267,7 @@ async fn blocked_start_does_not_resurrect_unrelated_failed_items_and_bumps_versi
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -17716,6 +17740,7 @@ async fn queued_turns_hardening_covers_p0_p1_p2_invariants() {
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -17808,6 +17833,7 @@ async fn queued_turns_hardening_covers_p0_p1_p2_invariants() {
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -18213,6 +18239,7 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -18264,6 +18291,7 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -18320,6 +18348,7 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -18376,6 +18405,7 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -18432,6 +18462,7 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -18473,6 +18504,7 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -18526,6 +18558,7 @@ async fn v210_storage_manifest_pending_proposals_and_turn_changed_files() {
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -19455,6 +19488,7 @@ async fn skipping_or_completing_sole_on_demand_pty_keeps_hosted_workspace_idle()
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -19587,6 +19621,7 @@ async fn skipping_or_completing_sole_on_demand_pty_keeps_hosted_workspace_idle()
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -19626,6 +19661,7 @@ async fn skipping_or_completing_sole_on_demand_pty_keeps_hosted_workspace_idle()
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -19676,6 +19712,7 @@ async fn skipping_or_completing_sole_on_demand_pty_keeps_hosted_workspace_idle()
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -20476,6 +20513,7 @@ async fn prepare_and_revert_guard_autofix_restores_all_evidence_and_enforces_sta
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -21567,6 +21605,7 @@ async fn v212_remediation_invariants_cascade_eval_gate_and_events() {
                 data_repos_state: Vec::new(),
                 turn_telemetry: None,
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: Vec::new(),
             },
         )
         .await
@@ -22105,6 +22144,7 @@ async fn v212_atomic_eval_gate_fail_from_and_reactivate_revert_preserve_invarian
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -22385,6 +22425,7 @@ async fn heal_blocked_workspace_after_live_reactivate_restores_idle_or_awaiting_
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -22488,6 +22529,7 @@ async fn heal_blocked_workspace_after_live_reactivate_restores_idle_or_awaiting_
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -22611,6 +22653,7 @@ async fn heal_blocked_workspace_after_live_reactivate_restores_idle_or_awaiting_
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -22895,6 +22938,7 @@ async fn late_idle_suspend_state_commit_preserves_outcome_without_clobbering_or_
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -22967,6 +23011,7 @@ async fn late_idle_suspend_state_commit_preserves_outcome_without_clobbering_or_
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -23022,6 +23067,7 @@ async fn late_idle_suspend_state_commit_preserves_outcome_without_clobbering_or_
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -23076,6 +23122,7 @@ async fn late_idle_suspend_state_commit_preserves_outcome_without_clobbering_or_
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -23592,6 +23639,7 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
                 data_repos_state: Vec::new(),
                 turn_telemetry: None,
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: Vec::new(),
             },
         )
         .await
@@ -23634,6 +23682,7 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
                 data_repos_state: Vec::new(),
                 turn_telemetry: None,
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: Vec::new(),
             },
         )
         .await
@@ -23679,6 +23728,7 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
                 data_repos_state: Vec::new(),
                 turn_telemetry: None,
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: Vec::new(),
             },
         )
         .await
@@ -24211,9 +24261,12 @@ async fn governance_layer3_override_and_non_pds_parity_and_awaiting_human_clear_
                     timeout_secs: 120,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: Vec::new(),
                 }],
                 playbook_markdown: String::new(),
+                p0_invariants: Vec::new(),
             },
+            auto_attach_rules: None,
         })
         .await
         .unwrap();
@@ -24533,9 +24586,11 @@ async fn restore_workspace_process_data_store_rolls_back_governance_policy_revis
                     timeout_secs: 60,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: Vec::new(),
                 }],
                 ..Default::default()
             },
+            auto_attach_rules: None,
         })
         .await
         .unwrap();
@@ -25777,6 +25832,7 @@ async fn commit_authoritative_state_persists_normalized_purged_ephemeral_paths_a
                 data_repos_state: Vec::new(),
                 turn_telemetry: None,
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: Vec::new(),
             },
         )
         .await
@@ -25825,6 +25881,7 @@ async fn commit_authoritative_state_persists_normalized_purged_ephemeral_paths_a
                 data_repos_state: Vec::new(),
                 turn_telemetry: None,
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: Vec::new(),
             },
         )
         .await
@@ -25967,6 +26024,7 @@ async fn commit_authoritative_state_clears_single_repo_dirty_count_and_preserves
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -26011,6 +26069,7 @@ async fn commit_authoritative_state_clears_single_repo_dirty_count_and_preserves
             data_repos_state: Vec::new(),
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -26161,6 +26220,7 @@ async fn commit_authoritative_state_updates_multi_repo_dirty_warning_and_preserv
             }],
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -27265,6 +27325,7 @@ async fn late_task_outcome_finalizes_same_active_session_idle_item_and_heals_orp
                 data_repos_state: Vec::new(),
                 turn_telemetry: None,
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: Vec::new(),
             },
         )
         .await
@@ -27340,6 +27401,7 @@ async fn late_task_outcome_finalizes_same_active_session_idle_item_and_heals_orp
                 data_repos_state: Vec::new(),
                 turn_telemetry: None,
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: Vec::new(),
             },
         )
         .await
@@ -29145,6 +29207,7 @@ async fn v216_acknowledge_task_item_outcome_validation_and_audit_invalidation() 
                     turn_changed_files: vec![],
                     turn_telemetry: None,
                     diagnostic_snapshot: None,
+                    data_repo_export_snapshots: Vec::new(),
                 },
             )
             .await
@@ -29341,6 +29404,7 @@ async fn v216_acknowledge_task_item_outcome_validation_and_audit_invalidation() 
             turn_changed_files: vec![],
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -29412,6 +29476,7 @@ async fn v216_acknowledge_task_item_outcome_validation_and_audit_invalidation() 
             turn_changed_files: vec![],
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -29468,6 +29533,7 @@ async fn v216_acknowledge_task_item_outcome_validation_and_audit_invalidation() 
             turn_changed_files: vec![],
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -29507,6 +29573,7 @@ async fn v216_acknowledge_task_item_outcome_validation_and_audit_invalidation() 
             turn_changed_files: vec![],
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await
@@ -29680,6 +29747,7 @@ async fn v217_update_session_idle_item_provider_clears_stale_model_and_thought_l
             turn_changed_files: vec![],
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: Vec::new(),
         },
     )
     .await

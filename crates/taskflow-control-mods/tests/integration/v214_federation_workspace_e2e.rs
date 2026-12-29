@@ -460,6 +460,7 @@ async fn f1_hub_distribute_workspace_with_accompanied_assets_and_id_remap() {
                 charter_rules: vec!["Verify before shipping".into()],
                 ..Default::default()
             },
+            auto_attach_rules: None,
         })
         .await
         .unwrap();
@@ -479,6 +480,7 @@ async fn f1_hub_distribute_workspace_with_accompanied_assets_and_id_remap() {
                 content_markdown: "# Architecture\nFederated workspace".into(),
             }],
             origin_metadata: None,
+            auto_attach_rules: None,
         })
         .await
         .unwrap();

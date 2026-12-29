@@ -1549,3 +1549,79 @@ test('v2.21 Phase 1: context drawer shows QUOTA_ISOLATED read-only badge and ori
   assert.equal(domById.get('skp-origin-sync-mode').value, 'MANUAL');
   assert.equal(domById.get('skp-origin-resume-auto-sync').checked, false);
 });
+
+test('v2.21 Phase 2: ZERO_COPY_POINTER read-only badge and data_repo_exports round-trip', async () => {
+  const putExportCalls = [];
+  const { hooks, domById } = createSharingHarness({
+    getWorkspaceContextExport: async () => ({
+      enabled: true,
+      visibility: 'OWNER_GROUP',
+      allowed_consumer_workspace_ids: [],
+      export_globs: [],
+      exclude_globs: [],
+      data_repo_exports: [
+        { repo_id: 'api-repo', globs: ['openapi.yaml', 'docs/**/*.md'], exclude_globs: [] },
+      ],
+      include_delivery_summary: false,
+      summary_max_entries: 5,
+      export_revision: 1,
+      files_export_revision: 1,
+    }),
+    putWorkspaceContextExport: async (wsId, payload) => {
+      putExportCalls.push({ wsId, payload: plain(payload) });
+      return { policy: payload, revoked_consumer_workspace_ids: [], dispatched_count: 0, pending_sync_count: 0 };
+    },
+    getWorkspaceSharedContextBindings: async () => [],
+    discoverWorkspaceSharedContext: async () => ({ packs: [], workspace_exports: [] }),
+    getWorkspaceSharedContext: async () => ({ bindings: [], files: [] }),
+  });
+
+  // 1) Read-only context drawer shows ZERO_COPY_POINTER badge without buttons or inline handlers
+  hooks.state.wsSharedContextById = {
+    'WS-ZC': {
+      shared_context_digest: 'zc1234',
+      pending_sync: false,
+      bindings: [
+        {
+          alias: 'api',
+          source_label: 'ws:WS-API@d2',
+          version_mode: 'FOLLOW_LATEST',
+          authorized: true,
+          sync_health: 'OK',
+          materialization_mode: 'ZERO_COPY_POINTER',
+          pointer_mount_path: 'deps/api',
+        },
+      ],
+      files: [],
+    },
+  };
+  const drawerHtml = hooks.renderContextDrawerSharedContextReadOnlyHtml('WS-ZC');
+  assert.ok(drawerHtml.includes('零拷贝指针'));
+  assert.ok(drawerHtml.includes('$TASKFLOW_DATA_DIR/deps/api'));
+  assert.ok(!/<button\b/i.test(drawerHtml));
+  assert.ok(!/\son[a-z]+\s*=/i.test(drawerHtml));
+
+  // 2) data_repo_exports hydrates & submits cleanly
+  hooks.state.allWorkspaces = [
+    { workspace_id: 'WS-EXP', name: 'Export WS', owner_group: 'core' },
+  ];
+  hooks.openPatchWorkspaceModal('WS-EXP');
+  await flushAsync();
+  await flushAsync();
+  assert.equal(
+    domById.get('pw-sc-exp-data-repos').value,
+    'api-repo: openapi.yaml, docs/**/*.md'
+  );
+  domById.get('pw-sc-exp-data-repos').value = 'api-repo: openapi.yaml, proto/*.proto\nsdk: README.md';
+  await hooks.savePwContextExport();
+  assert.equal(putExportCalls.length, 1);
+  assert.deepEqual(putExportCalls[0].payload.data_repo_exports, [
+    { repo_id: 'api-repo', globs: ['openapi.yaml', 'proto/*.proto'], exclude_globs: [] },
+    { repo_id: 'sdk', globs: ['README.md'], exclude_globs: [] },
+  ]);
+
+  // 3) Static check: index.html includes gp-p0-invariants & pw-sc-exp-data-repos with zero inline handlers
+  assert.ok(indexHtmlRaw.includes('id="gp-p0-invariants"'));
+  assert.ok(indexHtmlRaw.includes('id="pw-sc-exp-data-repos"'));
+  assert.ok(appCodeRaw.includes("document.getElementById('gp-p0-invariants')"));
+});

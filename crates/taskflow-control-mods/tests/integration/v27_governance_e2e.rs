@@ -532,9 +532,12 @@ async fn v27_governance_profiles_crud_preview_modes_promote_and_409_protection()
                     timeout_secs: 30,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: vec![],
                 }],
                 playbook_markdown: "# QA Playbook\nAlways check results.".into(),
+                p0_invariants: vec![],
             },
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -638,6 +641,7 @@ async fn v27_governance_profiles_crud_preview_modes_promote_and_409_protection()
             },
             change_note: "add rev 2 rule".into(),
             auto_sync: true,
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -885,6 +889,7 @@ async fn v27_governance_profiles_crud_preview_modes_promote_and_409_protection()
             spec: created.spec.clone(),
             change_note: "edit disabled profile".into(),
             auto_sync: true,
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -1308,9 +1313,12 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     timeout_secs: 30,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: vec![],
                 }],
                 playbook_markdown: String::new(),
+                p0_invariants: vec![],
             },
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -1363,9 +1371,12 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     timeout_secs: 30,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: vec![],
                 }],
                 playbook_markdown: String::new(),
+                p0_invariants: vec![],
             },
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -1892,9 +1903,12 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     timeout_secs: 30,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: vec![],
                 }],
                 playbook_markdown: String::new(),
+                p0_invariants: vec![],
             },
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -2032,9 +2046,12 @@ async fn v27_host_env_preflight_on_binding_harvest_audit_and_guard_run() {
                     timeout_secs: 30,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: vec![],
                 }],
                 playbook_markdown: String::new(),
+                p0_invariants: vec![],
             },
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -2246,9 +2263,12 @@ async fn v27_host_env_preflight_on_binding_harvest_audit_and_guard_run() {
                     timeout_secs: 30,
                     platforms: vec![],
                     required_tools: vec!["cargo".into()],
+                    covers_rule_tags: vec![],
                 }],
                 playbook_markdown: String::new(),
+                p0_invariants: vec![],
             },
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -2572,9 +2592,12 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     timeout_secs: 30,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: vec![],
                 }],
                 playbook_markdown: String::new(),
+                p0_invariants: vec![],
             },
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -2620,9 +2643,12 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     timeout_secs: 30,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: vec![],
                 }],
                 playbook_markdown: String::new(),
+                p0_invariants: vec![],
             },
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -3111,9 +3137,12 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     timeout_secs: 30,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: vec![],
                 }],
                 playbook_markdown: String::new(),
+                p0_invariants: vec![],
             },
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -3220,9 +3249,12 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     timeout_secs: 30,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: vec![],
                 }],
                 playbook_markdown: String::new(),
+                p0_invariants: vec![],
             },
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -3312,9 +3344,12 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     timeout_secs: 30,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: vec![],
                 }],
                 playbook_markdown: String::new(),
+                p0_invariants: vec![],
             },
+            auto_attach_rules: None,
         })
         .send()
         .await
@@ -3716,6 +3751,7 @@ async fn v216_node_web_project_seed_and_all_skipped_guards_warn() {
                 turn_changed_files: vec![],
                 turn_telemetry: None,
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: vec![],
             },
         )
         .await

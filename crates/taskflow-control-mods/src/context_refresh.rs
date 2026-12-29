@@ -7644,8 +7644,11 @@ mod tests {
                 required_tools: vec![],
                 source_profile_id: "gov-core".into(),
                 source_profile_slug: "core".into(),
+                covers_rule_tags: Vec::new(),
             }],
             materializations: vec![],
+            guard_subsumed: Vec::new(),
+            p0_invariants: Vec::new(),
         };
         let (preview, budget) =
             render_anchor_preview_for_manifest(&ws, &manifest, Some(&gov), None);
@@ -7688,6 +7691,7 @@ mod tests {
                     required_tools: vec![],
                     source_profile_id: "gov-frontend-web".into(),
                     source_profile_slug: "frontend-web".into(),
+                    covers_rule_tags: Vec::new(),
                 },
                 taskflow_proto::EffectiveGuardRule {
                     rule_id: "node-build".into(),
@@ -7704,8 +7708,11 @@ mod tests {
                     required_tools: vec![],
                     source_profile_id: "gov-node-web-project".into(),
                     source_profile_slug: "node-web-project".into(),
+                    covers_rule_tags: Vec::new(),
                 },
             ],
+            guard_subsumed: Vec::new(),
+            p0_invariants: Vec::new(),
         };
         let it = TaskItem {
             item_id: "ITM-1".into(),
@@ -7805,6 +7812,7 @@ mod tests {
                     timeout_secs: 240,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: Vec::new(),
                 },
                 taskflow_proto::EffectiveGuardRule {
                     rule_id: "scoped-cargo".into(),
@@ -7821,6 +7829,7 @@ mod tests {
                     timeout_secs: 240,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: Vec::new(),
                 },
                 taskflow_proto::EffectiveGuardRule {
                     rule_id: "manifest-miss-rule".into(),
@@ -7837,8 +7846,11 @@ mod tests {
                     timeout_secs: 240,
                     platforms: vec![],
                     required_tools: vec![],
+                    covers_rule_tags: Vec::new(),
                 },
             ],
+            guard_subsumed: Vec::new(),
+            p0_invariants: Vec::new(),
         };
         let it = TaskItem {
             item_id: "ITM-MULTI".into(),
@@ -7950,6 +7962,7 @@ mod tests {
                     required_tools: vec![],
                     source_profile_id: "gov-rust-workspace".into(),
                     source_profile_slug: "rust-workspace".into(),
+                    covers_rule_tags: Vec::new(),
                 },
                 taskflow_proto::EffectiveGuardRule {
                     rule_id: "fe-syntax-and-tests".into(),
@@ -7966,6 +7979,7 @@ mod tests {
                     required_tools: vec![],
                     source_profile_id: "gov-frontend-web".into(),
                     source_profile_slug: "frontend-web".into(),
+                    covers_rule_tags: Vec::new(),
                 },
                 taskflow_proto::EffectiveGuardRule {
                     rule_id: "fe-csp-inline-scan".into(),
@@ -7982,6 +7996,7 @@ mod tests {
                     required_tools: vec![],
                     source_profile_id: "gov-frontend-web".into(),
                     source_profile_slug: "frontend-web".into(),
+                    covers_rule_tags: Vec::new(),
                 },
                 taskflow_proto::EffectiveGuardRule {
                     rule_id: "custom-web".into(),
@@ -7998,8 +8013,11 @@ mod tests {
                     required_tools: vec![],
                     source_profile_id: "gov-custom".into(),
                     source_profile_slug: "custom".into(),
+                    covers_rule_tags: Vec::new(),
                 },
             ],
+            guard_subsumed: Vec::new(),
+            p0_invariants: Vec::new(),
         };
         // Healthy repo with empty items => zero false positives!
         let empty_repos = HashMap::new();
@@ -8131,6 +8149,7 @@ mod tests {
                 required_tools: vec![],
                 source_profile_id: "gov-rust-workspace".into(),
                 source_profile_slug: "rust-workspace".into(),
+                covers_rule_tags: Vec::new(),
             });
         let pkg_diags = diagnose_governance_rules_deterministic(
             Some(&pkg_check_gov),
@@ -8257,7 +8276,10 @@ mod tests {
                 required_tools: vec![],
                 source_profile_id: "gov-go-web-makefile".into(),
                 source_profile_slug: "go-web-makefile".into(),
+                covers_rule_tags: Vec::new(),
             }],
+            guard_subsumed: Vec::new(),
+            p0_invariants: Vec::new(),
         };
 
         let diags = diagnose_governance_rules_deterministic(
@@ -8337,6 +8359,7 @@ mod tests {
                 required_tools: vec![],
                 source_profile_id: "gov-go-web-makefile".into(),
                 source_profile_slug: "go-web-makefile".into(),
+                covers_rule_tags: Vec::new(),
             });
         let diags_covered = diagnose_governance_rules_deterministic(
             Some(&gov_with_web),
@@ -8707,8 +8730,11 @@ mod tests {
                 required_tools: vec![],
                 source_profile_id: "gov-core".into(),
                 source_profile_slug: "core-engineering".into(),
+                covers_rule_tags: Vec::new(),
             }],
             materializations: vec![],
+            guard_subsumed: Vec::new(),
+            p0_invariants: Vec::new(),
         };
         let prompt =
             build_context_refresh_audit_prompt(&ws, Some(&gov), &[], &[], None, false, &[], 300);
@@ -9212,6 +9238,7 @@ mod tests {
                     required_tools: vec![],
                     source_profile_id: "gov-rust".into(),
                     source_profile_slug: "rust-workspace".into(),
+                    covers_rule_tags: Vec::new(),
                 },
                 taskflow_proto::EffectiveGuardRule {
                     rule_id: "heavy-median".into(),
@@ -9228,8 +9255,11 @@ mod tests {
                     required_tools: vec![],
                     source_profile_id: "gov-rust".into(),
                     source_profile_slug: "rust-workspace".into(),
+                    covers_rule_tags: Vec::new(),
                 },
             ],
+            guard_subsumed: Vec::new(),
+            p0_invariants: Vec::new(),
         };
         let mk_ev = |rule_id: &str, status: GuardRunStatus, duration_ms: u64| {
             taskflow_proto::GuardRunEvidence {
@@ -9326,6 +9356,7 @@ mod tests {
             required_tools: vec![],
             source_profile_id: "gov-rust".into(),
             source_profile_slug: "rust-workspace".into(),
+            covers_rule_tags: Vec::new(),
         };
         let current_fp = rule.spec_fingerprint();
         let gov = EffectiveGovernancePolicy {
@@ -9542,6 +9573,7 @@ mod tests {
                     required_tools: vec![],
                     source_profile_id: "gov-core".into(),
                     source_profile_slug: "workspace:core-engineering".into(),
+                    covers_rule_tags: Vec::new(),
                 },
                 taskflow_proto::EffectiveGuardRule {
                     rule_id: "go-unit-tests".into(),
@@ -9558,6 +9590,7 @@ mod tests {
                     required_tools: vec![],
                     source_profile_id: "gov-go".into(),
                     source_profile_slug: "go-web-makefile".into(),
+                    covers_rule_tags: Vec::new(),
                 },
                 taskflow_proto::EffectiveGuardRule {
                     rule_id: "rust-fmt".into(),
@@ -9574,8 +9607,11 @@ mod tests {
                     required_tools: vec![],
                     source_profile_id: "gov-rust".into(),
                     source_profile_slug: "rust-workspace".into(),
+                    covers_rule_tags: Vec::new(),
                 },
             ],
+            guard_subsumed: Vec::new(),
+            p0_invariants: Vec::new(),
         };
         let markers = HashSet::from(["go.mod".to_string(), "makefile".to_string()]);
         let marker_repos = HashMap::from([(
@@ -9842,6 +9878,7 @@ mod tests {
                     required_tools: vec![],
                     source_profile_id: "gov-fe".into(),
                     source_profile_slug: "frontend-web".into(),
+                    covers_rule_tags: Vec::new(),
                 },
                 taskflow_proto::EffectiveGuardRule {
                     rule_id: "web-pkg-check".into(),
@@ -9858,6 +9895,7 @@ mod tests {
                     required_tools: vec![],
                     source_profile_id: "gov-mixed".into(),
                     source_profile_slug: "go-web-makefile".into(),
+                    covers_rule_tags: Vec::new(),
                 },
                 taskflow_proto::EffectiveGuardRule {
                     rule_id: "go-unit-tests".into(),
@@ -9874,8 +9912,11 @@ mod tests {
                     required_tools: vec![],
                     source_profile_id: "gov-mixed".into(),
                     source_profile_slug: "go-web-makefile".into(),
+                    covers_rule_tags: Vec::new(),
                 },
             ],
+            guard_subsumed: Vec::new(),
+            p0_invariants: Vec::new(),
         };
         let writable_markers = HashSet::from(["go.mod".to_string()]);
         let readonly_mounts = HashSet::from(["taskflow-ref".to_string()]);
@@ -9930,6 +9971,7 @@ mod tests {
             timeout_secs: 60,
             platforms: plats.iter().map(|s| (*s).to_string()).collect(),
             required_tools: vec![],
+            covers_rule_tags: Vec::new(),
         };
         let disjoint = vec![
             mk("a-linux", Some("svc-a"), &["linux"]),
@@ -9964,6 +10006,8 @@ mod tests {
             review_policy: taskflow_proto::GovernanceReviewPolicy::default(),
             materializations: vec![],
             guard_rules: disjoint,
+            guard_subsumed: Vec::new(),
+            p0_invariants: Vec::new(),
         };
         let diags = diagnose_governance_rules_deterministic(
             Some(&gov),

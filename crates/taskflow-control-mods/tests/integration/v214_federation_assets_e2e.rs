@@ -944,6 +944,7 @@ async fn a4_hub_managed_readonly_409_protection_and_emergency_detach_restores_lo
             description: String::new(),
             enabled: true,
             spec: GovernanceProfileSpec::default(),
+            auto_attach_rules: None,
         })
         .await
         .unwrap();
@@ -963,6 +964,7 @@ async fn a4_hub_managed_readonly_409_protection_and_emergency_detach_restores_lo
                 content_markdown: "# Hello".into(),
             }],
             origin_metadata: None,
+            auto_attach_rules: None,
         })
         .await
         .unwrap();
@@ -1149,6 +1151,7 @@ async fn a5_hub_rotate_and_profile_upgrade_marks_pending_push_without_outbound_a
             description: String::new(),
             enabled: true,
             spec: GovernanceProfileSpec::default(),
+            auto_attach_rules: None,
         })
         .await
         .unwrap();
@@ -1230,6 +1233,7 @@ async fn a5_hub_rotate_and_profile_upgrade_marks_pending_push_without_outbound_a
                 spec: upgraded_spec,
                 change_note: "bump to v2".into(),
                 auto_sync: false,
+                auto_attach_rules: None,
             },
         )
         .await
@@ -1577,6 +1581,7 @@ async fn a8_knowledge_pack_cross_cluster_cleans_allowed_workspaces_and_origin_me
                 last_auto_sync_error: None,
                 auto_sync_paused: false,
             }),
+            auto_attach_rules: None,
         })
         .await
         .unwrap();
@@ -1683,6 +1688,7 @@ async fn a9_member_full_local_autonomy_when_hub_offline_or_channel_closed() {
                 content_markdown: "Always autonomous".into(),
             }],
             origin_metadata: None,
+            auto_attach_rules: None,
         })
         .await
         .unwrap();

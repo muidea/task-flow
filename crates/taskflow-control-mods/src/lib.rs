@@ -2,6 +2,7 @@
 
 pub mod agent_transport;
 pub mod agent_tunnel;
+pub mod auto_attach;
 pub mod auto_scheduler;
 pub mod builtin_git;
 pub mod context_refresh;

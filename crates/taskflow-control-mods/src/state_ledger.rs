@@ -5346,6 +5346,13 @@ async fn build_activate_workspace_request(
             metadata_version: ws.metadata_version,
             governance_policy_revision: effective_gov_rev,
             effective_governance_policy,
+            data_repo_exports: lease
+                .get_workspace_context_export_if_enabled(&ws.workspace_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|p| p.data_repo_exports)
+                .unwrap_or_default(),
         },
         scoped_git_token: effective_scoped_tok,
         resolved_resources,
@@ -7531,7 +7538,10 @@ mod tests {
                 timeout_secs: 180,
                 platforms: Vec::new(),
                 required_tools: vec!["node".into()],
+                covers_rule_tags: Vec::new(),
             }],
+            guard_subsumed: Vec::new(),
+            p0_invariants: Vec::new(),
         };
         let runs = vec![
             mk_guard_run(
@@ -7609,6 +7619,7 @@ mod tests {
                     timeout_secs: 60,
                     platforms: Vec::new(),
                     required_tools: Vec::new(),
+                    covers_rule_tags: Vec::new(),
                 },
                 EffectiveGuardRule {
                     rule_id: "downgraded-rule".into(),
@@ -7625,6 +7636,7 @@ mod tests {
                     timeout_secs: 60,
                     platforms: Vec::new(),
                     required_tools: Vec::new(),
+                    covers_rule_tags: Vec::new(),
                 },
                 EffectiveGuardRule {
                     rule_id: "missing-tool-rule".into(),
@@ -7641,9 +7653,12 @@ mod tests {
                     timeout_secs: 60,
                     platforms: Vec::new(),
                     required_tools: Vec::new(),
+                    covers_rule_tags: Vec::new(),
                 },
             ],
             materializations: Vec::new(),
+            guard_subsumed: Vec::new(),
+            p0_invariants: Vec::new(),
         };
 
         let runs = vec![

@@ -8019,6 +8019,7 @@ mod tests {
                         required_tools: vec![],
                         source_profile_id: "p1".into(),
                         source_profile_slug: "core".into(),
+                        covers_rule_tags: Vec::new(),
                     },
                     taskflow_proto::EffectiveGuardRule {
                         rule_id: "dup-cmd".into(),
@@ -8035,8 +8036,11 @@ mod tests {
                         required_tools: vec![],
                         source_profile_id: "p2".into(),
                         source_profile_slug: "go".into(),
+                        covers_rule_tags: Vec::new(),
                     },
                 ],
+                guard_subsumed: Vec::new(),
+                p0_invariants: Vec::new(),
             },
         )]);
         let mut anomalies = AnomalyWindowSnapshot::default();
@@ -8218,6 +8222,7 @@ mod tests {
                 timeout_secs: 60,
                 platforms: plats.iter().map(|s| (*s).to_string()).collect(),
                 required_tools: vec![],
+                covers_rule_tags: Vec::new(),
             };
         let gov_disjoint = BTreeMap::from([(
             "WS-TTL".to_string(),
@@ -8237,6 +8242,8 @@ mod tests {
                     mk_rule("svc-b", Some("svc-b"), &["linux"]),
                     mk_rule("svc-a-win", Some("svc-a"), &["windows"]),
                 ],
+                guard_subsumed: Vec::new(),
+                p0_invariants: Vec::new(),
             },
         )]);
         let out = run_stage1_engine(&Stage1Input {

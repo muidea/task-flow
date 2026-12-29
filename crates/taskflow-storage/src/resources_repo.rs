@@ -6261,6 +6261,7 @@ mod tests {
                     },
                     ..Default::default()
                 },
+                auto_attach_rules: None,
             })
             .await
             .unwrap();
@@ -6351,6 +6352,7 @@ mod tests {
                     },
                     ..Default::default()
                 },
+                auto_attach_rules: None,
             })
             .await
             .unwrap();
@@ -6414,6 +6416,7 @@ mod tests {
                 change_note: "remove ep from latest".into(),
                 spec: taskflow_proto::GovernanceProfileSpec::default(),
                 auto_sync: true,
+                auto_attach_rules: None,
             },
         )
         .await

@@ -5,18 +5,20 @@ use std::{
     sync::Arc,
 };
 use taskflow_proto::{
-    ApiErrorBody, MAX_KNOWLEDGE_PACK_TOTAL_BYTES, MAX_SHARED_DOC_BYTES,
-    MAX_WORKSPACE_SHARED_TOTAL_BYTES, NodeAdminStatus, NodeHealthStatus, OriginSyncMode,
-    PER_BINDING_MAX_BYTES, ResolvedSharedContextFile, ResolvedSharedContextFileSummary,
-    ResolvedSharedContextPayload, SHARED_SUMMARY_FILENAME, SharedBindingSyncHealth,
-    SharedContextAnchorEntry, SharedContextBindingSource, SharedContextBindingStatus,
-    SharedKnowledgeEntryInput, SharedVersionMode, SyncWorkspaceSharedContextRequest,
+    ApiErrorBody, CONTRACT_POINTER_MAX_JSON_BYTES, ContractPointerEntry, ContractPointerFileRef,
+    DataRepoExportSnapshot, DataRepoSyncPolicy, DataStoreLayoutMode,
+    MAX_KNOWLEDGE_PACK_TOTAL_BYTES, MAX_SHARED_DOC_BYTES, MAX_WORKSPACE_SHARED_TOTAL_BYTES,
+    NodeAdminStatus, NodeHealthStatus, OriginSyncMode, PER_BINDING_MAX_BYTES,
+    ResolvedSharedContextFile, ResolvedSharedContextFileSummary, ResolvedSharedContextPayload,
+    SHARED_SUMMARY_FILENAME, SharedBindingSyncHealth, SharedContextAnchorEntry,
+    SharedContextBindingSource, SharedContextBindingStatus, SharedKnowledgeEntryInput,
+    SharedMaterializationMode, SharedVersionMode, SyncWorkspaceSharedContextRequest,
     SyncWorkspaceSharedContextResponse, TaskFlowError, TaskFlowResult, TaskItemStatus,
     UpdateSharedKnowledgePackRequest, Workspace, WorkspaceContextExportPolicy,
     WorkspaceSharedContextBindingInput, WorkspaceStatus, compute_sha256_hex,
     compute_shared_context_bundle_digest, is_export_visible_to_workspace,
     is_exportable_workspace_path, is_pack_visible_to_workspace, matches_export_policy_path,
-    validate_shared_text_bytes,
+    normalize_git_repo_url_for_topology, validate_shared_text_bytes,
 };
 use taskflow_storage::TaskFlowRepo;
 use tokio::{sync::Semaphore, task::JoinSet};
@@ -146,6 +148,7 @@ fn short_sha(sha: &str) -> &str {
 fn render_shared_index_markdown(
     statuses: &[SharedContextBindingStatus],
     notices: &BTreeMap<String, String>,
+    contract_pointers: &[ContractPointerEntry],
 ) -> String {
     if statuses.is_empty() {
         return String::new();
@@ -172,13 +175,50 @@ fn render_shared_index_markdown(
             out.push('\n');
             continue;
         }
-        out.push_str(&format!("## `{}` (`{}`)\n", st.alias, st.source_label));
+        let header_suffix = if st.materialization_mode == SharedMaterializationMode::ZeroCopyPointer
+        {
+            " — ZERO_COPY_POINTER"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "## `{}` (`{}`){header_suffix}\n",
+            st.alias, st.source_label
+        ));
         if let Some(note) = notices.get(&st.alias)
             && !note.trim().is_empty()
         {
             out.push_str(&format!("- Notice: {}\n", note.trim()));
         }
-        if st.files.is_empty() {
+        let ptrs: Vec<&ContractPointerEntry> = contract_pointers
+            .iter()
+            .filter(|cp| cp.alias == st.alias)
+            .collect();
+        for cp in &ptrs {
+            let sha_part = cp
+                .commit_sha
+                .as_deref()
+                .map(|s| format!("@{}", short_sha(s)))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- ZERO_COPY_POINTER -> `$TASKFLOW_DATA_DIR/{}` ({}{sha_part})\n",
+                cp.consumer_mount_path, cp.source_repo_id
+            ));
+            for f in &cp.files {
+                let sha_short = &f.sha256[..f.sha256.len().min(12)];
+                out.push_str(&format!(
+                    "  - `{}` ({} bytes, {} lines, sha256:{sha_short})\n",
+                    f.rel_path, f.size_bytes, f.line_count
+                ));
+            }
+            for ov in &cp.oversized_paths {
+                out.push_str(&format!(
+                    "  - Warning: EXPORT_FILE_EXCEEDS_LIMIT: `{ov}` (read directly from `$TASKFLOW_DATA_DIR/{}`)\n",
+                    cp.consumer_mount_path
+                ));
+            }
+        }
+        if st.files.is_empty() && ptrs.is_empty() {
             out.push_str("- _(no files materialized)_\n");
         } else {
             for f in &st.files {
@@ -187,6 +227,11 @@ fn render_shared_index_markdown(
                     "- `{}` ({} bytes, sha256:{sha_short})\n",
                     f.rel_path, f.size_bytes
                 ));
+            }
+        }
+        for w in &st.warnings {
+            if w.contains("EXPORT_FILE_EXCEEDS_LIMIT") {
+                out.push_str(&format!("- Warning: {w}\n"));
             }
         }
         out.push('\n');
@@ -253,7 +298,32 @@ pub async fn resolve_workspace_shared_context_with_options(
     }
 
     let mut files: Vec<ResolvedSharedContextFile> = Vec::new();
+    let mut contract_pointers: Vec<ContractPointerEntry> = Vec::new();
     let mut binding_statuses: Vec<SharedContextBindingStatus> = Vec::new();
+    let consumer_ro_repos: BTreeMap<String, (String, String)> = {
+        let mut m = BTreeMap::new();
+        if let Some(ref pds) = consumer_ws.process_data_store
+            && pds.enabled
+        {
+            if pds.layout_mode == DataStoreLayoutMode::SingleRoot && pds.repos.is_empty() {
+                if pds.sync_policy == DataRepoSyncPolicy::ReadOnlyPull
+                    && let Some(norm) = normalize_git_repo_url_for_topology(&pds.git_repo_url)
+                {
+                    m.insert(norm, ("default".to_string(), ".".to_string()));
+                }
+            } else {
+                for r in &pds.repos {
+                    if r.enabled
+                        && r.sync_policy == DataRepoSyncPolicy::ReadOnlyPull
+                        && let Some(norm) = normalize_git_repo_url_for_topology(&r.git_repo_url)
+                    {
+                        m.insert(norm, (r.repo_id.clone(), r.effective_mount_path()));
+                    }
+                }
+            }
+        }
+        m
+    };
     let mut anchor_hints: Vec<String> = Vec::new();
     let mut anchor_entries: Vec<SharedContextAnchorEntry> = Vec::new();
     let mut upstream_updates: Vec<String> = Vec::new();
@@ -312,6 +382,8 @@ pub async fn resolve_workspace_shared_context_with_options(
                         last_hit_at: None,
                         sync_health: SharedBindingSyncHealth::Missing,
                         quota_detail: None,
+                        materialization_mode: SharedMaterializationMode::default(),
+                        pointer_mount_path: None,
                     });
                     continue;
                 };
@@ -349,6 +421,8 @@ pub async fn resolve_workspace_shared_context_with_options(
                         last_hit_at: None,
                         sync_health: SharedBindingSyncHealth::Unauthorized,
                         quota_detail: None,
+                        materialization_mode: SharedMaterializationMode::default(),
+                        pointer_mount_path: None,
                     });
                     continue;
                 }
@@ -472,6 +546,12 @@ pub async fn resolve_workspace_shared_context_with_options(
                     upstream_newer_available: newer,
                     sync_health,
                     sync_warning,
+                    materialization_mode: if sync_health == SharedBindingSyncHealth::QuotaIsolated {
+                        SharedMaterializationMode::QuotaIsolated
+                    } else {
+                        SharedMaterializationMode::Projected
+                    },
+                    pointer_mount_path: None,
                 });
                 binding_statuses.push(SharedContextBindingStatus {
                     binding_id,
@@ -493,6 +573,12 @@ pub async fn resolve_workspace_shared_context_with_options(
                     last_hit_at: None,
                     sync_health,
                     quota_detail,
+                    materialization_mode: if sync_health == SharedBindingSyncHealth::QuotaIsolated {
+                        SharedMaterializationMode::QuotaIsolated
+                    } else {
+                        SharedMaterializationMode::Projected
+                    },
+                    pointer_mount_path: None,
                 });
             }
             SharedContextBindingSource::WorkspaceExport {
@@ -533,6 +619,8 @@ pub async fn resolve_workspace_shared_context_with_options(
                         last_hit_at: None,
                         sync_health: SharedBindingSyncHealth::Missing,
                         quota_detail: None,
+                        materialization_mode: SharedMaterializationMode::default(),
+                        pointer_mount_path: None,
                     });
                     continue;
                 };
@@ -576,6 +664,8 @@ pub async fn resolve_workspace_shared_context_with_options(
                         last_hit_at: None,
                         sync_health: SharedBindingSyncHealth::Unauthorized,
                         quota_detail: None,
+                        materialization_mode: SharedMaterializationMode::default(),
+                        pointer_mount_path: None,
                     });
                     continue;
                 }
@@ -605,13 +695,27 @@ pub async fn resolve_workspace_shared_context_with_options(
                 }
 
                 let summary_effective = policy.include_delivery_summary && include_delivery_summary;
+                let data_rev_suffix = if !policy.data_export_snapshots.is_empty()
+                    && policy.data_export_revision > 0
+                {
+                    format!("+d{}", policy.data_export_revision)
+                } else {
+                    String::new()
+                };
                 let source_label = match version_mode {
                     SharedVersionMode::PinnedCommit => match resolved_commit.as_deref() {
-                        Some(sha) => format!("ws:{}@{}", source_ws.workspace_id, short_sha(sha)),
-                        None => format!("ws:{}@none", source_ws.workspace_id),
+                        Some(sha) => format!(
+                            "ws:{}@{}{data_rev_suffix}",
+                            source_ws.workspace_id,
+                            short_sha(sha)
+                        ),
+                        None => format!("ws:{}@none{data_rev_suffix}", source_ws.workspace_id),
                     },
                     _ if summary_effective => {
-                        format!("ws:{}@e{}", source_ws.workspace_id, policy.export_revision)
+                        format!(
+                            "ws:{}@e{}{data_rev_suffix}",
+                            source_ws.workspace_id, policy.export_revision
+                        )
                     }
                     _ => {
                         let frev = if policy.files_export_revision > 0 {
@@ -619,7 +723,7 @@ pub async fn resolve_workspace_shared_context_with_options(
                         } else {
                             policy.export_revision
                         };
-                        format!("ws:{}@f{frev}", source_ws.workspace_id)
+                        format!("ws:{}@f{frev}{data_rev_suffix}", source_ws.workspace_id)
                     }
                 };
                 let source_secrets =
@@ -671,11 +775,12 @@ pub async fn resolve_workspace_shared_context_with_options(
                                     }
                                     if blob.size_bytes > MAX_SHARED_DOC_BYTES as u64 {
                                         let msg = format!(
-                                            "binding '{}': skipped '{}' ({} bytes > {MAX_SHARED_DOC_BYTES})",
+                                            "EXPORT_FILE_EXCEEDS_LIMIT: binding '{}': skipped '{}' ({} bytes > {MAX_SHARED_DOC_BYTES})",
                                             inp.alias, blob.path, blob.size_bytes
                                         );
                                         b_warns.push(msg.clone());
-                                        warnings.push(msg);
+                                        warnings.push(msg.clone());
+                                        sync_warnings.push(msg);
                                         continue;
                                     }
                                     match git
@@ -805,6 +910,120 @@ pub async fn resolve_workspace_shared_context_with_options(
                     }
                 }
 
+                // Resolve Track 2 declarative `$DATA` repository contract exports.
+                let mut binding_mat_mode = SharedMaterializationMode::Projected;
+                let mut binding_pointer_mount: Option<String> = None;
+                for snap in &policy.data_export_snapshots {
+                    let matched_ro = normalize_git_repo_url_for_topology(&snap.git_repo_url)
+                        .and_then(|norm| consumer_ro_repos.get(&norm));
+                    if let Some((consumer_repo_id, consumer_mount_path)) = matched_ro {
+                        binding_mat_mode = SharedMaterializationMode::ZeroCopyPointer;
+                        binding_pointer_mount = Some(consumer_mount_path.clone());
+                        let mut cp_files: Vec<ContractPointerFileRef> = snap
+                            .files
+                            .iter()
+                            .filter(|f| !f.exceeds_limit)
+                            .map(|f| ContractPointerFileRef {
+                                rel_path: f.rel_path.clone(),
+                                sha256: f.sha256.clone(),
+                                size_bytes: f.size_bytes,
+                                line_count: f.line_count,
+                                headings: f.headings.clone(),
+                            })
+                            .collect();
+                        let mut cp = ContractPointerEntry {
+                            alias: inp.alias.clone(),
+                            source_workspace_id: source_ws.workspace_id.clone(),
+                            source_repo_id: snap.repo_id.clone(),
+                            consumer_repo_id: consumer_repo_id.clone(),
+                            consumer_mount_path: consumer_mount_path.clone(),
+                            commit_sha: snap.commit_sha.clone(),
+                            files: cp_files.clone(),
+                            oversized_paths: snap.oversized_paths.clone(),
+                        };
+                        if serde_json::to_vec(&cp).map(|b| b.len()).unwrap_or(0)
+                            > CONTRACT_POINTER_MAX_JSON_BYTES
+                        {
+                            for cf in &mut cp_files {
+                                cf.headings.clear();
+                            }
+                            cp.files = cp_files;
+                        }
+                        for cf in cp.files.iter().take(2) {
+                            if !key_rel_paths.iter().any(|p| p == &cf.rel_path) {
+                                key_rel_paths.push(cf.rel_path.clone());
+                            }
+                        }
+                        contract_pointers.push(cp);
+                        for ov in &snap.oversized_paths {
+                            let msg = format!(
+                                "EXPORT_FILE_EXCEEDS_LIMIT: {}/{} exceeds {MAX_SHARED_DOC_BYTES} bytes (read via ZERO_COPY_POINTER at $TASKFLOW_DATA_DIR/{})",
+                                snap.repo_id, ov, consumer_mount_path
+                            );
+                            b_warns.push(msg.clone());
+                            warnings.push(msg.clone());
+                            sync_warnings.push(msg);
+                        }
+                    } else {
+                        let mut warned_ov = BTreeSet::new();
+                        for f in &snap.files {
+                            if f.exceeds_limit {
+                                warned_ov.insert(f.rel_path.clone());
+                                let msg = format!(
+                                    "EXPORT_FILE_EXCEEDS_LIMIT: {}/{} ({} > {MAX_SHARED_DOC_BYTES} bytes); split document or mount repo read-only for ZERO_COPY_POINTER",
+                                    snap.repo_id, f.rel_path, f.size_bytes
+                                );
+                                b_warns.push(msg.clone());
+                                warnings.push(msg.clone());
+                                sync_warnings.push(msg);
+                                continue;
+                            }
+                            let Some(ref raw_text) = f.content else {
+                                continue;
+                            };
+                            let (scrubbed, hits) = scrub_shared_text(raw_text, &source_secrets);
+                            b_redactions += hits;
+                            total_redaction_hits += hits;
+                            let rel_path = format!(
+                                "workspaces/{}/data/{}/{}",
+                                inp.alias, snap.repo_id, f.rel_path
+                            );
+                            if !seen_rel_paths.insert(rel_path.to_ascii_lowercase()) {
+                                conflicts.push(format!("duplicate materialized path '{rel_path}'"));
+                                continue;
+                            }
+                            let size_bytes = scrubbed.len() as u64;
+                            let sha256 = compute_sha256_hex(scrubbed.as_bytes());
+                            b_bytes = b_bytes.saturating_add(size_bytes);
+                            key_rel_paths.push(rel_path.clone());
+                            b_files.push(ResolvedSharedContextFileSummary {
+                                rel_path: rel_path.clone(),
+                                source_label: source_label.clone(),
+                                sha256: sha256.clone(),
+                                size_bytes,
+                            });
+                            b_resolved_files.push(ResolvedSharedContextFile {
+                                rel_path,
+                                source_label: source_label.clone(),
+                                sha256,
+                                size_bytes,
+                                content: scrubbed,
+                            });
+                        }
+                        for ov in &snap.oversized_paths {
+                            if warned_ov.insert(ov.clone()) {
+                                let msg = format!(
+                                    "EXPORT_FILE_EXCEEDS_LIMIT: {}/{} (> {MAX_SHARED_DOC_BYTES} bytes); split document or mount repo read-only for ZERO_COPY_POINTER",
+                                    snap.repo_id, ov
+                                );
+                                b_warns.push(msg.clone());
+                                warnings.push(msg.clone());
+                                sync_warnings.push(msg);
+                            }
+                        }
+                    }
+                }
+
                 raw_unisolated_bytes = raw_unisolated_bytes.saturating_add(b_bytes);
                 let exceeds_per_binding = b_bytes > PER_BINDING_MAX_BYTES as u64;
                 let exceeds_total = accepted_files_bytes
@@ -869,6 +1088,12 @@ pub async fn resolve_workspace_shared_context_with_options(
                     upstream_newer_available: newer,
                     sync_health,
                     sync_warning,
+                    materialization_mode: if sync_health == SharedBindingSyncHealth::QuotaIsolated {
+                        SharedMaterializationMode::QuotaIsolated
+                    } else {
+                        binding_mat_mode
+                    },
+                    pointer_mount_path: binding_pointer_mount.clone(),
                 });
                 binding_statuses.push(SharedContextBindingStatus {
                     binding_id,
@@ -890,13 +1115,20 @@ pub async fn resolve_workspace_shared_context_with_options(
                     last_hit_at: None,
                     sync_health,
                     quota_detail,
+                    materialization_mode: if sync_health == SharedBindingSyncHealth::QuotaIsolated {
+                        SharedMaterializationMode::QuotaIsolated
+                    } else {
+                        binding_mat_mode
+                    },
+                    pointer_mount_path: binding_pointer_mount,
                 });
             }
         }
     }
 
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    let index_markdown = render_shared_index_markdown(&binding_statuses, &notices);
+    let index_markdown =
+        render_shared_index_markdown(&binding_statuses, &notices, &contract_pointers);
     let total_bytes: u64 = files.iter().fold(index_markdown.len() as u64, |acc, f| {
         acc.saturating_add(f.size_bytes)
     });
@@ -914,6 +1146,7 @@ pub async fn resolve_workspace_shared_context_with_options(
         anchor_entries,
         upstream_updates,
         sync_warnings,
+        contract_pointers,
     };
     Ok(ResolvedSharedContextEvaluation {
         payload,
@@ -1786,6 +2019,77 @@ async fn auto_sync_origin_knowledge_packs_on_commit_with_git(
     }
 }
 
+/// Ingests declarative `$DATA` repository export snapshots reported by Agent on checkpoint.
+/// Fail-Closed redaction: any file whose text hits secrets drops `content = None` so raw secrets
+/// are never persisted or projected to unmounted consumers.
+pub async fn ingest_workspace_data_repo_export_snapshots(
+    repo: &TaskFlowRepo,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    transport: &AgentTransport,
+    upstream_ws_id: &str,
+    mut snapshots: Vec<DataRepoExportSnapshot>,
+) {
+    if snapshots.is_empty() {
+        return;
+    }
+    let secrets = collect_workspace_redaction_secrets(repo, upstream_ws_id).await;
+    snapshots.sort_by(|a, b| a.repo_id.cmp(&b.repo_id));
+    let mut agg_buf = String::new();
+    for snap in &mut snapshots {
+        agg_buf.push_str(&format!("{}:{}\n", snap.repo_id, snap.content_digest));
+        for f in &mut snap.files {
+            if let Some(raw) = f.content.take() {
+                let (scrubbed, hits) = scrub_shared_text(&raw, &secrets);
+                if hits > 0 {
+                    tracing::warn!(
+                        workspace_id = %upstream_ws_id,
+                        repo_id = %snap.repo_id,
+                        rel_path = %f.rel_path,
+                        hits,
+                        "Fail-Closed: dropped $DATA export file content due to secret redaction hit"
+                    );
+                } else {
+                    f.content = Some(scrubbed);
+                }
+            }
+            agg_buf.push_str(&format!(
+                "{}|{}|{}|{}|{}\n",
+                f.rel_path,
+                f.sha256,
+                f.size_bytes,
+                f.exceeds_limit,
+                f.content.is_some()
+            ));
+        }
+    }
+    let aggregate_digest = compute_sha256_hex(agg_buf.as_bytes());
+    match repo
+        .record_workspace_data_export_snapshots(upstream_ws_id, &snapshots, &aggregate_digest)
+        .await
+    {
+        Ok(Some((data_rev, consumers))) if !consumers.is_empty() => {
+            tracing::info!(
+                workspace_id = %upstream_ws_id,
+                data_export_revision = data_rev,
+                consumers = consumers.len(),
+                "ingested $DATA export snapshots; fanning out to consumers"
+            );
+            let _ = Box::pin(recompute_and_propagate_shared_context_updates(
+                repo, git_handle, transport, &consumers,
+            ))
+            .await;
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %upstream_ws_id,
+                error = %err,
+                "failed recording $DATA export snapshots"
+            );
+        }
+    }
+}
+
 /// Called after an upstream workspace commits files/state. First runs `AUTO_ON_COMMIT` origin
 /// knowledge pack refreshes unconditionally, then computes decoupled Track 2 export digests:
 /// skips revision bump entirely when unexported files changed; when only the delivery summary
@@ -1944,6 +2248,7 @@ mod tests {
                     exclude_globs: vec![],
                     include_delivery_summary: false,
                     summary_max_entries: 5,
+                    data_repo_exports: Vec::new(),
                 },
             )
             .await
@@ -2019,6 +2324,7 @@ mod tests {
                     exclude_globs: vec![],
                     include_delivery_summary: true,
                     summary_max_entries: 5,
+                    data_repo_exports: Vec::new(),
                 },
             )
             .await
@@ -2929,6 +3235,7 @@ mod tests {
                     last_auto_sync_error: None,
                     auto_sync_paused: false,
                 }),
+                auto_attach_rules: None,
             })
             .await
             .unwrap();
@@ -3038,6 +3345,204 @@ mod tests {
             meta.last_auto_sync_error
                 .as_deref()
                 .is_some_and(|e| e.contains("secret redaction hit"))
+        );
+    }
+
+    #[tokio::test]
+    async fn data_repo_export_zero_copy_pointer_projected_fallback_and_secret_fail_closed() {
+        use taskflow_proto::{
+            DataRepoConfig, DataStoreLayoutMode, ProcessDataStoreConfig,
+            UpdateWorkspaceContextExportRequest, WorkspaceExportVisibility,
+        };
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let transport = AgentTransport::disconnected(String::new());
+        let mk_req = |id: &str, pds: Option<ProcessDataStoreConfig>| CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: Some(id.into()),
+            name: id.into(),
+            work_dir: None,
+            owner_group: "core".into(),
+            common_goal: "test".into(),
+            retention_policy: Default::default(),
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: Default::default(),
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            process_data_store: pds,
+            seed_files: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            auto_review_override: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            resource_bindings: vec![],
+        };
+        let ro_pds = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: DataStoreLayoutMode::MultiSubdir,
+            repos: vec![DataRepoConfig {
+                repo_id: "ro-api".into(),
+                mount_path: "deps/api".into(),
+                git_repo_url: "git@github.com:MuIdea/api.git".into(),
+                sync_policy: DataRepoSyncPolicy::ReadOnlyPull,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        repo.create_workspace(mk_req("WS-DATA-UP", None), None)
+            .await
+            .unwrap();
+        let (ws_ro, _) = repo
+            .create_workspace(mk_req("WS-DATA-RO", Some(ro_pds)), None)
+            .await
+            .unwrap();
+        let (ws_unmounted, _) = repo
+            .create_workspace(mk_req("WS-DATA-PROJ", None), None)
+            .await
+            .unwrap();
+
+        repo.upsert_workspace_context_export(
+            "WS-DATA-UP",
+            UpdateWorkspaceContextExportRequest {
+                enabled: true,
+                visibility: WorkspaceExportVisibility::OwnerGroup,
+                data_repo_exports: vec![taskflow_proto::DataRepoExportRule {
+                    repo_id: "api-repo".into(),
+                    globs: vec!["docs/**".into()],
+                    exclude_globs: vec![],
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        for cid in ["WS-DATA-RO", "WS-DATA-PROJ"] {
+            repo.replace_workspace_shared_context_bindings(
+                cid,
+                &[WorkspaceSharedContextBindingInput {
+                    alias: "api".into(),
+                    source: SharedContextBindingSource::WorkspaceExport {
+                        source_workspace_id: "WS-DATA-UP".into(),
+                        version_mode: SharedVersionMode::FollowLatest,
+                        pinned_commit_sha: None,
+                        selected_paths: vec![],
+                        include_delivery_summary: false,
+                    },
+                    match_keywords: vec![],
+                    sort_order: 0,
+                    read_only_notice: None,
+                }],
+            )
+            .await
+            .unwrap();
+        }
+
+        let leak = repo.derive_orchestrator_token("WS-DATA-UP");
+        let snaps = vec![DataRepoExportSnapshot {
+            repo_id: "api-repo".into(),
+            git_repo_url: "https://github.com/muidea/api.git".into(),
+            commit_sha: Some("1".repeat(40)),
+            content_digest: "dig-api-1".into(),
+            files: vec![
+                taskflow_proto::DataRepoExportedFileMeta {
+                    repo_id: "api-repo".into(),
+                    rel_path: "docs/spec.md".into(),
+                    sha256: compute_sha256_hex(b"# Spec\nv1"),
+                    size_bytes: 9,
+                    line_count: 2,
+                    exceeds_limit: false,
+                    headings: vec![],
+                    content: Some("# Spec\nv1".into()),
+                },
+                taskflow_proto::DataRepoExportedFileMeta {
+                    repo_id: "api-repo".into(),
+                    rel_path: "docs/secret.md".into(),
+                    sha256: compute_sha256_hex(b"secret"),
+                    size_bytes: 20,
+                    line_count: 1,
+                    exceeds_limit: false,
+                    headings: vec![],
+                    content: Some(format!("token={leak}")),
+                },
+                taskflow_proto::DataRepoExportedFileMeta {
+                    repo_id: "api-repo".into(),
+                    rel_path: "docs/huge.md".into(),
+                    sha256: String::new(),
+                    size_bytes: (MAX_SHARED_DOC_BYTES + 10) as u64,
+                    line_count: 0,
+                    exceeds_limit: true,
+                    headings: vec![],
+                    content: None,
+                },
+            ],
+            oversized_paths: vec!["docs/huge.md".into()],
+        }];
+        ingest_workspace_data_repo_export_snapshots(&repo, None, &transport, "WS-DATA-UP", snaps)
+            .await;
+
+        let stored_pol = repo
+            .get_workspace_context_export("WS-DATA-UP")
+            .await
+            .unwrap();
+        let stored_secret = stored_pol.data_export_snapshots[0]
+            .files
+            .iter()
+            .find(|f| f.rel_path == "docs/secret.md")
+            .unwrap();
+        assert!(stored_secret.content.is_none());
+
+        let eval_ro = resolve_workspace_shared_context(&repo, None, &ws_ro, None)
+            .await
+            .unwrap();
+        assert!(eval_ro.payload.files.is_empty());
+        assert_eq!(eval_ro.payload.contract_pointers.len(), 1);
+        assert_eq!(
+            eval_ro.binding_statuses[0].materialization_mode,
+            SharedMaterializationMode::ZeroCopyPointer
+        );
+        assert_eq!(
+            eval_ro.binding_statuses[0].pointer_mount_path.as_deref(),
+            Some("deps/api")
+        );
+        assert!(
+            eval_ro
+                .payload
+                .index_markdown
+                .contains("ZERO_COPY_POINTER -> `$TASKFLOW_DATA_DIR/deps/api`")
+        );
+        assert!(
+            serde_json::to_vec(&eval_ro.payload.contract_pointers[0])
+                .unwrap()
+                .len()
+                <= CONTRACT_POINTER_MAX_JSON_BYTES
+        );
+
+        let eval_proj = resolve_workspace_shared_context(&repo, None, &ws_unmounted, None)
+            .await
+            .unwrap();
+        assert_eq!(eval_proj.payload.contract_pointers.len(), 0);
+        assert_eq!(eval_proj.payload.files.len(), 1);
+        assert!(
+            eval_proj.payload.files[0]
+                .rel_path
+                .ends_with("workspaces/api/data/api-repo/docs/spec.md")
+        );
+        assert!(
+            eval_proj
+                .payload
+                .sync_warnings
+                .iter()
+                .any(|w| w.contains("EXPORT_FILE_EXCEEDS_LIMIT") && w.contains("docs/huge.md"))
         );
     }
 }

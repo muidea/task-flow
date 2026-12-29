@@ -3057,6 +3057,7 @@ mod tests {
                         ..Default::default()
                     }),
                     diagnostic_snapshot: None,
+                    data_repo_export_snapshots: Vec::new(),
                 },
             )
             .await

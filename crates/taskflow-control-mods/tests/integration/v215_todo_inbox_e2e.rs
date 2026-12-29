@@ -461,6 +461,7 @@ async fn v215_multi_workspace_persisted_and_four_derived_signals_aggregation() {
         turn_changed_files: vec![],
         turn_telemetry: None,
         diagnostic_snapshot: None,
+        data_repo_export_snapshots: vec![],
     };
     let cr = client
         .post(format!(
@@ -675,6 +676,7 @@ async fn v215_multi_workspace_persisted_and_four_derived_signals_aggregation() {
             turn_changed_files: vec![],
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: vec![],
         },
     )
     .await
@@ -1156,6 +1158,7 @@ async fn v215_auto_supersede_auto_on_user_turn_and_exclusions() {
                 turn_changed_files: vec![],
                 turn_telemetry: None,
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: vec![],
             })
             .send()
             .await
@@ -1298,6 +1301,7 @@ async fn v215_draft_awaiting_review_manual_completion_invariant() {
             turn_changed_files: vec![],
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: vec![],
         },
     )
     .await
@@ -2134,6 +2138,7 @@ async fn commit_idle_harvest_v215(
             turn_changed_files: vec![],
             turn_telemetry: None,
             diagnostic_snapshot: None,
+            data_repo_export_snapshots: vec![],
         })
         .send()
         .await

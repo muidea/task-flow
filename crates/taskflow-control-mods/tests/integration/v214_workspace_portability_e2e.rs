@@ -635,6 +635,7 @@ async fn t1_head_snapshot_export_and_keep_ids_import_roundtrip() {
                 turn_changed_files: vec![],
                 turn_telemetry: None,
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: vec![],
             },
         )
         .await
@@ -984,6 +985,7 @@ async fn t3_migrate_enforces_active_and_pds_push_gates_and_pauses_source_without
                 turn_changed_files: vec![],
                 turn_telemetry: None,
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: vec![],
             },
         )
         .await
@@ -1134,6 +1136,7 @@ async fn t4_id_conflict_409_and_remap_ids_cascades_foreign_keys_and_superseded_b
                 turn_changed_files: vec![],
                 turn_telemetry: None,
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: vec![],
             },
         )
         .await
@@ -1177,6 +1180,7 @@ async fn t4_id_conflict_409_and_remap_ids_cascades_foreign_keys_and_superseded_b
                 turn_changed_files: vec![],
                 turn_telemetry: None,
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: vec![],
             },
         )
         .await
@@ -1485,6 +1489,7 @@ async fn t6_external_dependencies_including_workorch_llm_endpoints_and_missing_c
                 exclude_globs: vec![],
                 include_delivery_summary: true,
                 summary_max_entries: 5,
+                data_repo_exports: vec![],
             },
         )
         .await
@@ -1507,6 +1512,7 @@ async fn t6_external_dependencies_including_workorch_llm_endpoints_and_missing_c
                 content_markdown: "hi".into(),
             }],
             origin_metadata: None,
+            auto_attach_rules: None,
         })
         .await
         .unwrap();
@@ -2292,6 +2298,7 @@ async fn t11_excludes_0036_0039_diagnostics_telemetry_and_resets_v213_context_ex
                     ..Default::default()
                 }),
                 diagnostic_snapshot: None,
+                data_repo_export_snapshots: vec![],
             },
         )
         .await
@@ -2315,6 +2322,7 @@ async fn t11_excludes_0036_0039_diagnostics_telemetry_and_resets_v213_context_ex
                 exclude_globs: vec!["docs/private/*.md".into()],
                 include_delivery_summary: true,
                 summary_max_entries: 7,
+                data_repo_exports: vec![],
             },
         )
         .await
@@ -3305,6 +3313,7 @@ async fn f07_direct_credential_rebind_draft_fk_nullify_and_digest_recompute() {
                 content_markdown: "hello shared pack".into(),
             }],
             origin_metadata: None,
+            auto_attach_rules: None,
         })
         .await
         .unwrap();
@@ -3324,6 +3333,7 @@ async fn f07_direct_credential_rebind_draft_fk_nullify_and_digest_recompute() {
                 content_markdown: "hello cluster b".into(),
             }],
             origin_metadata: None,
+            auto_attach_rules: None,
         })
         .await
         .unwrap();

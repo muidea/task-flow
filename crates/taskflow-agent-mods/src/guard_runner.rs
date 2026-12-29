@@ -5794,6 +5794,8 @@ mod tests {
             review_policy: GovernanceReviewPolicy::default(),
             guard_rules: rules,
             materializations: vec![],
+            guard_subsumed: Vec::new(),
+            p0_invariants: Vec::new(),
         }
     }
 
@@ -5819,6 +5821,7 @@ mod tests {
             timeout_secs: 30,
             platforms: vec![],
             required_tools: vec![],
+            covers_rule_tags: Vec::new(),
         }
     }
 
@@ -8172,6 +8175,7 @@ members = [
             timeout_secs: 60,
             platforms: vec![],
             required_tools: vec![],
+            covers_rule_tags: Vec::new(),
         };
         let targets = resolve_rule_targets(&go_rule, Some(&gs), &ctx).unwrap();
         let repo_ids: Vec<_> = targets
@@ -8264,6 +8268,7 @@ members = [
             timeout_secs: 60,
             platforms: vec![],
             required_tools: vec![],
+            covers_rule_tags: Vec::new(),
         };
 
         // 1. Committed pure version bump WITH pre_head skips rust-lib-unit.
@@ -8488,6 +8493,7 @@ members = [
             timeout_secs: 30,
             platforms: vec![],
             required_tools: vec![],
+            covers_rule_tags: Vec::new(),
         }]);
         let redactor = SecretRedactor::empty();
         let pds_enabled = ProcessDataStoreConfig {
@@ -8584,6 +8590,7 @@ members = [
             timeout_secs: 30,
             platforms: vec![],
             required_tools: vec![],
+            covers_rule_tags: Vec::new(),
         }]);
         let rf1 = run_governance_guards(GuardExecutionContext {
             policy: &fail_policy,
@@ -8692,6 +8699,7 @@ members = [
             timeout_secs: 30,
             platforms: vec![],
             required_tools: vec![],
+            covers_rule_tags: Vec::new(),
         };
         let rule_b = mk_rule("cache-f01-check", rule_b_cmd);
         let redactor = SecretRedactor::empty();
@@ -8849,6 +8857,7 @@ members = [
             timeout_secs: 60,
             platforms: vec![],
             required_tools: vec![],
+            covers_rule_tags: Vec::new(),
         };
         let go_tags_rule = EffectiveGuardRule {
             command: "go test -tags=integration ./...".into(),
@@ -8972,6 +8981,7 @@ members = [
             timeout_secs: 30,
             platforms: vec![],
             required_tools: vec![],
+            covers_rule_tags: Vec::new(),
         };
         let policy = mk_policy(vec![shell_rule]);
         let redactor = SecretRedactor::empty();
@@ -9260,6 +9270,7 @@ members = [
             command: "cargo test --workspace --lib --locked".into(),
             timeout_secs: 60,
             auto_run: true,
+            covers_rule_tags: Vec::new(),
         };
         let decision =
             try_scope_cargo_workspace_lib_test(&rule, root, &["crates/a/src/lib.rs".into()], false);
@@ -9438,6 +9449,7 @@ members = [
             command: cmd,
             timeout_secs: 30,
             auto_run: true,
+            covers_rule_tags: Vec::new(),
         };
         let policy = mk_policy(vec![rule]);
         let redactor = SecretRedactor::empty();
@@ -9555,6 +9567,7 @@ members = [
             command: cmd,
             timeout_secs: 30,
             auto_run: true,
+            covers_rule_tags: Vec::new(),
         };
         let policy = mk_policy(vec![rule]);
         let redactor = SecretRedactor::empty();
@@ -9653,6 +9666,7 @@ members = [
             command: "cargo test --workspace --lib".into(),
             timeout_secs: 60,
             auto_run: true,
+            covers_rule_tags: Vec::new(),
         };
         let policy = mk_policy(vec![rust_rule.clone()]);
 
@@ -10460,6 +10474,7 @@ members = [
             timeout_secs: 60,
             platforms: vec![],
             required_tools: vec![],
+            covers_rule_tags: Vec::new(),
         };
         if go_available {
             match try_scope_go_module_test_with_pre_head(

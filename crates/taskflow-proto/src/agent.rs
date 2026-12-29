@@ -122,6 +122,8 @@ pub struct WorkspaceRuntimeSpec {
     pub governance_policy_revision: i64,
     #[serde(default)]
     pub effective_governance_policy: Option<crate::governance::EffectiveGovernancePolicy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_repo_exports: Vec<crate::shared_context::DataRepoExportRule>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,6 +281,8 @@ pub struct WorkspaceRecoveryContextResponse {
     pub governance_policy_revision: i64,
     #[serde(default)]
     pub effective_governance_policy: Option<crate::governance::EffectiveGovernancePolicy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_repo_exports: Vec<crate::shared_context::DataRepoExportRule>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -433,6 +437,8 @@ pub struct SyncWorkspaceMetadataRequest {
     pub effective_governance_policy: Option<crate::governance::EffectiveGovernancePolicy>,
     #[serde(default)]
     pub clear_governance_policy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_repo_exports: Option<Vec<crate::shared_context::DataRepoExportRule>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
