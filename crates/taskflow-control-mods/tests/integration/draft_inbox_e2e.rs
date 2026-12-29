@@ -16961,5 +16961,157 @@ async fn e2e_workspace_top_bar_quick_capture_auto_binds_project_draft_without_al
     assert!(!inbox_draft.user_locked_fields.iter().any(|f| f == "domain"));
     assert_eq!(inbox_draft.domain, Some(DraftDomain::Personal));
 
+    // 5. force_overwrite=true (RULES_ONLY) clears accidental workspace top-bar lock
+    let accidental_ws_draft: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "周末买净水器滤芯".into(),
+            source: Some(DraftSource::WebQuick),
+            workspace_id: Some(ws_id.clone()),
+            domain: Some(DraftDomain::Work),
+            auto_triage: Some(true),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        accidental_ws_draft.matched_workspace_id.as_deref(),
+        Some(ws_id.as_str())
+    );
+    assert_eq!(accidental_ws_draft.domain, Some(DraftDomain::Work));
+    assert!(
+        accidental_ws_draft
+            .user_locked_fields
+            .iter()
+            .any(|f| f == "matched_workspace_id")
+    );
+    assert!(
+        accidental_ws_draft
+            .user_locked_fields
+            .iter()
+            .any(|f| f == "domain")
+    );
+    assert_eq!(
+        accidental_ws_draft.suggested_dispatch_mode,
+        Some(DraftDispatchMode::WorkTask)
+    );
+
+    let cleared: DraftEntry = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/triage",
+            accidental_ws_draft.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&json!({ "force_overwrite": true, "async_triage": false }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared.status, DraftStatus::Triaged);
+    assert!(cleared.user_locked_fields.is_empty());
+    assert!(cleared.matched_workspace_id.is_none());
+    assert_eq!(cleared.domain, Some(DraftDomain::Life));
+    assert_eq!(cleared.priority, Some(TaskPriority::P3));
+    assert_eq!(
+        cleared.suggested_dispatch_mode,
+        Some(DraftDispatchMode::KeepNote)
+    );
+    assert!(
+        cleared
+            .organized_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("LIFE/")
+    );
+
+    // 6. force_overwrite=true under failing LLM_API preserves old locks and locked L1 fallback
+    let fallback_seed: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "周末买净水器滤芯".into(),
+            source: Some(DraftSource::WebQuick),
+            workspace_id: Some(ws_id.clone()),
+            domain: Some(DraftDomain::Work),
+            auto_triage: Some(true),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .put(format!("{ctrl_url}/api/v1/drafts/triage-settings"))
+        .bearer_auth(adm)
+        .json(&UpdateDraftTriageSettingsRequest {
+            mode: DraftTriageMode::LlmApi,
+            llm_endpoint_resource_id: None,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let fallback_out: DraftEntry = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/triage",
+            fallback_seed.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&json!({ "force_overwrite": true, "async_triage": false }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(fallback_out.triage_error.is_some());
+    assert_eq!(
+        fallback_out.matched_workspace_id.as_deref(),
+        Some(ws_id.as_str())
+    );
+    assert_eq!(fallback_out.domain, Some(DraftDomain::Work));
+    assert!(
+        fallback_out
+            .user_locked_fields
+            .iter()
+            .any(|f| f == "matched_workspace_id")
+    );
+    assert!(
+        fallback_out
+            .user_locked_fields
+            .iter()
+            .any(|f| f == "domain")
+    );
+    assert_eq!(fallback_out.priority, Some(TaskPriority::P2));
+    assert_eq!(
+        fallback_out.suggested_dispatch_mode,
+        Some(DraftDispatchMode::WorkTask)
+    );
+    let fb_summary = fallback_out.organized_summary.as_deref().unwrap_or("");
+    assert!(fb_summary.contains("WORK/"));
+    assert!(fb_summary.contains("已绑定目标工作区"));
+
     shutdown_app(ctrl_h).await;
 }

@@ -790,7 +790,7 @@ pub fn run_l1_rules_triage(
         .then_some(draft.domain)
         .flatten();
 
-    let domain = explicit_domain.or(locked_domain).unwrap_or_else(|| {
+    let domain = locked_domain.or(explicit_domain).unwrap_or_else(|| {
         if locked_ws_id.is_some() {
             DraftDomain::Work
         } else if contains_any(
@@ -4100,7 +4100,28 @@ pub(crate) async fn execute_draft_triage_with_context(
         let settings = repo.get_draft_triage_settings().await?;
         let catalog_rev = repo.get_workspace_catalog_rev().await.unwrap_or(1);
 
-        let mut l1 = run_l1_rules_triage(&draft, &workspaces, workspace_hint);
+        let triage_draft_owned: Option<DraftEntry> = if force_overwrite {
+            let mut cleared = draft.clone();
+            cleared.user_locked_fields.clear();
+            Some(cleared)
+        } else {
+            None
+        };
+        let triage_draft: &DraftEntry = triage_draft_owned.as_ref().unwrap_or(&draft);
+        let make_l2_fallback = |err_msg: String, l1_fallback: DraftTriageUpdate| {
+            let base = if force_overwrite {
+                run_l1_rules_triage(&draft, &workspaces, workspace_hint)
+            } else {
+                l1_fallback
+            };
+            DraftTriageUpdate {
+                triage_status: DraftTriageStatus::Failed,
+                triage_error: Some(err_msg),
+                ..base
+            }
+        };
+
+        let mut l1 = run_l1_rules_triage(triage_draft, &workspaces, workspace_hint);
         l1.matched_catalog_rev = Some(catalog_rev);
         let mut final_update = match settings.mode {
             DraftTriageMode::RulesOnly | DraftTriageMode::SelfInspection => l1,
@@ -4111,7 +4132,7 @@ pub(crate) async fn execute_draft_triage_with_context(
                 let target_brief = build_target_workspace_brief(
                     repo,
                     git_opt,
-                    &draft,
+                    triage_draft,
                     &workspaces,
                     &l1,
                     &extra_secrets,
@@ -4122,12 +4143,12 @@ pub(crate) async fn execute_draft_triage_with_context(
                     git_opt,
                     attachments_dir_opt,
                     &workspaces,
-                    &draft,
+                    triage_draft,
                     &extra_secrets,
                     settings.enable_vision_for_images,
                 )
                 .await;
-                let has_uninspected_images = draft.attachments.iter().any(|a| {
+                let has_uninspected_images = triage_draft.attachments.iter().any(|a| {
                     a.mime_type.to_ascii_lowercase().starts_with("image/")
                         && !a.mime_type.to_ascii_lowercase().contains("svg")
                 }) && collected.vision_images.is_empty();
@@ -4137,7 +4158,7 @@ pub(crate) async fn execute_draft_triage_with_context(
                     .map(|img| img.filename.clone())
                     .collect();
                 let (sys, usr) = build_llm_triage_messages_full_with_links(
-                    &draft,
+                    triage_draft,
                     &workspaces,
                     workspace_hint,
                     target_brief.as_deref(),
@@ -4162,18 +4183,10 @@ pub(crate) async fn execute_draft_triage_with_context(
                         match merge_l2_json_with_l1(&val, &l1, &workspaces, DraftTriageMode::LlmApi)
                         {
                             Ok(merged) => merged,
-                            Err(e) => DraftTriageUpdate {
-                                triage_status: DraftTriageStatus::Failed,
-                                triage_error: Some(e.to_string()),
-                                ..l1
-                            },
+                            Err(e) => make_l2_fallback(e.to_string(), l1),
                         }
                     }
-                    Err(e) => DraftTriageUpdate {
-                        triage_status: DraftTriageStatus::Failed,
-                        triage_error: Some(e.to_string()),
-                        ..l1
-                    },
+                    Err(e) => make_l2_fallback(e.to_string(), l1),
                 }
             }
             DraftTriageMode::AcpAgent => {
@@ -4183,7 +4196,7 @@ pub(crate) async fn execute_draft_triage_with_context(
                 let target_brief = build_target_workspace_brief(
                     repo,
                     git_opt,
-                    &draft,
+                    triage_draft,
                     &workspaces,
                     &l1,
                     &extra_secrets,
@@ -4194,7 +4207,7 @@ pub(crate) async fn execute_draft_triage_with_context(
                     git_opt,
                     attachments_dir_opt,
                     &workspaces,
-                    &draft,
+                    triage_draft,
                     &extra_secrets,
                     false,
                 )
@@ -4203,7 +4216,7 @@ pub(crate) async fn execute_draft_triage_with_context(
                     repo,
                     transport,
                     &settings,
-                    &draft,
+                    triage_draft,
                     &workspaces,
                     workspace_hint,
                     target_brief,
@@ -4221,18 +4234,10 @@ pub(crate) async fn execute_draft_triage_with_context(
                             DraftTriageMode::AcpAgent,
                         ) {
                             Ok(merged) => merged,
-                            Err(e) => DraftTriageUpdate {
-                                triage_status: DraftTriageStatus::Failed,
-                                triage_error: Some(e.to_string()),
-                                ..l1
-                            },
+                            Err(e) => make_l2_fallback(e.to_string(), l1),
                         }
                     }
-                    Err(e) => DraftTriageUpdate {
-                        triage_status: DraftTriageStatus::Failed,
-                        triage_error: Some(e.to_string()),
-                        ..l1
-                    },
+                    Err(e) => make_l2_fallback(e.to_string(), l1),
                 }
             }
         };
@@ -5981,6 +5986,156 @@ mod tests {
         let unbound = mk_draft("整理本轮发布复盘笔记");
         let upd_unbound = run_l1_rules_triage(&unbound, &workspaces, None);
         assert_eq!(upd_unbound.domain, Some(DraftDomain::Personal));
+
+        // 5. Locked domain=LIFE beats explicit @工作 in non-force L1 derivation
+        let mut locked_life_vs_explicit = mk_draft("@工作 排查线上超时");
+        locked_life_vs_explicit.domain = Some(DraftDomain::Life);
+        locked_life_vs_explicit.user_locked_fields = vec!["domain".into()];
+        let upd_locked_life = run_l1_rules_triage(&locked_life_vs_explicit, &workspaces, None);
+        assert_eq!(upd_locked_life.domain, Some(DraftDomain::Life));
+        assert_eq!(upd_locked_life.priority, Some(TaskPriority::P3));
+        assert!(
+            upd_locked_life
+                .organized_summary
+                .as_deref()
+                .unwrap_or("")
+                .contains("LIFE/")
+        );
+    }
+
+    #[tokio::test]
+    async fn force_overwrite_clears_stale_locks_for_triage_and_restores_locked_l1_on_l2_error() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let _ = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
+                    workspace_id: Some("ws-tf".into()),
+                    name: "task-flow".into(),
+                    owner_group: "core".into(),
+                    common_goal: "console".into(),
+                    retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "main".into(),
+                    },
+                    default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 256,
+                    affinity_tags: vec![],
+                    routing_keywords: vec!["气泡".into()],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    governance_bindings: vec![],
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let transport = AgentTransport::disconnected(String::new());
+
+        // 1. Non-force RULES_ONLY triage keeps locked domain=LIFE over explicit @工作
+        let d_locked = repo
+            .create_draft(CreateDraftRecord {
+                raw_content: "@工作 排查线上超时".into(),
+                source: DraftSource::WebQuick,
+                domain: Some(DraftDomain::Life),
+                initial_locked_fields: Some(vec!["domain".into()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let out_non_force =
+            execute_draft_triage(&repo, &transport, &d_locked.draft_id, None, false)
+                .await
+                .unwrap();
+        assert_eq!(out_non_force.domain, Some(DraftDomain::Life));
+        assert_eq!(out_non_force.priority, Some(TaskPriority::P3));
+        assert!(
+            out_non_force
+                .organized_summary
+                .as_deref()
+                .unwrap_or("")
+                .contains("LIFE/")
+        );
+
+        // 2. force_overwrite=true (RULES_ONLY) clears stale workspace & domain locks
+        let d_force = repo
+            .create_draft(CreateDraftRecord {
+                raw_content: "周末买净水器滤芯".into(),
+                source: DraftSource::WebQuick,
+                domain: Some(DraftDomain::Work),
+                matched_workspace_id: Some("ws-tf".into()),
+                initial_locked_fields: Some(vec!["domain".into(), "matched_workspace_id".into()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let out_force = execute_draft_triage(&repo, &transport, &d_force.draft_id, None, true)
+            .await
+            .unwrap();
+        assert!(out_force.user_locked_fields.is_empty());
+        assert_eq!(out_force.domain, Some(DraftDomain::Life));
+        assert_eq!(out_force.priority, Some(TaskPriority::P3));
+        assert!(out_force.matched_workspace_id.is_none());
+        assert_eq!(
+            out_force.suggested_dispatch_mode,
+            Some(DraftDispatchMode::KeepNote)
+        );
+        let force_sum = out_force.organized_summary.as_deref().unwrap_or("");
+        assert!(force_sum.contains("LIFE/"));
+        assert!(!force_sum.contains("已绑定目标工作区"));
+
+        // 3. force_overwrite=true with failing L2 restores original locked L1 fallback
+        repo.update_draft_triage_settings(taskflow_proto::UpdateDraftTriageSettingsRequest {
+            mode: DraftTriageMode::LlmApi,
+            llm_endpoint_resource_id: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let d_fallback = repo
+            .create_draft(CreateDraftRecord {
+                raw_content: "周末买净水器滤芯".into(),
+                source: DraftSource::WebQuick,
+                domain: Some(DraftDomain::Work),
+                matched_workspace_id: Some("ws-tf".into()),
+                initial_locked_fields: Some(vec!["domain".into(), "matched_workspace_id".into()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let out_fb = execute_draft_triage(&repo, &transport, &d_fallback.draft_id, None, true)
+            .await
+            .unwrap();
+        assert!(out_fb.triage_error.is_some());
+        assert!(
+            out_fb
+                .user_locked_fields
+                .iter()
+                .any(|f| f == "matched_workspace_id")
+        );
+        assert!(out_fb.user_locked_fields.iter().any(|f| f == "domain"));
+        assert_eq!(out_fb.matched_workspace_id.as_deref(), Some("ws-tf"));
+        assert_eq!(out_fb.domain, Some(DraftDomain::Work));
+        assert_eq!(out_fb.priority, Some(TaskPriority::P2));
+        assert_eq!(
+            out_fb.suggested_dispatch_mode,
+            Some(DraftDispatchMode::WorkTask)
+        );
+        let fb_sum = out_fb.organized_summary.as_deref().unwrap_or("");
+        assert!(fb_sum.contains("WORK/"));
+        assert!(fb_sum.contains("已绑定目标工作区"));
     }
 
     #[test]
