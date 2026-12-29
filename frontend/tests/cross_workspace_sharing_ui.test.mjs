@@ -268,7 +268,7 @@ function createSharingHarness(apiOverrides = {}) {
   }
 
   const htmlTagRe =
-    /<(div|form|button|input|select|textarea|span|p|h3|h4|section|tbody|table|ul|li|details|summary|pre|a|label)\b([^>]*)>/gi;
+    /<(div|form|button|input|select|textarea|span|strong|p|h3|h4|section|tbody|table|ul|li|details|summary|pre|a|label)\b([^>]*)>/gi;
   let tm;
   while ((tm = htmlTagRe.exec(indexHtmlRaw)) !== null) {
     const tag = tm[1];
@@ -278,7 +278,7 @@ function createSharingHarness(apiOverrides = {}) {
     const hasRelevantAttr =
       idMatch ||
       (clsMatch &&
-        /\b(skp-vis-pill|gov-cat-pill|nav-btn|tab-panel|res-kind-pill|cred-kind-pill)\b/.test(
+        /\b(skp-vis-pill|gk-status-pill|gov-cat-pill|nav-btn|tab-panel|res-kind-pill|cred-kind-pill)\b/.test(
           clsMatch[1]
         ));
     if (!hasRelevantAttr) continue;
@@ -653,7 +653,7 @@ function createSharingHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v213 = { state, api, setResourcesSubTab, renderResourcesPage, applyHashRoute, openSharedKnowledgePackModal, openSharedKnowledgePackPreviewModal, submitSharedKnowledgePackForm, openPatchWorkspaceModal, loadPatchSharedContext, closeModal, openContextDrawer, renderContextDrawerSharedContextReadOnlyHtml, renderContextRefreshWizard, savePwContextExport, addPwSharedBinding, upgradePwSharedBindingToLatest, previewPwSharedContext, savePwSharedBindings, syncPwSharedContext };\n'
+      '\n;globalThis.__v213 = { state, api, setResourcesSubTab, renderResourcesPage, applyHashRoute, openSharedKnowledgePackModal, openSharedKnowledgePackPreviewModal, submitSharedKnowledgePackForm, openPatchWorkspaceModal, loadPatchSharedContext, closeModal, openContextDrawer, renderContextDrawerSharedContextReadOnlyHtml, renderContextRefreshWizard, savePwContextExport, addPwSharedBinding, upgradePwSharedBindingToLatest, previewPwSharedContext, savePwSharedBindings, syncPwSharedContext, loadGkProposals, openGkProposalModal, handleGkProposalAction, saveGkAutomationSettings };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
   return {
@@ -1624,4 +1624,159 @@ test('v2.21 Phase 2: ZERO_COPY_POINTER read-only badge and data_repo_exports rou
   assert.ok(indexHtmlRaw.includes('id="gp-p0-invariants"'));
   assert.ok(indexHtmlRaw.includes('id="pw-sc-exp-data-repos"'));
   assert.ok(appCodeRaw.includes("document.getElementById('gp-p0-invariants')"));
+});
+
+test('v2.21 Phase 3: proposals sub-tab, diff modal scrollTop reset, apply mutex, automation settings, and COLD drawer badge', async () => {
+  let resolveApply;
+  const applyPromise = new Promise(r => {
+    resolveApply = r;
+  });
+  let applyCalls = 0;
+  let savedSettings = null;
+
+  const sampleProposal = {
+    proposal_id: 'GKP-001',
+    fingerprint: 'fp-1',
+    kind: 'GOV_RULE_MERGE_OR_ADD',
+    autonomy_level: 'L2_HUMAN_APPROVAL_REQUIRED',
+    target_kind: 'GOVERNANCE_PROFILE',
+    target_id: 'GOV-CORE',
+    title: '补充门禁规范 <script>xss</script>',
+    summary: '建议替换满额 charter 条目',
+    diff_json: { section: 'charter_rules', item: 'new rule' },
+    affected_workspace_ids: ['WS-A', 'WS-B'],
+    reason_evidence_json: { source: 'SELF_INSPECTION' },
+    base_revision: 3,
+    applied_revision: null,
+    status: 'PENDING',
+  };
+
+  const { hooks, domById } = createSharingHarness({
+    listGovernanceKnowledgeProposals: async () => ({
+      proposals: [sampleProposal],
+      total: 1,
+      summary: {
+        pending_l2: 1,
+        auto_applied_l1: 2,
+        approved_applied: 0,
+        rejected: 0,
+        rolled_back: 0,
+        quota_isolated_or_stale_bindings: 3,
+      },
+    }),
+    getGovernanceKnowledgeProposal: async () => sampleProposal,
+    dryRunGovernanceKnowledgeProposal: async () => ({
+      ok: false,
+      conflict: false,
+      redaction_hits: 0,
+      budget_ok: true,
+      requires_replace_target: true,
+      t0_chars_before: 400,
+      t0_chars_after: 420,
+      binding_bytes_before: 1024,
+      binding_bytes_after: 2048,
+      affected_workspace_ids: ['WS-A', 'WS-B'],
+      warnings: [],
+      errors: ['charter_rules at capacity'],
+    }),
+    applyGovernanceKnowledgeProposal: async (_id, payload) => {
+      applyCalls += 1;
+      await applyPromise;
+      return {
+        ...sampleProposal,
+        status: 'APPROVED_APPLIED',
+        applied_revision: 4,
+        _payload: payload,
+      };
+    },
+    getAutomationPolicySettings: async () => ({
+      origin_default_sync_mode: 'MANUAL',
+      auto_bind_autonomy_level: 'L2_HUMAN_APPROVAL_REQUIRED',
+      freshness_barrier_failure_policy: 'WARN_AND_PROCEED',
+      per_binding_max_bytes: 524288,
+      cold_binding_zero_hit_turns: 30,
+    }),
+    updateAutomationPolicySettings: async payload => {
+      savedSettings = payload;
+      return { ...payload, updated_at: '2026-12-29T00:00:00Z' };
+    },
+  });
+
+  // 1) Proposals sub-tab switches, loads summary strip, and renders zero-inline cards
+  hooks.setResourcesSubTab('proposals', { updateHash: false });
+  await flushAsync();
+  await flushAsync();
+  assert.equal(domById.get('gk-sum-pending-l2').textContent, '1');
+  assert.equal(domById.get('gk-sum-auto-l1').textContent, '2');
+  assert.equal(domById.get('gk-sum-abnormal-bindings').textContent, '3');
+  assert.equal(domById.get('res-stat-proposals').textContent, '1');
+  const gridHtml = domById.get('gk-proposals-grid').innerHTML;
+  assert.ok(gridHtml.includes('data-gk-action="inspect"'));
+  assert.ok(!gridHtml.includes('<script>'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(gridHtml));
+
+  // 2) Modal opens, resets scrollTop to 0, escapes XSS, shows budget bars & replace target input
+  const bodyEl = domById.get('gk-proposal-modal-body');
+  bodyEl.scrollTop = 250;
+  await hooks.openGkProposalModal('GKP-001');
+  assert.equal(bodyEl.scrollTop, 0);
+  const diffHtml = domById.get('gk-proposal-diff-pane').innerHTML;
+  const impactHtml = domById.get('gk-proposal-impact-pane').innerHTML;
+  assert.ok(!diffHtml.includes('<script>'));
+  assert.ok(impactHtml.includes('400 -&gt; 420') || impactHtml.includes('400 -> 420'));
+  assert.ok(impactHtml.includes('gk-modal-replace-idx'));
+
+  // 3) In-flight mutex prevents duplicate apply submissions and locks close
+  hooks.state.gkProposalModal.replaceTargetIndex = '0';
+  const p1 = hooks.handleGkProposalAction('apply', 'GKP-001');
+  const p2 = hooks.handleGkProposalAction('apply', 'GKP-001');
+  assert.equal(applyCalls, 1);
+  assert.equal(domById.get('gk-modal-apply-btn').disabled, true);
+  assert.equal(domById.get('gk-modal-reject-btn').disabled, true);
+  hooks.closeModal('gk-proposal-modal');
+  assert.equal(hooks.state.gkProposalModal.open, true);
+  resolveApply();
+  await Promise.all([p1, p2]);
+  assert.equal(hooks.state.gkProposalModal.submitting, false);
+  assert.equal(hooks.state.gkProposalModal.proposal.status, 'APPROVED_APPLIED');
+
+  // 4) Automation settings form hydrates and saves cleanly
+  assert.equal(domById.get('gk-set-per-binding-bytes').value, '524288');
+  domById.get('gk-set-barrier-policy').value = 'BLOCK_ON_REQUIRED_GOV';
+  domById.get('gk-set-cold-turns').value = '20';
+  await hooks.saveGkAutomationSettings();
+  assert.equal(savedSettings.freshness_barrier_failure_policy, 'BLOCK_ON_REQUIRED_GOV');
+  assert.equal(savedSettings.cold_binding_zero_hit_turns, 20);
+
+  // 5) Read-only context drawer renders COLD badge with zero <button> and zero inline handlers
+  hooks.state.wsSharedContextById['WS-COLD'] = {
+    workspace_id: 'WS-COLD',
+    shared_context_digest: 'abcdef0123456789',
+    node_synced_shared_context_digest: 'abcdef0123456789',
+    pending_sync: false,
+    upstream_newer_available: false,
+    upstream_updates: [],
+    files: [],
+    bindings: [
+      {
+        alias: 'legacy-pack',
+        source_label: 'pack:legacy@r1',
+        version_mode: 'FOLLOW_LATEST',
+        authorized: true,
+        sync_health: 'COLD',
+        is_cold: true,
+        zero_hit_streak: 32,
+        materialization_mode: 'PROJECTED',
+      },
+    ],
+  };
+  const coldDrawerHtml = hooks.renderContextDrawerSharedContextReadOnlyHtml('WS-COLD');
+  assert.ok(coldDrawerHtml.includes('已降冷 · 零命中'));
+  assert.ok(!/<button\b/i.test(coldDrawerHtml));
+  assert.ok(!/\son[a-z]+\s*=/i.test(coldDrawerHtml));
+
+  // 6) Static zero-inline check for new HTML elements
+  assert.ok(indexHtmlRaw.includes('id="res-subtab-proposals"'));
+  assert.ok(indexHtmlRaw.includes('id="gk-proposal-modal"'));
+  assert.ok(indexHtmlRaw.includes('id="gk-automation-settings-form"'));
 });

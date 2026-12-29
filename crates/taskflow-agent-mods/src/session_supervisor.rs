@@ -12830,7 +12830,11 @@ fn format_shared_ref_anchor_line_with_signals(
 
     const PREFIX: &str = "[Shared Ref] ";
     let max_chars = taskflow_proto::SHARED_CONTEXT_ANCHOR_MAX_CHARS;
-    let total = ranked.len();
+    let cold_count = entries
+        .iter()
+        .filter(|e| e.sync_health == taskflow_proto::SharedBindingSyncHealth::Cold)
+        .count();
+    let total = ranked.len().saturating_add(cold_count);
     let mut parts: Vec<String> = Vec::new();
     let mut injected_aliases: Vec<String> = Vec::new();
     let mut used = PREFIX.chars().count();
@@ -49755,6 +49759,33 @@ while True:
                 .expect("zero copy line");
         assert_eq!(zc_aliases, vec!["api".to_string()]);
         assert!(zc_line.contains("ws:WS-API@d2->$DATA/repos/api"));
+    }
+
+    #[test]
+    fn format_shared_ref_anchor_line_demotes_cold_bindings_from_hot_anchor() {
+        let hot = taskflow_proto::SharedContextAnchorEntry {
+            alias: "hot-api".into(),
+            source_label: "pack:hot@r1".into(),
+            match_keywords: vec!["api".into()],
+            key_rel_paths: vec!["api.md".into()],
+            resolved_version: Some("r1".into()),
+            latest_version: Some("r1".into()),
+            upstream_newer_available: false,
+            sync_health: taskflow_proto::SharedBindingSyncHealth::Ok,
+            sync_warning: None,
+            materialization_mode: taskflow_proto::SharedMaterializationMode::Projected,
+            pointer_mount_path: None,
+        };
+        let mut cold = hot.clone();
+        cold.alias = "cold-legacy".into();
+        cold.source_label = "pack:legacy@r1".into();
+        cold.sync_health = taskflow_proto::SharedBindingSyncHealth::Cold;
+        let (line, aliases) =
+            super::format_shared_ref_anchor_line(&[hot, cold], "api", "task").expect("hot line");
+        assert_eq!(aliases, vec!["hot-api".to_string()]);
+        assert!(line.contains("hot-api"));
+        assert!(!line.contains("cold-legacy"));
+        assert!(line.contains("(1/2 shown, +1 in"));
     }
 
     #[test]

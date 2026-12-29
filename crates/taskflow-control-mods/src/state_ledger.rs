@@ -4244,6 +4244,34 @@ async fn dispatch_reused_idle_queued_turn(
     main_system_context: Option<String>,
 ) -> Result<Option<DispatchAttempt>, TaskFlowError> {
     let workspace_id = &fresh_ws.workspace_id;
+    let freshness = crate::shared_context_sync::ensure_workspace_freshness_before_turn(
+        lease,
+        git_handle,
+        transport,
+        workspace_id,
+    )
+    .await;
+    if let Some(ref blocked) = freshness.blocked_reason {
+        let reason = format!("pre-turn freshness barrier blocked: {blocked}");
+        tracing::warn!(
+            workspace_id = %workspace_id,
+            queue_id = %qt.queue_id,
+            blocked_reason = %blocked,
+            "queued-turn deferred by pre-turn freshness barrier"
+        );
+        let _ = lease
+            .release_workspace_queued_turn(&qt.queue_id, Some(&reason))
+            .await;
+        return Ok(None);
+    }
+    if !freshness.warnings.is_empty() {
+        tracing::warn!(
+            workspace_id = %workspace_id,
+            queue_id = %qt.queue_id,
+            warnings = ?freshness.warnings,
+            "queued-turn pre-turn freshness barrier completed with warnings"
+        );
+    }
     let prev_cfg = item.driver_config.clone();
     let prev_exec = item.exec_command.clone();
     let mut cfg = item.acp_driver_config().unwrap_or_default();
@@ -4289,21 +4317,6 @@ async fn dispatch_reused_idle_queued_turn(
                 &heads_map,
             )
             .await;
-    }
-    let freshness = crate::shared_context_sync::ensure_workspace_freshness_before_turn(
-        lease,
-        git_handle,
-        transport,
-        workspace_id,
-    )
-    .await;
-    if !freshness.warnings.is_empty() {
-        tracing::warn!(
-            workspace_id = %workspace_id,
-            queue_id = %qt.queue_id,
-            warnings = ?freshness.warnings,
-            "queued-turn pre-turn freshness barrier completed with warnings"
-        );
     }
     let marked_running_seq = lease
         .mark_session_idle_item_running_seq(workspace_id, &updated_item.item_id)

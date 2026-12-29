@@ -33,6 +33,7 @@ pub enum SharedBindingSyncHealth {
     StaleWarning,
     Unauthorized,
     Missing,
+    Cold,
 }
 
 impl SharedBindingSyncHealth {
@@ -43,6 +44,18 @@ impl SharedBindingSyncHealth {
             Self::StaleWarning => "STALE_WARNING",
             Self::Unauthorized => "UNAUTHORIZED",
             Self::Missing => "MISSING",
+            Self::Cold => "COLD",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "QUOTA_ISOLATED" => Self::QuotaIsolated,
+            "STALE_WARNING" => Self::StaleWarning,
+            "UNAUTHORIZED" => Self::Unauthorized,
+            "MISSING" => Self::Missing,
+            "COLD" => Self::Cold,
+            _ => Self::Ok,
         }
     }
 }
@@ -95,6 +108,15 @@ impl SharedMaterializationMode {
             Self::ZeroCopyPointer => "ZERO_COPY_POINTER",
             Self::QuotaIsolated => "QUOTA_ISOLATED",
             Self::StaleWarning => "STALE_WARNING",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "ZERO_COPY_POINTER" => Self::ZeroCopyPointer,
+            "QUOTA_ISOLATED" => Self::QuotaIsolated,
+            "STALE_WARNING" => Self::StaleWarning,
+            _ => Self::Projected,
         }
     }
 }
@@ -957,6 +979,10 @@ pub struct SharedContextBindingStatus {
     pub materialization_mode: SharedMaterializationMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer_mount_path: Option<String>,
+    #[serde(default)]
+    pub zero_hit_streak: u32,
+    #[serde(default)]
+    pub is_cold: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

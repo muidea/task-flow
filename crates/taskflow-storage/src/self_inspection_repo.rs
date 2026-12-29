@@ -789,6 +789,32 @@ impl TaskFlowRepo {
         .execute(&mut *conn)
         .await
         .map_err(db_err)?;
+        let is_review_item = cur_item
+            .driver_config
+            .as_ref()
+            .and_then(|v| v.get("session_key"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.trim().to_ascii_lowercase().starts_with("review-"));
+        let is_lifecycle_close = turn_harvest_json.is_none()
+            && sanitized_outcome
+                .and_then(|v| v.get("status"))
+                .and_then(Value::as_str)
+                .is_some_and(|st| {
+                    matches!(
+                        st,
+                        "closed_session"
+                            | "completed_session"
+                            | "destroyed_session"
+                            | "reclaimed_session"
+                    )
+                });
+        let effective_turn = (outcome_status == "COMPLETED"
+            || (next_status == TaskItemStatus::SessionIdle && cur_item.is_multiturn_acp()))
+            && !is_review_item
+            && !is_lifecycle_close;
+        if effective_turn {
+            TaskFlowRepo::record_shared_binding_turn_hits_tx(conn, workspace_id, &aliases).await?;
+        }
         prune_telemetry_events_for_workspace_tx(conn, workspace_id).await
     }
 

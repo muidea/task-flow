@@ -1181,6 +1181,36 @@ fn build_router(state: HttpState) -> Router {
             "/api/v1/workspaces/{ws_id}/auto-attach/evaluate",
             post(crate::auto_attach::post_evaluate_workspace_auto_attach),
         )
+        // v2.21 Phase 3 Unified Governance & Knowledge Proposal Engine
+        .route(
+            "/api/v1/governance-knowledge/proposals",
+            get(crate::proposals::list_proposals_http),
+        )
+        .route(
+            "/api/v1/governance-knowledge/proposals/{proposal_id}",
+            get(crate::proposals::get_proposal_http),
+        )
+        .route(
+            "/api/v1/governance-knowledge/proposals/{proposal_id}/dry-run",
+            post(crate::proposals::dry_run_proposal_http),
+        )
+        .route(
+            "/api/v1/governance-knowledge/proposals/{proposal_id}/apply",
+            post(crate::proposals::apply_proposal_http),
+        )
+        .route(
+            "/api/v1/governance-knowledge/proposals/{proposal_id}/reject",
+            post(crate::proposals::reject_proposal_http),
+        )
+        .route(
+            "/api/v1/governance-knowledge/proposals/{proposal_id}/rollback",
+            post(crate::proposals::rollback_proposal_http),
+        )
+        .route(
+            "/api/v1/governance-knowledge/automation-settings",
+            get(crate::proposals::get_automation_settings_http)
+                .put(crate::proposals::put_automation_settings_http),
+        )
         .route(
             "/api/v1/workspaces/{ws_id}/shared-context",
             get(crate::shared_context_http::get_workspace_shared_context_view),
@@ -15366,6 +15396,28 @@ async fn submit_workspace_turn_inner(
         )
         || preflight.target_change;
 
+    if !needs_start_or_resume {
+        let freshness = crate::shared_context_sync::ensure_workspace_freshness_before_turn(
+            &lease,
+            Some(&s.git_handle),
+            &s.transport,
+            &ws_id,
+        )
+        .await;
+        if let Some(ref blocked) = freshness.blocked_reason {
+            return Err(AppHttpError::from(TaskFlowError::Conflict(format!(
+                "pre-turn freshness barrier blocked: {blocked}"
+            ))));
+        }
+        if !freshness.warnings.is_empty() {
+            tracing::warn!(
+                workspace_id = %ws_id,
+                warnings = ?freshness.warnings,
+                "pre-turn freshness barrier completed with warnings"
+            );
+        }
+    }
+
     let prev_idle_patch = if reused_idle {
         Some((item.driver_config.clone(), item.exec_command.clone()))
     } else {
@@ -15410,23 +15462,6 @@ async fn submit_workspace_turn_inner(
             {
                 updated_item = resumed;
             }
-        }
-    }
-
-    if !needs_start_or_resume {
-        let freshness = crate::shared_context_sync::ensure_workspace_freshness_before_turn(
-            &lease,
-            Some(&s.git_handle),
-            &s.transport,
-            &ws_id,
-        )
-        .await;
-        if !freshness.warnings.is_empty() {
-            tracing::warn!(
-                workspace_id = %ws_id,
-                warnings = ?freshness.warnings,
-                "pre-turn freshness barrier completed with warnings"
-            );
         }
     }
     let ws = lease.get_workspace(&ws_id).await?;

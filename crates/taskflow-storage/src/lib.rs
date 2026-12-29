@@ -8,6 +8,7 @@ pub mod fsm;
 pub mod governance_repo;
 pub mod initiator;
 pub mod portability_repo;
+pub mod proposals_repo;
 pub mod repo;
 pub mod resources_repo;
 pub mod review_cycles_repo;

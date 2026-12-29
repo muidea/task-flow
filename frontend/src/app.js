@@ -886,6 +886,32 @@ const state = {
   credFilters: { kind: 'all', group: 'all', q: '' },
   govFilters: { category: 'all', enabled: 'all', q: '' },
   skpFilters: { visibility: 'all', group: 'all', q: '' },
+  gkProposals: [],
+  gkProposalSummary: {
+    pending_l2: 0,
+    auto_applied_l1: 0,
+    approved_applied: 0,
+    rejected: 0,
+    rolled_back: 0,
+    quota_isolated_or_stale_bindings: 0,
+  },
+  gkProposalFilters: { status: 'PENDING', kind: 'all', q: '' },
+  gkProposalsLoading: false,
+  gkProposalsLoadSeq: 0,
+  gkAutomationSettings: null,
+  gkAutomationSettingsOpen: false,
+  gkAutomationSettingsSaving: false,
+  gkProposalModal: {
+    open: false,
+    openSeq: 0,
+    proposalId: null,
+    proposal: null,
+    dryRun: null,
+    loading: false,
+    submitting: false,
+    replaceTargetIndex: '',
+    error: '',
+  },
   wsResourcesById: {},
   wsGovernanceById: {},
   wsSharedContextById: {},
@@ -1074,6 +1100,7 @@ function closeModal(id) {
   if (id === 'credential-rotate-modal' && state.credRotateSubmitting) return;
   if (id === 'ws-resource-bind-modal' && state._wrbSubmitting) return;
   if (id === 'self-inspection-modal' && state.selfInspection?.saving) return;
+  if (id === 'gk-proposal-modal' && state.gkProposalModal?.submitting) return;
   if (id === 'ws-export-modal' && state.wsExport?.submitting) return;
   if (id === 'ws-import-modal' && (state.wsImport?.inspecting || state.wsImport?.applying)) return;
   if (id === 'fed-member-modal' && state.federation?.memberModal?.submitting) return;
@@ -1144,6 +1171,8 @@ function closeModal(id) {
     closeWorkspaceGitDiffModal();
   } else if (id === 'self-inspection-modal') {
     resetSelfInspectionModalState();
+  } else if (id === 'gk-proposal-modal') {
+    resetGkProposalModalState();
   } else if (id === 'ws-export-modal') {
     resetWsExportModalState();
   } else if (id === 'ws-import-modal') {
@@ -4772,13 +4801,15 @@ function syncHash() {
           : '#/topology';
   } else if (state.activeTab === 'resources') {
     nextHash =
-      state.resourcesSubTab === 'knowledge'
-        ? '#/resources/knowledge'
-        : state.resourcesSubTab === 'governance'
-          ? '#/resources/governance'
-          : state.resourcesSubTab === 'credentials'
-            ? '#/resources/credentials'
-            : '#/resources';
+      state.resourcesSubTab === 'proposals'
+        ? '#/resources/proposals'
+        : state.resourcesSubTab === 'knowledge'
+          ? '#/resources/knowledge'
+          : state.resourcesSubTab === 'governance'
+            ? '#/resources/governance'
+            : state.resourcesSubTab === 'credentials'
+              ? '#/resources/credentials'
+              : '#/resources';
   }
   if (window.location.hash !== nextHash) {
     try {
@@ -4818,13 +4849,15 @@ async function applyHashRoute() {
     if (segs[0] === 'resources') {
       switchTab('resources', { updateHash: false });
       const resSub =
-        segs[1] === 'knowledge'
-          ? 'knowledge'
-          : segs[1] === 'governance'
-            ? 'governance'
-            : segs[1] === 'credentials'
-              ? 'credentials'
-              : 'assets';
+        segs[1] === 'proposals'
+          ? 'proposals'
+          : segs[1] === 'knowledge'
+            ? 'knowledge'
+            : segs[1] === 'governance'
+              ? 'governance'
+              : segs[1] === 'credentials'
+                ? 'credentials'
+                : 'assets';
       setResourcesSubTab(resSub, { updateHash: false });
       return;
     }
@@ -37084,6 +37117,7 @@ document.addEventListener('keydown', e => {
     { id: 'harvest-audit-modal', fn: () => closeModal('harvest-audit-modal') },
     { id: 'draft-att-preview-modal', fn: () => closeModal('draft-att-preview-modal') },
     { id: 'self-inspection-modal', fn: () => closeModal('self-inspection-modal') },
+    { id: 'gk-proposal-modal', fn: () => closeModal('gk-proposal-modal') },
     { id: 'ws-import-modal', fn: () => closeModal('ws-import-modal') },
     { id: 'ws-export-modal', fn: () => closeModal('ws-export-modal') },
     { id: 'fed-ws-transfer-modal', fn: () => closeModal('fed-ws-transfer-modal') },
@@ -37457,6 +37491,7 @@ function syncResourcesPrimaryCta(activeSubTab) {
   const isCreds = activeSubTab === 'credentials';
   const isGov = activeSubTab === 'governance';
   const isKnowledge = activeSubTab === 'knowledge';
+  const isProposals = activeSubTab === 'proposals';
   const createResBtn = document.getElementById('open-create-resource-btn');
   const createCredBtn = document.getElementById('open-create-credential-btn');
   const createGovBtn = document.getElementById('open-create-governance-btn');
@@ -37466,7 +37501,8 @@ function syncResourcesPrimaryCta(activeSubTab) {
   const secondaryCls =
     'px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700';
   if (createResBtn) {
-    createResBtn.className = !isCreds && !isGov && !isKnowledge ? primaryCls : secondaryCls;
+    createResBtn.className =
+      !isCreds && !isGov && !isKnowledge && !isProposals ? primaryCls : secondaryCls;
   }
   if (createCredBtn) createCredBtn.className = isCreds ? primaryCls : secondaryCls;
   if (createGovBtn) createGovBtn.className = isGov ? primaryCls : secondaryCls;
@@ -37475,18 +37511,21 @@ function syncResourcesPrimaryCta(activeSubTab) {
 
 function setResourcesSubTab(sub, { updateHash = true } = {}) {
   const next =
-    sub === 'knowledge'
-      ? 'knowledge'
-      : sub === 'governance'
-        ? 'governance'
-        : sub === 'credentials'
-          ? 'credentials'
-          : 'assets';
+    sub === 'proposals'
+      ? 'proposals'
+      : sub === 'knowledge'
+        ? 'knowledge'
+        : sub === 'governance'
+          ? 'governance'
+          : sub === 'credentials'
+            ? 'credentials'
+            : 'assets';
   state.resourcesSubTab = next;
   document.getElementById('res-subview-assets')?.classList.toggle('hidden', next !== 'assets');
   document.getElementById('res-subview-credentials')?.classList.toggle('hidden', next !== 'credentials');
   document.getElementById('res-subview-governance')?.classList.toggle('hidden', next !== 'governance');
   document.getElementById('res-subview-knowledge')?.classList.toggle('hidden', next !== 'knowledge');
+  document.getElementById('res-subview-proposals')?.classList.toggle('hidden', next !== 'proposals');
   document.getElementById('res-toolbar-filter-assets')?.classList.toggle('hidden', next !== 'assets');
   document
     .getElementById('res-toolbar-filter-credentials')
@@ -37497,6 +37536,9 @@ function setResourcesSubTab(sub, { updateHash = true } = {}) {
   document
     .getElementById('res-toolbar-filter-knowledge')
     ?.classList.toggle('hidden', next !== 'knowledge');
+  document
+    .getElementById('res-toolbar-filter-proposals')
+    ?.classList.toggle('hidden', next !== 'proposals');
   document.getElementById('res-subtab-assets')?.classList.toggle('active', next === 'assets');
   document.getElementById('res-subtab-assets')?.classList.toggle('text-slate-600', next !== 'assets');
   document.getElementById('res-subtab-credentials')?.classList.toggle('active', next === 'credentials');
@@ -37505,9 +37547,14 @@ function setResourcesSubTab(sub, { updateHash = true } = {}) {
   document.getElementById('res-subtab-governance')?.classList.toggle('text-slate-600', next !== 'governance');
   document.getElementById('res-subtab-knowledge')?.classList.toggle('active', next === 'knowledge');
   document.getElementById('res-subtab-knowledge')?.classList.toggle('text-slate-600', next !== 'knowledge');
+  document.getElementById('res-subtab-proposals')?.classList.toggle('active', next === 'proposals');
+  document.getElementById('res-subtab-proposals')?.classList.toggle('text-slate-600', next !== 'proposals');
   setResourcesHelpOpen(false);
   syncResourcesPrimaryCta(next);
   renderResourcesPage();
+  if (next === 'proposals') {
+    loadGkProposals().catch(() => {});
+  }
   if (updateHash && !state._applyingRoute) {
     syncHash();
   }
@@ -37625,12 +37672,14 @@ function renderResourcesPage() {
   const credsEl = document.getElementById('res-stat-creds');
   const govEl = document.getElementById('res-stat-governance');
   const skpEl = document.getElementById('res-stat-knowledge');
+  const propEl = document.getElementById('res-stat-proposals');
   const wsMountsEl = document.getElementById('res-stat-ws-mounts');
   const credRefsEl = document.getElementById('res-stat-cred-refs');
   if (assetsEl) assetsEl.textContent = String(state.resources.length);
   if (credsEl) credsEl.textContent = String(state.credentials.length);
   if (govEl) govEl.textContent = String((state.governanceProfiles || []).length);
   if (skpEl) skpEl.textContent = String((state.sharedKnowledgePacks || []).length);
+  if (propEl) propEl.textContent = String(state.gkProposalSummary?.pending_l2 || 0);
   const navResEl = document.getElementById('nav-resources-count');
   if (navResEl) {
     navResEl.textContent = String(
@@ -37672,7 +37721,9 @@ function renderResourcesPage() {
     state.skpFilters.group
   );
 
-  if (state.resourcesSubTab === 'knowledge') {
+  if (state.resourcesSubTab === 'proposals') {
+    renderGkProposalsView();
+  } else if (state.resourcesSubTab === 'knowledge') {
     renderSharedKnowledgePacksGrid();
   } else if (state.resourcesSubTab === 'governance') {
     renderGovernanceProfilesGrid();
@@ -48436,17 +48487,29 @@ function renderContextDrawerSharedContextReadOnlyHtml(wsId) {
         const mode = String(b.materialization_mode || 'PROJECTED').toUpperCase();
         const isQuota = health === 'QUOTA_ISOLATED';
         const isStale = health === 'STALE_WARNING';
+        const isCold = health === 'COLD' || Boolean(b.is_cold);
         const isZeroCopy = mode === 'ZERO_COPY_POINTER';
         const badgeCls = !b.authorized
           ? 'border-rose-200 bg-rose-50 text-rose-700'
           : isQuota || isStale
             ? 'border-amber-300 bg-amber-50 text-amber-900'
-            : isZeroCopy
-              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-              : 'border-slate-200 bg-white text-slate-700';
-        const healthTag = isQuota ? ' · 配额隔离' : isStale ? ' · 同步告警' : '';
+            : isCold
+              ? 'border-indigo-200 bg-indigo-50/70 text-indigo-700'
+              : isZeroCopy
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                : 'border-slate-200 bg-white text-slate-700';
+        const healthTag = isQuota
+          ? ' · 配额隔离'
+          : isStale
+            ? ' · 同步告警'
+            : isCold
+              ? ' · 已降冷 · 零命中'
+              : '';
         const modeTag = isZeroCopy ? ' · 零拷贝指针' : '';
-        const tip = b.quota_detail || (isZeroCopy && b.pointer_mount_path ? `$TASKFLOW_DATA_DIR/${b.pointer_mount_path}` : '');
+        const tip =
+          b.quota_detail ||
+          (isCold ? `连续 ${Number(b.zero_hit_streak || 0)} 轮零命中，已自动移出热锚点` : '') ||
+          (isZeroCopy && b.pointer_mount_path ? `$TASKFLOW_DATA_DIR/${b.pointer_mount_path}` : '');
         return `<span class="px-2 py-0.5 rounded-lg border ${badgeCls} font-mono text-[10px]"${tip ? ` title="${esc(tip)}"` : ''}>${esc(b.alias)} (${esc(b.source_label)} · ${esc(b.version_mode)}${b.upstream_newer_available ? ` · 有新版 ${esc(b.latest_version || '')}` : ''}${modeTag}${healthTag})</span>`;
       }).join('')}</div>` : '<div class="text-slate-500">当前未挂载共享知识包或上游工作区导出</div>'}
       ${updates.length ? `<div class="p-2 rounded-lg border border-amber-200 bg-amber-50/80 text-amber-900 text-[10.5px] space-y-0.5">${updates.map(u => `<div>• ${esc(u)}</div>`).join('')}</div>` : ''}
@@ -53454,5 +53517,447 @@ document.getElementById('fed-ws-transfer-modal')?.addEventListener('click', e =>
     if (bodyEl) bodyEl.scrollTop = 0;
   } else if (e.target?.closest?.('#fed-ws-exec-btn')) {
     executeFedWsTransfer();
+  }
+});
+
+// v2.21 Phase 3: Unified Governance & Knowledge Proposals UI (strict zero-inline CSP)
+function getGkStatusBadgeMeta(status) {
+  switch (String(status || '').toUpperCase()) {
+    case 'PENDING':
+      return { label: '待审批', cls: 'border-amber-200 bg-amber-50 text-amber-800' };
+    case 'AUTO_APPLIED':
+      return { label: '已自动生效', cls: 'border-emerald-200 bg-emerald-50 text-emerald-800' };
+    case 'APPROVED_APPLIED':
+      return { label: '已批准生效', cls: 'border-sky-200 bg-sky-50 text-sky-800' };
+    case 'REJECTED':
+      return { label: '已拒绝', cls: 'border-slate-200 bg-slate-100 text-slate-600' };
+    case 'ROLLED_BACK':
+      return { label: '已回滚', cls: 'border-indigo-200 bg-indigo-50 text-indigo-800' };
+    default:
+      return { label: String(status || '未知'), cls: 'border-slate-200 bg-slate-50 text-slate-600' };
+  }
+}
+
+function getGkAutonomyLabel(level) {
+  switch (String(level || '').toUpperCase()) {
+    case 'L0_AUTO_SILENT':
+      return 'L0 自动';
+    case 'L1_AUTO_VERIFIED_ROLLBACKABLE':
+      return 'L1 自动可回滚';
+    default:
+      return 'L2 人工终验';
+  }
+}
+
+function resetGkProposalModalState() {
+  state.gkProposalModal = {
+    open: false,
+    openSeq: (state.gkProposalModal?.openSeq || 0) + 1,
+    proposalId: null,
+    proposal: null,
+    dryRun: null,
+    loading: false,
+    submitting: false,
+    replaceTargetIndex: '',
+    error: '',
+  };
+}
+
+function renderGkSummaryStrip() {
+  const s = state.gkProposalSummary || {};
+  const pEl = document.getElementById('gk-sum-pending-l2');
+  const aEl = document.getElementById('gk-sum-auto-l1');
+  const bEl = document.getElementById('gk-sum-abnormal-bindings');
+  const tabBadge = document.getElementById('res-stat-proposals');
+  if (pEl) pEl.textContent = String(Number(s.pending_l2 || 0));
+  if (aEl) aEl.textContent = String(Number(s.auto_applied_l1 || 0));
+  if (bEl) bEl.textContent = String(Number(s.quota_isolated_or_stale_bindings || 0));
+  if (tabBadge) tabBadge.textContent = String(Number(s.pending_l2 || 0));
+}
+
+function hydrateGkAutomationSettingsForm() {
+  const cfg = state.gkAutomationSettings;
+  if (!cfg) return;
+  const oEl = document.getElementById('gk-set-origin-mode');
+  const bEl = document.getElementById('gk-set-auto-bind');
+  const fEl = document.getElementById('gk-set-barrier-policy');
+  const pEl = document.getElementById('gk-set-per-binding-bytes');
+  const cEl = document.getElementById('gk-set-cold-turns');
+  if (oEl) oEl.value = cfg.origin_default_sync_mode || 'MANUAL';
+  if (bEl) bEl.value = cfg.auto_bind_autonomy_level || 'L2_HUMAN_APPROVAL_REQUIRED';
+  if (fEl) fEl.value = cfg.freshness_barrier_failure_policy || 'WARN_AND_PROCEED';
+  if (pEl) pEl.value = String(Number(cfg.per_binding_max_bytes || 524288));
+  if (cEl) cEl.value = String(Number(cfg.cold_binding_zero_hit_turns || 30));
+}
+
+async function loadGkProposals() {
+  const seq = (state.gkProposalsLoadSeq || 0) + 1;
+  state.gkProposalsLoadSeq = seq;
+  state.gkProposalsLoading = true;
+  renderGkProposalsView();
+  try {
+    const f = state.gkProposalFilters || {};
+    const [resp, cfg] = await Promise.all([
+      api.listGovernanceKnowledgeProposals({
+        status: f.status || 'PENDING',
+        kind: f.kind || 'all',
+        limit: 100,
+      }),
+      api.getAutomationPolicySettings().catch(() => null),
+    ]);
+    if (seq !== state.gkProposalsLoadSeq) return;
+    state.gkProposals = Array.isArray(resp?.proposals) ? resp.proposals : [];
+    if (resp?.summary) state.gkProposalSummary = resp.summary;
+    if (cfg) {
+      state.gkAutomationSettings = cfg;
+      hydrateGkAutomationSettingsForm();
+    }
+  } catch (err) {
+    if (seq === state.gkProposalsLoadSeq) {
+      toast(`加载变更提案失败: ${err?.message || err}`, true);
+    }
+  } finally {
+    if (seq === state.gkProposalsLoadSeq) {
+      state.gkProposalsLoading = false;
+      renderGkProposalsView();
+    }
+  }
+}
+
+function renderGkProposalsView() {
+  renderGkSummaryStrip();
+  const grid = document.getElementById('gk-proposals-grid');
+  if (!grid) return;
+  const f = state.gkProposalFilters || {};
+  const q = String(f.q || '').trim().toLowerCase();
+  const items = (state.gkProposals || []).filter(p => {
+    if (q) {
+      const hay = `${p.proposal_id || ''} ${p.title || ''} ${p.target_id || ''} ${p.summary || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  if (!items.length) {
+    grid.innerHTML = `<div class="col-span-full px-4 py-8 rounded-2xl border border-dashed border-slate-200 bg-slate-50/70 text-center text-slate-500">${state.gkProposalsLoading ? '正在加载变更提案...' : '当前筛选条件下暂无变更提案。'}</div>`;
+    return;
+  }
+  grid.innerHTML = items
+    .map(p => {
+      const st = getGkStatusBadgeMeta(p.status);
+      const autoLabel = getGkAutonomyLabel(p.autonomy_level);
+      const affected = Array.isArray(p.affected_workspace_ids) ? p.affected_workspace_ids.length : 0;
+      const canAct = p.status === 'PENDING';
+      const canRollback = p.status === 'AUTO_APPLIED' || p.status === 'APPROVED_APPLIED';
+      return `
+        <article class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 flex flex-col justify-between gap-3 text-xs">
+          <div class="space-y-2 min-w-0">
+            <div class="flex flex-wrap items-center justify-between gap-1.5">
+              <span class="badge-mono text-[10.5px] text-slate-500">${esc(p.proposal_id)}</span>
+              <div class="flex flex-wrap items-center gap-1">
+                <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold border-indigo-200 bg-indigo-50 text-indigo-800">${esc(autoLabel)}</span>
+                <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${st.cls}">${esc(st.label)}</span>
+              </div>
+            </div>
+            <div class="font-bold text-slate-900 break-words">${esc(p.title || p.kind)}</div>
+            <div class="text-[11px] text-slate-600 line-clamp-3 break-words">${esc(p.summary || '')}</div>
+            <div class="flex flex-wrap gap-1.5 text-[10.5px] font-mono text-slate-500">
+              <span class="px-1.5 py-0.5 rounded bg-slate-100">${esc(p.kind)}</span>
+              <span class="px-1.5 py-0.5 rounded bg-slate-100">${esc(p.target_kind)}: ${esc(p.target_id)}</span>
+              <span class="px-1.5 py-0.5 rounded bg-slate-100">影响工作区 ${esc(affected)}</span>
+            </div>
+          </div>
+          <div class="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-end gap-2">
+            <button type="button" data-gk-action="inspect" data-proposal-id="${esc(p.proposal_id)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700">${canAct ? '查看 Diff / 审批' : canRollback ? '详情 / 回滚' : '查看详情'}</button>
+          </div>
+        </article>
+      `;
+    })
+    .join('');
+}
+
+function renderGkBudgetBarHtml(label, beforeVal, afterVal, capVal, unit) {
+  const beforeNum = Number(beforeVal || 0);
+  const afterNum = Number(afterVal || 0);
+  const cap = Math.max(1, Number(capVal || 1));
+  const pctBefore = Math.min(100, Math.round((beforeNum / cap) * 100));
+  const pctAfter = Math.min(100, Math.round((afterNum / cap) * 100));
+  const over = afterNum > cap;
+  return `
+    <div class="space-y-1">
+      <div class="flex items-center justify-between text-[11px]">
+        <span class="font-semibold text-slate-700">${esc(label)}</span>
+        <span class="font-mono ${over ? 'text-rose-700 font-bold' : 'text-slate-600'}">${esc(beforeNum)} -> ${esc(afterNum)} / ${esc(capVal)} ${esc(unit)}</span>
+      </div>
+      <div class="h-2 rounded-full bg-slate-100 overflow-hidden">
+        <div class="h-full ${over ? 'bg-rose-500' : 'bg-indigo-600'}" style="width:${pctAfter}%"></div>
+      </div>
+      <div class="text-[10px] text-slate-500">变更前占比 ${esc(pctBefore)}% · 变更后占比 ${esc(pctAfter)}%</div>
+    </div>
+  `;
+}
+
+function renderGkProposalModal() {
+  const m = state.gkProposalModal;
+  const titleEl = document.getElementById('gk-modal-title');
+  const badgesEl = document.getElementById('gk-modal-badges');
+  const diffPane = document.getElementById('gk-proposal-diff-pane');
+  const impactPane = document.getElementById('gk-proposal-impact-pane');
+  const errEl = document.getElementById('gk-modal-error');
+  const applyBtn = document.getElementById('gk-modal-apply-btn');
+  const rejectBtn = document.getElementById('gk-modal-reject-btn');
+  const rollbackBtn = document.getElementById('gk-modal-rollback-btn');
+  if (!diffPane || !impactPane) return;
+
+  const p = m?.proposal;
+  if (titleEl) titleEl.textContent = p ? `${p.title || p.kind} (${p.proposal_id})` : '变更提案详情';
+  if (badgesEl) {
+    if (p) {
+      const st = getGkStatusBadgeMeta(p.status);
+      badgesEl.innerHTML = `<span class="px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-800 text-[10px] font-semibold">${esc(getGkAutonomyLabel(p.autonomy_level))}</span><span class="px-2 py-0.5 rounded-full border ${st.cls} text-[10px] font-semibold">${esc(st.label)}</span>`;
+    } else {
+      badgesEl.innerHTML = '';
+    }
+  }
+  if (errEl) errEl.textContent = m?.error || '';
+  if (m?.loading && !p) {
+    diffPane.innerHTML = '<div class="p-4 rounded-xl border border-slate-200 bg-slate-50 text-slate-500">正在加载提案与 Dry-Run 校验...</div>';
+    impactPane.innerHTML = '';
+  } else if (p) {
+    const dry = m.dryRun || {};
+    const diffPretty = JSON.stringify(p.diff_json || {}, null, 2);
+    const evPretty = JSON.stringify(p.reason_evidence_json || {}, null, 2);
+    diffPane.innerHTML = `
+      <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+        <div class="font-bold text-slate-800">结构化 Diff 与变更目标</div>
+        <div class="text-[11px] text-slate-700 whitespace-pre-wrap">${esc(p.summary || '')}</div>
+        <div class="text-[10.5px] font-mono text-slate-500">目标：${esc(p.target_kind)} / ${esc(p.target_id)} · 基线 r${esc(p.base_revision || 0)}${p.applied_revision ? ` -> r${esc(p.applied_revision)}` : ''}</div>
+        <pre class="p-2.5 rounded-lg border border-slate-200 bg-white font-mono text-[10.5px] overflow-x-auto max-h-64 whitespace-pre-wrap break-all">${esc(diffPretty)}</pre>
+      </div>
+      <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-1.5">
+        <div class="font-bold text-slate-800">触发证据</div>
+        <pre class="p-2.5 rounded-lg border border-slate-200 bg-white font-mono text-[10.5px] overflow-x-auto max-h-40 whitespace-pre-wrap break-all">${esc(evPretty)}</pre>
+      </div>
+    `;
+    const affected = Array.isArray(dry.affected_workspace_ids)
+      ? dry.affected_workspace_ids
+      : Array.isArray(p.affected_workspace_ids)
+        ? p.affected_workspace_ids
+        : [];
+    const dryErrs = Array.isArray(dry.errors) ? dry.errors : [];
+    const needReplace = Boolean(dry.requires_replace_target);
+    impactPane.innerHTML = `
+      <div class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-3">
+        <div class="font-bold text-slate-800">容量与 T0 预算影响</div>
+        ${renderGkBudgetBarHtml('T0 规则字符预算', dry.t0_chars_before, dry.t0_chars_after, 1920, 'chars')}
+        ${renderGkBudgetBarHtml('单绑定 / 知识包容量', dry.binding_bytes_before, dry.binding_bytes_after, Number(state.gkAutomationSettings?.per_binding_max_bytes || 524288), 'B')}
+        ${dry.conflict ? '<div class="p-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-800 text-[11px] font-semibold">检测到基线版本冲突（409），请刷新后重试。</div>' : ''}
+        ${dry.redaction_hits > 0 ? `<div class="p-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-800 text-[11px] font-semibold">脱敏扫描命中 ${esc(dry.redaction_hits)} 处敏感信息，已阻断生效。</div>` : ''}
+        ${dryErrs.length ? `<div class="p-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 text-[11px] space-y-0.5">${dryErrs.map(e => `<div>• ${esc(e)}</div>`).join('')}</div>` : ''}
+        ${needReplace && p.status === 'PENDING' ? `<label class="block space-y-1 text-[11px]"><span class="font-semibold text-slate-700">目标列表已满，请指定被替换条目下标（replace_target_index）</span><input id="gk-modal-replace-idx" type="number" min="0" step="1" value="${esc(m.replaceTargetIndex)}" ${m.submitting ? 'disabled' : ''} class="w-32 px-2 py-1 rounded-lg border border-slate-300 font-mono" /></label>` : ''}
+      </div>
+      <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+        <div class="font-bold text-slate-800">受影响工作区 (${esc(affected.length)})</div>
+        ${affected.length ? `<div class="flex flex-wrap gap-1.5">${affected.map(id => `<span class="px-2 py-0.5 rounded-full border border-slate-200 bg-white font-mono text-[10.5px]">${esc(id)}</span>`).join('')}</div>` : '<div class="text-slate-500 text-[11px]">无直接受影响的下游工作区。</div>'}
+      </div>
+    `;
+  }
+
+  const busy = Boolean(m?.submitting || m?.loading);
+  const canAct = p?.status === 'PENDING';
+  const canRollback = p?.status === 'AUTO_APPLIED' || p?.status === 'APPROVED_APPLIED';
+  if (applyBtn) {
+    applyBtn.classList.toggle('hidden', !canAct);
+    applyBtn.disabled = busy;
+    applyBtn.textContent = m?.submitting ? '处理中...' : '批准生效';
+  }
+  if (rejectBtn) {
+    rejectBtn.classList.toggle('hidden', !canAct);
+    rejectBtn.disabled = busy;
+  }
+  if (rollbackBtn) {
+    rollbackBtn.classList.toggle('hidden', !canRollback);
+    rollbackBtn.disabled = busy;
+    rollbackBtn.textContent = m?.submitting ? '回滚中...' : '一键回滚';
+  }
+  setModalBusyUi('gk-proposal-modal', null, Boolean(m?.submitting));
+}
+
+async function openGkProposalModal(proposalId) {
+  const nextSeq = (state.gkProposalModal?.openSeq || 0) + 1;
+  state.gkProposalModal = {
+    open: true,
+    openSeq: nextSeq,
+    proposalId,
+    proposal: (state.gkProposals || []).find(x => x.proposal_id === proposalId) || null,
+    dryRun: null,
+    loading: true,
+    submitting: false,
+    replaceTargetIndex: '',
+    error: '',
+  };
+  openModal('gk-proposal-modal');
+  const bodyEl = document.getElementById('gk-proposal-modal-body');
+  if (bodyEl) bodyEl.scrollTop = 0;
+  renderGkProposalModal();
+  try {
+    const [detail, dry] = await Promise.all([
+      api.getGovernanceKnowledgeProposal(proposalId),
+      api.dryRunGovernanceKnowledgeProposal(proposalId, {}).catch(err => ({
+        ok: false,
+        errors: [err?.message || String(err)],
+      })),
+    ]);
+    if (state.gkProposalModal.openSeq !== nextSeq) return;
+    state.gkProposalModal.proposal = detail;
+    state.gkProposalModal.dryRun = dry;
+  } catch (err) {
+    if (state.gkProposalModal.openSeq === nextSeq) {
+      state.gkProposalModal.error = err?.message || String(err);
+    }
+  } finally {
+    if (state.gkProposalModal.openSeq === nextSeq) {
+      state.gkProposalModal.loading = false;
+      renderGkProposalModal();
+    }
+  }
+}
+
+async function handleGkProposalAction(action, proposalId) {
+  const m = state.gkProposalModal;
+  if (m.submitting) return;
+  const targetId = proposalId || m.proposalId;
+  if (!targetId) return;
+  m.submitting = true;
+  m.error = '';
+  renderGkProposalModal();
+  try {
+    if (action === 'apply') {
+      const idxRaw = String(m.replaceTargetIndex ?? '').trim();
+      const payload =
+        idxRaw !== '' && Number.isFinite(Number(idxRaw))
+          ? { replace_target_index: Math.max(0, Math.floor(Number(idxRaw))) }
+          : {};
+      const updated = await api.applyGovernanceKnowledgeProposal(targetId, payload);
+      m.proposal = updated;
+      toast(`提案 ${targetId} 已批准生效`);
+    } else if (action === 'reject') {
+      const updated = await api.rejectGovernanceKnowledgeProposal(targetId, {
+        cooldown_hours: 168,
+      });
+      m.proposal = updated;
+      toast(`提案 ${targetId} 已拒绝并进入冷却窗口`);
+    } else if (action === 'rollback') {
+      const updated = await api.rollbackGovernanceKnowledgeProposal(targetId);
+      m.proposal = updated;
+      toast(`提案 ${targetId} 已回滚至基线版本`);
+    }
+    await loadGkProposals();
+    if (m.open && m.proposalId === targetId) {
+      renderGkProposalModal();
+    }
+  } catch (err) {
+    m.error = err?.message || String(err);
+    toast(`提案操作失败: ${m.error}`, true);
+  } finally {
+    m.submitting = false;
+    renderGkProposalModal();
+  }
+}
+
+async function saveGkAutomationSettings(event) {
+  if (event && typeof event.preventDefault === 'function') event.preventDefault();
+  if (state.gkAutomationSettingsSaving) return;
+  const saveBtn = document.getElementById('gk-automation-settings-save');
+  state.gkAutomationSettingsSaving = true;
+  if (saveBtn) saveBtn.disabled = true;
+  try {
+    const payload = {
+      origin_default_sync_mode:
+        document.getElementById('gk-set-origin-mode')?.value || 'MANUAL',
+      auto_bind_autonomy_level:
+        document.getElementById('gk-set-auto-bind')?.value || 'L2_HUMAN_APPROVAL_REQUIRED',
+      freshness_barrier_failure_policy:
+        document.getElementById('gk-set-barrier-policy')?.value || 'WARN_AND_PROCEED',
+      per_binding_max_bytes: Number(
+        document.getElementById('gk-set-per-binding-bytes')?.value || 524288
+      ),
+      cold_binding_zero_hit_turns: Number(
+        document.getElementById('gk-set-cold-turns')?.value || 30
+      ),
+    };
+    const updated = await api.updateAutomationPolicySettings(payload);
+    state.gkAutomationSettings = updated;
+    hydrateGkAutomationSettingsForm();
+    toast('自治策略配置已保存');
+  } catch (err) {
+    toast(`保存自治策略失败: ${err?.message || err}`, true);
+  } finally {
+    state.gkAutomationSettingsSaving = false;
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
+document.getElementById('res-subtab-proposals')?.addEventListener('click', () => {
+  setResourcesSubTab('proposals');
+});
+document.getElementById('res-toolbar-filter-proposals')?.addEventListener('click', e => {
+  const pill = e.target?.closest?.('.gk-status-pill');
+  if (pill && pill.dataset?.gkStatus) {
+    state.gkProposalFilters.status = pill.dataset.gkStatus;
+    document.querySelectorAll('.gk-status-pill').forEach(el => {
+      const active = el.dataset?.gkStatus === state.gkProposalFilters.status;
+      el.classList.toggle('active', active);
+      el.classList.toggle('text-slate-600', !active);
+    });
+    loadGkProposals().catch(() => {});
+  }
+});
+document.getElementById('gk-filter-kind')?.addEventListener('change', e => {
+  state.gkProposalFilters.kind = e.target.value || 'all';
+  loadGkProposals().catch(() => {});
+});
+document.getElementById('gk-filter-q')?.addEventListener('input', e => {
+  state.gkProposalFilters.q = e.target.value || '';
+  renderGkProposalsView();
+});
+document.getElementById('gk-filter-reset')?.addEventListener('click', () => {
+  state.gkProposalFilters = { status: 'PENDING', kind: 'all', q: '' };
+  const kEl = document.getElementById('gk-filter-kind');
+  const qEl = document.getElementById('gk-filter-q');
+  if (kEl) kEl.value = 'all';
+  if (qEl) qEl.value = '';
+  document.querySelectorAll('.gk-status-pill').forEach(el => {
+    const active = el.dataset?.gkStatus === 'PENDING';
+    el.classList.toggle('active', active);
+    el.classList.toggle('text-slate-600', !active);
+  });
+  loadGkProposals().catch(() => {});
+});
+document.getElementById('gk-toggle-settings-btn')?.addEventListener('click', () => {
+  state.gkAutomationSettingsOpen = !state.gkAutomationSettingsOpen;
+  document
+    .getElementById('gk-automation-settings-panel')
+    ?.classList.toggle('hidden', !state.gkAutomationSettingsOpen);
+});
+document
+  .getElementById('gk-automation-settings-form')
+  ?.addEventListener('submit', saveGkAutomationSettings);
+document.getElementById('gk-proposals-grid')?.addEventListener('click', e => {
+  const btn = e.target?.closest?.('[data-gk-action="inspect"]');
+  if (btn?.dataset?.proposalId) {
+    openGkProposalModal(btn.dataset.proposalId);
+  }
+});
+document.getElementById('gk-proposal-modal')?.addEventListener('input', e => {
+  if (e.target?.id === 'gk-modal-replace-idx') {
+    state.gkProposalModal.replaceTargetIndex = e.target.value;
+  }
+});
+document.getElementById('gk-proposal-modal')?.addEventListener('click', e => {
+  const btn = e.target?.closest?.('[data-gk-action]');
+  if (!btn) return;
+  const action = btn.dataset.gkAction;
+  if (action === 'apply' || action === 'reject' || action === 'rollback') {
+    handleGkProposalAction(action, state.gkProposalModal.proposalId);
   }
 });

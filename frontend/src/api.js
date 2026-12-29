@@ -1519,6 +1519,80 @@ export class TaskFlowApiClient {
     );
   }
 
+  // v2.21 Phase 2 & Phase 3 — Unified governance/knowledge proposals, automation settings & auto-attach
+  listGovernanceKnowledgeProposals(params = {}) {
+    const qs = new URLSearchParams();
+    if (params.status && params.status !== 'all') qs.set('status', params.status);
+    if (params.kind && params.kind !== 'all') qs.set('kind', params.kind);
+    if (params.target_id) qs.set('target_id', params.target_id);
+    if (params.workspace_id) qs.set('workspace_id', params.workspace_id);
+    if (params.limit != null) qs.set('limit', String(params.limit));
+    if (params.offset != null) qs.set('offset', String(params.offset));
+    const q = qs.toString();
+    return this._request(`/governance-knowledge/proposals${q ? `?${q}` : ''}`);
+  }
+
+  getGovernanceKnowledgeProposal(proposalId) {
+    return this._request(`/governance-knowledge/proposals/${encodeURIComponent(proposalId)}`);
+  }
+
+  dryRunGovernanceKnowledgeProposal(proposalId, payload = {}) {
+    return this._request(
+      `/governance-knowledge/proposals/${encodeURIComponent(proposalId)}/dry-run`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
+
+  applyGovernanceKnowledgeProposal(proposalId, payload = {}) {
+    return this._request(
+      `/governance-knowledge/proposals/${encodeURIComponent(proposalId)}/apply`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
+
+  rejectGovernanceKnowledgeProposal(proposalId, payload = {}) {
+    return this._request(
+      `/governance-knowledge/proposals/${encodeURIComponent(proposalId)}/reject`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
+
+  rollbackGovernanceKnowledgeProposal(proposalId) {
+    return this._request(
+      `/governance-knowledge/proposals/${encodeURIComponent(proposalId)}/rollback`,
+      {
+        method: 'POST',
+      }
+    );
+  }
+
+  getAutomationPolicySettings() {
+    return this._request('/governance-knowledge/automation-settings');
+  }
+
+  updateAutomationPolicySettings(payload = {}) {
+    return this._request('/governance-knowledge/automation-settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  evaluateWorkspaceAutoAttach(wsId, payload = {}) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/auto-attach/evaluate`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
   // v2.14 Rev.2 Phase 1 — Offline workspace portability endpoints (Admin-only)
   preflightWorkspaceExport(wsId, payload = {}) {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/export/preflight`, {

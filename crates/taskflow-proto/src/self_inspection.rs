@@ -169,6 +169,15 @@ impl OriginSyncMode {
             Self::AutoOnIdle => "AUTO_ON_IDLE",
         }
     }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "MANUAL" => Some(Self::Manual),
+            "AUTO_ON_COMMIT" => Some(Self::AutoOnCommit),
+            "AUTO_ON_IDLE" => Some(Self::AutoOnIdle),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

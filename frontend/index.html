@@ -332,6 +332,10 @@
                     <span>共享知识库</span>
                     <span id="res-stat-knowledge" class="res-tab-badge">0</span>
                   </button>
+                  <button id="res-subtab-proposals" type="button" class="res-subtab px-3 py-1.5 rounded-md font-semibold text-slate-600 inline-flex items-center gap-1.5">
+                    <span>变更提案</span>
+                    <span id="res-stat-proposals" class="res-tab-badge">0</span>
+                  </button>
                 </div>
                 <div class="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
                   <span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-100 border border-slate-200" title="按资产统计的工作区挂载总次数（不含资产间跳板机依赖）">工作区挂载 <strong id="res-stat-ws-mounts" class="text-slate-900">0</strong></span>
@@ -419,6 +423,33 @@
                 <button id="skp-filter-reset" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">重置</button>
               </div>
             </div>
+            <div id="res-toolbar-filter-proposals" class="hidden p-3 bg-slate-50/40 rounded-b-2xl flex flex-wrap items-center justify-between gap-2.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <div class="inline-flex flex-wrap p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
+                  <button type="button" data-gk-status="PENDING" class="gk-status-pill active px-2.5 py-1 rounded-md font-semibold">待审批</button>
+                  <button type="button" data-gk-status="AUTO_APPLIED" class="gk-status-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">已自动生效</button>
+                  <button type="button" data-gk-status="APPROVED_APPLIED" class="gk-status-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">已批准</button>
+                  <button type="button" data-gk-status="REJECTED" class="gk-status-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">已拒绝</button>
+                  <button type="button" data-gk-status="ROLLED_BACK" class="gk-status-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">已回滚</button>
+                  <button type="button" data-gk-status="all" class="gk-status-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">全部</button>
+                </div>
+                <select id="gk-filter-kind" class="res-select px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                  <option value="all">全部类型</option>
+                  <option value="GOV_RULE_MERGE_OR_ADD">规范合并/新增</option>
+                  <option value="GOV_RULE_RETIRE_SUBSUMED">退役冗余规范</option>
+                  <option value="GOV_RULE_MARKER_FIX">修复标记文件</option>
+                  <option value="GOV_AUTO_BIND_WORKSPACE">自动绑定规范</option>
+                  <option value="SHARED_PACK_AUTO_REFRESH_BLOCKED">溯源刷新阻断</option>
+                  <option value="SHARED_PACK_PROMOTE_FROM_EXPORT">导出升格知识包</option>
+                  <option value="SHARED_BINDING_AUTO_ATTACH">共享自动建联</option>
+                  <option value="SHARED_BINDING_COLD_CLEANUP">冷绑定清理</option>
+                  <option value="SHARED_BINDING_UNPIN_UPGRADE">解除锁版升级</option>
+                </select>
+                <input id="gk-filter-q" placeholder="搜索提案标题 / 目标 ID..." class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white w-56" />
+                <button id="gk-filter-reset" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">重置</button>
+              </div>
+              <button id="gk-toggle-settings-btn" type="button" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold">自治策略配置</button>
+            </div>
           </div>
 
           <!-- Sub-view A: Shared Assets Catalog -->
@@ -468,6 +499,68 @@
               <span class="text-[11px] text-sky-800">支持 FOLLOW_LATEST 与 PINNED_REVISION 锁版保护</span>
             </div>
             <div id="skp-packs-grid" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4"></div>
+          </div>
+
+          <!-- Sub-view E: Unified Governance & Knowledge Proposals (v2.21 Phase 3) -->
+          <div id="res-subview-proposals" class="hidden space-y-4">
+            <div id="gk-summary-strip" class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div class="px-4 py-3 rounded-2xl border border-amber-200 bg-amber-50/70 text-amber-950 flex items-center justify-between">
+                <span class="font-semibold">待审批 (L2)</span>
+                <strong id="gk-sum-pending-l2" class="text-lg font-mono">0</strong>
+              </div>
+              <div class="px-4 py-3 rounded-2xl border border-emerald-200 bg-emerald-50/70 text-emerald-950 flex items-center justify-between">
+                <span class="font-semibold">已自动生效 (L1，可回滚)</span>
+                <strong id="gk-sum-auto-l1" class="text-lg font-mono">0</strong>
+              </div>
+              <div class="px-4 py-3 rounded-2xl border border-rose-200 bg-rose-50/70 text-rose-950 flex items-center justify-between">
+                <span class="font-semibold">配额隔离/陈旧告警</span>
+                <strong id="gk-sum-abnormal-bindings" class="text-lg font-mono">0</strong>
+              </div>
+            </div>
+            <div id="gk-automation-settings-panel" class="hidden p-4 rounded-2xl border border-indigo-200 bg-indigo-50/40 text-xs space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div class="font-bold text-slate-900">三级自治策略配置（L0 / L1 / L2）</div>
+                  <div class="text-[11px] text-slate-600">高影响变更（P0 不变式、REQUIRED 门禁新增、跨组放宽可见性、冷绑定清理、锁版升级）强制锁定为 L2 人工终验，不可降级。</div>
+                </div>
+              </div>
+              <form id="gk-automation-settings-form" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+                <label class="block space-y-1">
+                  <span class="text-slate-600 font-semibold">溯源包默认同步模式</span>
+                  <select id="gk-set-origin-mode" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white">
+                    <option value="MANUAL">MANUAL（手动）</option>
+                    <option value="AUTO_ON_COMMIT">AUTO_ON_COMMIT（提交时）</option>
+                    <option value="AUTO_ON_IDLE">AUTO_ON_IDLE（空闲时）</option>
+                  </select>
+                </label>
+                <label class="block space-y-1">
+                  <span class="text-slate-600 font-semibold">新工作区自动建联级别</span>
+                  <select id="gk-set-auto-bind" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white">
+                    <option value="L2_HUMAN_APPROVAL_REQUIRED">L2（仅生成提案）</option>
+                    <option value="L1_AUTO_VERIFIED_ROLLBACKABLE">L1（校验后自动生效）</option>
+                  </select>
+                </label>
+                <label class="block space-y-1">
+                  <span class="text-slate-600 font-semibold">轮前对齐失败策略</span>
+                  <select id="gk-set-barrier-policy" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white">
+                    <option value="WARN_AND_PROCEED">WARN_AND_PROCEED（告警放行）</option>
+                    <option value="BLOCK_ON_REQUIRED_GOV">BLOCK_ON_REQUIRED_GOV（阻断派发）</option>
+                  </select>
+                </label>
+                <label class="block space-y-1">
+                  <span class="text-slate-600 font-semibold">单绑定配额上限 (Bytes)</span>
+                  <input id="gk-set-per-binding-bytes" type="number" min="65536" max="1048576" step="1024" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono" />
+                </label>
+                <label class="block space-y-1">
+                  <span class="text-slate-600 font-semibold">降冷零命中阈值 (轮)</span>
+                  <input id="gk-set-cold-turns" type="number" min="5" max="200" step="1" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono" />
+                </label>
+                <div class="sm:col-span-2 lg:col-span-5 flex items-center justify-end gap-2">
+                  <button id="gk-automation-settings-save" type="submit" class="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-semibold">保存自治策略</button>
+                </div>
+              </form>
+            </div>
+            <div id="gk-proposals-grid" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4"></div>
           </div>
         </section>
 
@@ -3729,6 +3822,32 @@
       <div id="si-modal-live-banner" class="hidden px-5 py-2.5 border-b border-indigo-200 bg-indigo-50/80 text-indigo-950 shrink-0"></div>
       <div id="si-modal-error" class="hidden mx-5 mt-3 px-3 py-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 text-[11px] shrink-0"></div>
       <div id="si-modal-body" class="flex-1 min-h-0 overflow-y-auto p-5 space-y-3"></div>
+    </div>
+  </div>
+
+  <!-- v2.21 Phase 3 Proposal Diff & Budget Impact Modal (fixed-size) -->
+  <div id="gk-proposal-modal" role="dialog" aria-modal="true" aria-label="提案 Diff 与预算影响" class="hidden fixed inset-0 z-[57] bg-slate-900/45 items-center justify-center p-4">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-5xl h-[82vh] max-h-[82vh] flex flex-col overflow-hidden text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div class="min-w-0 flex items-center gap-2">
+          <span id="gk-modal-title" class="font-bold text-sm text-slate-900 truncate">变更提案详情</span>
+          <span id="gk-modal-badges" class="inline-flex items-center gap-1.5 shrink-0"></span>
+        </div>
+        <button type="button" data-close-modal="gk-proposal-modal" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 font-medium">关闭</button>
+      </div>
+      <div id="gk-proposal-modal-body" class="flex-1 min-h-0 overflow-y-auto p-5 grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div id="gk-proposal-diff-pane" class="space-y-3 min-w-0"></div>
+        <div id="gk-proposal-impact-pane" class="space-y-3 min-w-0"></div>
+      </div>
+      <div id="gk-proposal-modal-footer" class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div id="gk-modal-error" class="text-[11px] text-rose-700 font-medium min-w-0"></div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" id="gk-modal-reject-btn" data-gk-action="reject" class="hidden px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-700 font-semibold">拒绝（冷却防重）</button>
+          <button type="button" id="gk-modal-rollback-btn" data-gk-action="rollback" class="hidden px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">一键回滚</button>
+          <button type="button" id="gk-modal-apply-btn" data-gk-action="apply" class="hidden px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-semibold">批准生效</button>
+          <button type="button" data-close-modal="gk-proposal-modal" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600">关闭</button>
+        </div>
+      </div>
     </div>
   </div>
 

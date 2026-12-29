@@ -17,6 +17,7 @@ pub mod migration_orchestrator;
 pub mod node_registry;
 pub mod portability;
 pub mod portability_archive;
+pub mod proposals;
 pub mod resource_sync;
 pub mod review_orchestrator;
 pub mod self_inspection;

@@ -8,15 +8,14 @@ use taskflow_proto::{
     ApiErrorBody, CONTRACT_POINTER_MAX_JSON_BYTES, ContractPointerEntry, ContractPointerFileRef,
     DataRepoExportSnapshot, DataRepoSyncPolicy, DataStoreLayoutMode,
     MAX_KNOWLEDGE_PACK_TOTAL_BYTES, MAX_SHARED_DOC_BYTES, MAX_WORKSPACE_SHARED_TOTAL_BYTES,
-    NodeAdminStatus, NodeHealthStatus, OriginSyncMode, PER_BINDING_MAX_BYTES,
-    ResolvedSharedContextFile, ResolvedSharedContextFileSummary, ResolvedSharedContextPayload,
-    SHARED_SUMMARY_FILENAME, SharedBindingSyncHealth, SharedContextAnchorEntry,
-    SharedContextBindingSource, SharedContextBindingStatus, SharedKnowledgeEntryInput,
-    SharedMaterializationMode, SharedVersionMode, SyncWorkspaceSharedContextRequest,
-    SyncWorkspaceSharedContextResponse, TaskFlowError, TaskFlowResult, TaskItemStatus,
-    UpdateSharedKnowledgePackRequest, Workspace, WorkspaceContextExportPolicy,
-    WorkspaceSharedContextBindingInput, WorkspaceStatus, compute_sha256_hex,
-    compute_shared_context_bundle_digest, is_export_visible_to_workspace,
+    NodeAdminStatus, NodeHealthStatus, OriginSyncMode, ResolvedSharedContextFile,
+    ResolvedSharedContextFileSummary, ResolvedSharedContextPayload, SHARED_SUMMARY_FILENAME,
+    SharedBindingSyncHealth, SharedContextAnchorEntry, SharedContextBindingSource,
+    SharedContextBindingStatus, SharedKnowledgeEntryInput, SharedMaterializationMode,
+    SharedVersionMode, SyncWorkspaceSharedContextRequest, SyncWorkspaceSharedContextResponse,
+    TaskFlowError, TaskFlowResult, TaskItemStatus, UpdateSharedKnowledgePackRequest, Workspace,
+    WorkspaceContextExportPolicy, WorkspaceSharedContextBindingInput, WorkspaceStatus,
+    compute_sha256_hex, compute_shared_context_bundle_digest, is_export_visible_to_workspace,
     is_exportable_workspace_path, is_pack_visible_to_workspace, matches_export_policy_path,
     normalize_git_repo_url_for_topology, validate_shared_text_bytes,
 };
@@ -31,6 +30,7 @@ pub struct PreTurnFreshnessOutcome {
     pub gov_synced: bool,
     pub shared_synced: bool,
     pub warnings: Vec<String>,
+    pub blocked_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -300,6 +300,20 @@ pub async fn resolve_workspace_shared_context_with_options(
     let mut files: Vec<ResolvedSharedContextFile> = Vec::new();
     let mut contract_pointers: Vec<ContractPointerEntry> = Vec::new();
     let mut binding_statuses: Vec<SharedContextBindingStatus> = Vec::new();
+    let automation_settings = repo
+        .get_automation_policy_settings()
+        .await
+        .unwrap_or_default();
+    let effective_per_binding_max_bytes = automation_settings
+        .per_binding_max_bytes
+        .max(taskflow_proto::MIN_PER_BINDING_MAX_BYTES);
+    let sync_states_map: BTreeMap<String, taskflow_proto::SharedBindingSyncStateRecord> = repo
+        .list_shared_binding_sync_states(&consumer_ws.workspace_id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| (s.alias.to_ascii_lowercase(), s))
+        .collect();
     let consumer_ro_repos: BTreeMap<String, (String, String)> = {
         let mut m = BTreeMap::new();
         if let Some(ref pds) = consumer_ws.process_data_store
@@ -384,6 +398,8 @@ pub async fn resolve_workspace_shared_context_with_options(
                         quota_detail: None,
                         materialization_mode: SharedMaterializationMode::default(),
                         pointer_mount_path: None,
+                        zero_hit_streak: 0,
+                        is_cold: false,
                     });
                     continue;
                 };
@@ -423,6 +439,8 @@ pub async fn resolve_workspace_shared_context_with_options(
                         quota_detail: None,
                         materialization_mode: SharedMaterializationMode::default(),
                         pointer_mount_path: None,
+                        zero_hit_streak: 0,
+                        is_cold: false,
                     });
                     continue;
                 }
@@ -487,17 +505,17 @@ pub async fn resolve_workspace_shared_context_with_options(
                     });
                 }
                 raw_unisolated_bytes = raw_unisolated_bytes.saturating_add(b_bytes);
-                let exceeds_per_binding = b_bytes > PER_BINDING_MAX_BYTES as u64;
+                let exceeds_per_binding = b_bytes > effective_per_binding_max_bytes;
                 let exceeds_total = accepted_files_bytes
                     .saturating_add(b_bytes)
                     .saturating_add(SHARED_INDEX_HEADROOM_BYTES)
                     > MAX_WORKSPACE_SHARED_TOTAL_BYTES as u64;
-                let (sync_health, quota_detail, sync_warning) = if isolate_quota_overflow
+                let (mut sync_health, quota_detail, sync_warning) = if isolate_quota_overflow
                     && (exceeds_per_binding || exceeds_total)
                 {
                     let detail = if exceeds_per_binding {
                         format!(
-                            "QUOTA_ISOLATED: {b_bytes} > {PER_BINDING_MAX_BYTES} bytes (per-binding cap; stale/omitted)"
+                            "QUOTA_ISOLATED: {b_bytes} > {effective_per_binding_max_bytes} bytes (per-binding cap; stale/omitted)"
                         )
                     } else {
                         format!(
@@ -524,6 +542,12 @@ pub async fn resolve_workspace_shared_context_with_options(
                     files.extend(b_resolved_files);
                     (SharedBindingSyncHealth::Ok, None, None)
                 };
+                let st_rec = sync_states_map.get(&inp.alias.to_ascii_lowercase());
+                let b_zero_hit_streak = st_rec.map(|s| s.zero_hit_streak).unwrap_or(0);
+                let b_is_cold = st_rec.is_some_and(|s| s.is_cold);
+                if b_is_cold && sync_health == SharedBindingSyncHealth::Ok {
+                    sync_health = SharedBindingSyncHealth::Cold;
+                }
                 if !key_rel_paths.is_empty() {
                     anchor_hints.push(format!(
                         "{}({source_label}): {}",
@@ -579,6 +603,8 @@ pub async fn resolve_workspace_shared_context_with_options(
                         SharedMaterializationMode::Projected
                     },
                     pointer_mount_path: None,
+                    zero_hit_streak: b_zero_hit_streak,
+                    is_cold: b_is_cold,
                 });
             }
             SharedContextBindingSource::WorkspaceExport {
@@ -621,6 +647,8 @@ pub async fn resolve_workspace_shared_context_with_options(
                         quota_detail: None,
                         materialization_mode: SharedMaterializationMode::default(),
                         pointer_mount_path: None,
+                        zero_hit_streak: 0,
+                        is_cold: false,
                     });
                     continue;
                 };
@@ -666,6 +694,8 @@ pub async fn resolve_workspace_shared_context_with_options(
                         quota_detail: None,
                         materialization_mode: SharedMaterializationMode::default(),
                         pointer_mount_path: None,
+                        zero_hit_streak: 0,
+                        is_cold: false,
                     });
                     continue;
                 }
@@ -1025,17 +1055,17 @@ pub async fn resolve_workspace_shared_context_with_options(
                 }
 
                 raw_unisolated_bytes = raw_unisolated_bytes.saturating_add(b_bytes);
-                let exceeds_per_binding = b_bytes > PER_BINDING_MAX_BYTES as u64;
+                let exceeds_per_binding = b_bytes > effective_per_binding_max_bytes;
                 let exceeds_total = accepted_files_bytes
                     .saturating_add(b_bytes)
                     .saturating_add(SHARED_INDEX_HEADROOM_BYTES)
                     > MAX_WORKSPACE_SHARED_TOTAL_BYTES as u64;
-                let (sync_health, quota_detail, sync_warning) = if isolate_quota_overflow
+                let (mut sync_health, quota_detail, sync_warning) = if isolate_quota_overflow
                     && (exceeds_per_binding || exceeds_total)
                 {
                     let detail = if exceeds_per_binding {
                         format!(
-                            "QUOTA_ISOLATED: {b_bytes} > {PER_BINDING_MAX_BYTES} bytes (per-binding cap; stale/omitted)"
+                            "QUOTA_ISOLATED: {b_bytes} > {effective_per_binding_max_bytes} bytes (per-binding cap; stale/omitted)"
                         )
                     } else {
                         format!(
@@ -1062,6 +1092,12 @@ pub async fn resolve_workspace_shared_context_with_options(
                     files.extend(b_resolved_files);
                     (SharedBindingSyncHealth::Ok, None, None)
                 };
+                let st_rec = sync_states_map.get(&inp.alias.to_ascii_lowercase());
+                let b_zero_hit_streak = st_rec.map(|s| s.zero_hit_streak).unwrap_or(0);
+                let b_is_cold = st_rec.is_some_and(|s| s.is_cold);
+                if b_is_cold && sync_health == SharedBindingSyncHealth::Ok {
+                    sync_health = SharedBindingSyncHealth::Cold;
+                }
 
                 if !key_rel_paths.is_empty() {
                     anchor_hints.push(format!(
@@ -1121,6 +1157,8 @@ pub async fn resolve_workspace_shared_context_with_options(
                         binding_mat_mode
                     },
                     pointer_mount_path: binding_pointer_mount,
+                    zero_hit_streak: b_zero_hit_streak,
+                    is_cold: b_is_cold,
                 });
             }
         }
@@ -1196,7 +1234,35 @@ pub async fn sync_workspace_shared_context_to_node(
             "cannot sync shared context to simulated or empty endpoint".into(),
         ));
     }
-    let payload = Box::pin(resolve_workspace_shared_context_for_sync(repo, git_opt, ws)).await?;
+    let eval = Box::pin(resolve_workspace_shared_context(repo, git_opt, ws, None)).await?;
+    let sync_state_records: Vec<taskflow_proto::SharedBindingSyncStateRecord> = eval
+        .binding_statuses
+        .iter()
+        .map(|st| taskflow_proto::SharedBindingSyncStateRecord {
+            workspace_id: ws.workspace_id.clone(),
+            alias: st.alias.clone(),
+            binding_health_status: st.sync_health,
+            materialization_mode: st.materialization_mode,
+            last_sync_error: st
+                .quota_detail
+                .clone()
+                .or_else(|| st.warnings.first().cloned()),
+            zero_hit_streak: st.zero_hit_streak,
+            is_cold: st.is_cold,
+            updated_at: String::new(),
+        })
+        .collect();
+    if let Err(err) = repo
+        .upsert_shared_binding_sync_states(&ws.workspace_id, &sync_state_records)
+        .await
+    {
+        tracing::warn!(
+            workspace_id = %ws.workspace_id,
+            error = %err,
+            "failed persisting shared_binding_sync_states"
+        );
+    }
+    let payload = eval.payload;
     let req = SyncWorkspaceSharedContextRequest {
         workspace_id: ws.workspace_id.clone(),
         work_dir: Some(ws.work_dir.clone()),
@@ -1658,13 +1724,36 @@ pub async fn ensure_workspace_freshness_before_turn(
     if !gov_drifted && !shared_drifted {
         return outcome;
     }
+    let policy = repo
+        .get_automation_policy_settings()
+        .await
+        .map(|s| s.freshness_barrier_failure_policy)
+        .unwrap_or_default();
+    let has_required_gov = if gov_drifted
+        && policy == taskflow_proto::FreshnessBarrierFailurePolicy::BlockOnRequiredGov
+    {
+        repo.get_workspace_governance(workspace_id)
+            .await
+            .ok()
+            .and_then(|g| g.effective_policy)
+            .is_some_and(|ep| {
+                ep.guard_rules
+                    .iter()
+                    .any(|r| r.enforcement == taskflow_proto::GuardEnforcementMode::Required)
+            })
+    } else {
+        false
+    };
     let Some(ref node_id) = ws.assigned_node_id else {
         return outcome;
     };
     let Ok(node_view) = repo.get_node(node_id).await else {
         let msg = format!("freshness barrier: node '{node_id}' unavailable for {workspace_id}");
         tracing::warn!(workspace_id = %workspace_id, node_id = %node_id, "{msg}");
-        outcome.warnings.push(msg);
+        outcome.warnings.push(msg.clone());
+        if has_required_gov {
+            outcome.blocked_reason = Some(msg);
+        }
         return outcome;
     };
     let ep = node_view.node.endpoint.trim();
@@ -1678,7 +1767,10 @@ pub async fn ensure_workspace_freshness_before_turn(
             "freshness barrier deferred: node '{node_id}' unreachable (gov_drifted={gov_drifted}, shared_drifted={shared_drifted})"
         );
         tracing::warn!(workspace_id = %workspace_id, node_id = %node_id, "{msg}");
-        outcome.warnings.push(msg);
+        outcome.warnings.push(msg.clone());
+        if has_required_gov {
+            outcome.blocked_reason = Some(msg);
+        }
         return outcome;
     }
     let _ = tokio::time::timeout(FRESHNESS_BARRIER_TIMEOUT, async {
@@ -1751,6 +1843,13 @@ pub async fn ensure_workspace_freshness_before_turn(
         tracing::warn!(workspace_id = %workspace_id, "{msg}");
         outcome.warnings.push(msg);
     });
+    if has_required_gov && gov_drifted && !outcome.gov_synced {
+        let msg =
+            outcome.warnings.first().cloned().unwrap_or_else(|| {
+                format!("required governance drift not aligned for {workspace_id}")
+            });
+        outcome.blocked_reason = Some(msg);
+    }
     outcome
 }
 
@@ -1969,6 +2068,18 @@ async fn auto_sync_origin_knowledge_packs_on_commit_with_git(
             let _ = repo
                 .record_shared_knowledge_pack_auto_sync_failure(&pack.pack_id, &reason)
                 .await;
+            let affected_ws = repo
+                .list_shared_knowledge_pack_references(&pack.pack_id)
+                .await
+                .map(|refs| refs.into_iter().map(|r| r.workspace_id).collect())
+                .unwrap_or_default();
+            crate::proposals::emit_pack_auto_refresh_blocked_proposal(
+                repo,
+                &pack,
+                &reason,
+                affected_ws,
+            )
+            .await;
             continue;
         }
 
