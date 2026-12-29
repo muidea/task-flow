@@ -767,6 +767,8 @@ const state = {
     selectedRun: null,
     settings: null,
     loadSeq: 0,
+    summarySeq: 0,
+    pendingLatestRunId: null,
     stepsExpanded: false,
     livePollTimer: null,
     liveElapsedTimer: null,
@@ -6080,6 +6082,13 @@ async function refreshData(opts = {}) {
           ? ++state._clusterProfilesSeq
           : state._clusterProfilesSeq;
         const reqFedSeq = state.federation?.reqSeq || 0;
+        const shouldFetchSiSummary =
+          (slowDue || state.activeTab === 'overview' || !state.selfInspectionSummary) &&
+          typeof api.getSelfInspectionSummary === 'function';
+        const reqSiSeq =
+          shouldFetchSiSummary && state.selfInspection
+            ? (state.selfInspection.summarySeq = (state.selfInspection.summarySeq || 0) + 1)
+            : state.selfInspection?.summarySeq || 0;
 
         const [
           overview,
@@ -6125,11 +6134,9 @@ async function refreshData(opts = {}) {
                 () => null
               )
             : Promise.resolve(state.sharedKnowledgePacks),
-          slowDue || state.activeTab === 'overview' || !state.selfInspectionSummary
-            ? (typeof api.getSelfInspectionSummary === 'function'
-                ? api.getSelfInspectionSummary().catch(() => null)
-                : Promise.resolve(null))
-            : Promise.resolve(state.selfInspectionSummary),
+          shouldFetchSiSummary
+            ? api.getSelfInspectionSummary().catch(() => null)
+            : Promise.resolve(null),
           (slowDue ||
             state.activeTab === 'resources' ||
             (state.activeTab === 'topology' && state.topoSubView === 'federation')) &&
@@ -6157,11 +6164,17 @@ async function refreshData(opts = {}) {
           state.sharedKnowledgePacks = scPacks;
           state.sharedKnowledgePacksLoaded = true;
         }
-        if (siSummary && typeof siSummary === 'object') {
+        if (
+          shouldFetchSiSummary &&
+          siSummary &&
+          typeof siSummary === 'object' &&
+          (!state.selfInspection || reqSiSeq >= (state.selfInspection.summarySeq || 0))
+        ) {
           const prevSiRunning = Boolean(
             state.selfInspection?.wasRunning || state.selfInspectionSummary?.is_running
           );
           state.selfInspectionSummary = siSummary;
+          if (state.selfInspection) state.selfInspection.lastSummaryFetchedAt = Date.now();
           if (typeof syncSelfInspectionLivePollingFromSummary === 'function') {
             syncSelfInspectionLivePollingFromSummary(siSummary, prevSiRunning, {
               notifyOnFinish: true,
@@ -49421,6 +49434,24 @@ function getSiHealthBadgeMeta(score) {
   return { text: `告警 ${n}`, cls: 'bg-rose-50 text-rose-700 border-rose-200' };
 }
 
+function nextSiSummarySeq() {
+  const si = state.selfInspection;
+  if (!si) return 1;
+  si.summarySeq = (si.summarySeq || 0) + 1;
+  return si.summarySeq;
+}
+
+function acceptSiSummaryResponse(reqSiSeq, summary) {
+  const si = state.selfInspection;
+  if (!summary || typeof summary !== 'object') return false;
+  if (si && Number.isFinite(Number(reqSiSeq)) && reqSiSeq < (si.summarySeq || 0)) {
+    return false;
+  }
+  state.selfInspectionSummary = summary;
+  if (si) si.lastSummaryFetchedAt = Date.now();
+  return true;
+}
+
 const SI_LIVE_STAGE_META = {
   STAGE1_AGGREGATING: {
     step: 1,
@@ -49790,11 +49821,16 @@ async function pollSelfInspectionLiveOnce(seq) {
   if (typeof api === 'undefined' || typeof api.getSelfInspectionSummary !== 'function') return;
   si.livePollInFlight = true;
   try {
-    const prevRunning = Boolean(si.wasRunning || state.selfInspectionSummary?.is_running);
+    const reqSiSeq = nextSiSummarySeq();
     const summary = await api.getSelfInspectionSummary();
     if (seq !== si.livePollSeq) return;
-    state.selfInspectionSummary = summary;
-    si.lastSummaryFetchedAt = Date.now();
+    const prevRunning = Boolean(si.wasRunning || state.selfInspectionSummary?.is_running);
+    if (!acceptSiSummaryResponse(reqSiSeq, summary)) {
+      if (state.selfInspectionSummary?.is_running) {
+        scheduleNextSiLivePoll(seq);
+      }
+      return;
+    }
     if (summary?.is_running) {
       si.wasRunning = true;
       patchSiLiveBannerOnly();
@@ -49845,11 +49881,13 @@ async function handleSelfInspectionRunFinished(summary) {
     else toast(t.msg, t.isErr);
   }
   const latestRunId = summary?.latest_run?.run_id || null;
-  if (si.open && !si.saving) {
-    if (si.tab !== 'settings') {
+  if (si.open) {
+    patchSiModalHeaderAndBanner();
+    if (!si.saving && si.tab !== 'settings') {
+      si.pendingLatestRunId = null;
       await refreshSelfInspectionModalData({ preferRunId: latestRunId, selectLatest: true });
     } else {
-      patchSiModalHeaderAndBanner();
+      si.pendingLatestRunId = latestRunId || '__latest__';
       if (typeof api.listSelfInspectionRuns === 'function') {
         const runsResp = await api
           .listSelfInspectionRuns({ limit: 30, offset: 0 })
@@ -49954,6 +49992,7 @@ function resetSelfInspectionModalState() {
   state.selfInspection.dimFilter = 'all';
   state.selfInspection.statusFilter = 'open';
   state.selfInspection.classFilter = 'all';
+  state.selfInspection.pendingLatestRunId = null;
   state.selfInspection.stepsExpanded = false;
   if (!state.selfInspectionSummary?.is_running) {
     stopSiLiveTimers();
@@ -50096,14 +50135,19 @@ async function refreshSelfInspectionModalData(opts = {}) {
   state.selfInspection.error = null;
   renderSelfInspectionModal();
   try {
-    const prevRunning = Boolean(state.selfInspection.wasRunning || state.selfInspectionSummary?.is_running);
+    const reqSiSeq = nextSiSummarySeq();
     const [summary, runsResp, settings] = await Promise.all([
       api.getSelfInspectionSummary(),
       api.listSelfInspectionRuns({ limit: 30, offset: 0 }),
       api.getSelfInspectionSettings(),
     ]);
-    state.selfInspectionSummary = summary;
-    syncSelfInspectionLivePollingFromSummary(summary, prevRunning);
+    const prevRunning = Boolean(
+      state.selfInspection.wasRunning || state.selfInspectionSummary?.is_running
+    );
+    if (acceptSiSummaryResponse(reqSiSeq, summary)) {
+      syncSelfInspectionLivePollingFromSummary(summary, prevRunning);
+    }
+    const effectiveSummary = state.selfInspectionSummary;
     if (reqSeq !== state.selfInspection.loadSeq || !state.selfInspection.open) return;
     state.selfInspection.runs = Array.isArray(runsResp?.runs) ? runsResp.runs : [];
     state.selfInspection.settings = settings;
@@ -50117,10 +50161,11 @@ async function refreshSelfInspectionModalData(opts = {}) {
     const nextRun = targetRunId ? await api.getSelfInspectionRun(targetRunId) : null;
     if (reqSeq !== state.selfInspection.loadSeq || !state.selfInspection.open) return;
     state.selfInspection.selectedRun = nextRun;
+    state.selfInspection.pendingLatestRunId = null;
     if (
-      summary?.is_running &&
+      effectiveSummary?.is_running &&
       nextRun?.run_id &&
-      nextRun.run_id === summary?.active_run_id &&
+      nextRun.run_id === effectiveSummary?.active_run_id &&
       Array.isArray(nextRun.findings) &&
       nextRun.findings.length > 0
     ) {
@@ -50633,6 +50678,7 @@ async function handleSelfInspectionTriggerNow(fromModal = false) {
   if (state.activeTab === 'overview') renderOverview();
   if (state.selfInspection.open) renderSelfInspectionModal();
   try {
+    nextSiSummarySeq();
     const triggered = await api.triggerSelfInspectionRun({ run_stage2: directive });
     const newRunId = triggered?.run_id || null;
     if (directive === 'SKIP') {
@@ -50656,16 +50702,18 @@ async function handleSelfInspectionTriggerNow(fromModal = false) {
         }
       }
     }
+    const reqSiSeq = nextSiSummarySeq();
     const summary = await api.getSelfInspectionSummary().catch(() => null);
-    if (summary) state.selfInspectionSummary = summary;
+    acceptSiSummaryResponse(reqSiSeq, summary);
     if (state.selfInspection.open) {
       if (!state.selfInspection.saving) {
         state.selfInspection.tab = 'findings';
       }
       await refreshSelfInspectionModalData({ preferRunId: newRunId, selectLatest: true });
     }
-    if (summary?.is_running) {
-      syncSelfInspectionLivePollingFromSummary(summary, true);
+    const latestSummary = state.selfInspectionSummary;
+    if (latestSummary?.is_running) {
+      syncSelfInspectionLivePollingFromSummary(latestSummary, true);
     }
   } catch (err) {
     const msg = err?.message || '触发自检失败';
@@ -50710,6 +50758,7 @@ document.addEventListener('click', async e => {
     state.selfInspection.cancelling = true;
     renderSelfInspectionModal();
     try {
+      nextSiSummarySeq();
       await api.cancelSelfInspectionRun(targetRunId);
       toast(`已请求取消巡检 ${targetRunId}`);
       await refreshSelfInspectionModalData({ preferRunId: targetRunId });
@@ -50741,7 +50790,22 @@ document.addEventListener('click', async e => {
   }
   if (action === 'switch-tab') {
     if (state.selfInspection.saving) return;
-    state.selfInspection.tab = btn.getAttribute('data-si-tab') || 'findings';
+    const nextTab = btn.getAttribute('data-si-tab') || 'findings';
+    state.selfInspection.tab = nextTab;
+    if (
+      (nextTab === 'findings' || nextTab === 'history') &&
+      state.selfInspection.pendingLatestRunId
+    ) {
+      const pendingId = state.selfInspection.pendingLatestRunId;
+      state.selfInspection.pendingLatestRunId = null;
+      await refreshSelfInspectionModalData({
+        preferRunId: pendingId === '__latest__' ? null : pendingId,
+        selectLatest: true,
+      });
+      const bodyEl = document.getElementById('si-modal-body');
+      if (bodyEl) bodyEl.scrollTop = 0;
+      return;
+    }
     renderSelfInspectionModal();
     const bodyEl = document.getElementById('si-modal-body');
     if (bodyEl) bodyEl.scrollTop = 0;
@@ -50860,6 +50924,7 @@ document.addEventListener('click', async e => {
       const detail = await api.getSelfInspectionRun(runId);
       if (reqSeq !== state.selfInspection.loadSeq || !state.selfInspection.open) return;
       state.selfInspection.selectedRun = detail;
+      state.selfInspection.pendingLatestRunId = null;
     } catch (err) {
       if (reqSeq === state.selfInspection.loadSeq && state.selfInspection.open) {
         state.selfInspection.error = err?.message || '读取运行明细失败';
@@ -50946,12 +51011,19 @@ document.addEventListener('submit', async e => {
     submitBtn.textContent = '保存中...';
   }
   let savedOk = false;
+  let acceptedSavedSummary = null;
+  let prevSiRunningOnSave = false;
   try {
     state.selfInspection.settings = await api.updateSelfInspectionSettings(payload);
     savedOk = true;
-    state.selfInspectionSummary = await api
-      .getSelfInspectionSummary()
-      .catch(() => state.selfInspectionSummary);
+    const reqSiSeq = nextSiSummarySeq();
+    const nextSummary = await api.getSelfInspectionSummary().catch(() => null);
+    prevSiRunningOnSave = Boolean(
+      state.selfInspection.wasRunning || state.selfInspectionSummary?.is_running
+    );
+    if (acceptSiSummaryResponse(reqSiSeq, nextSummary)) {
+      acceptedSavedSummary = nextSummary;
+    }
     toast('已保存平台自检策略');
   } catch (err) {
     state.selfInspection.error = err?.message || '保存策略失败';
@@ -50960,9 +51032,15 @@ document.addEventListener('submit', async e => {
     state.selfInspection.saving = false;
     setModalBusyUi('self-inspection-modal', null, false);
     setSiTabsDisabled(false);
+    if (acceptedSavedSummary) {
+      syncSelfInspectionLivePollingFromSummary(acceptedSavedSummary, prevSiRunningOnSave, {
+        notifyOnFinish: true,
+      });
+    }
     if (savedOk && state.selfInspection.open) {
       renderSelfInspectionModal();
     } else if (!savedOk && state.selfInspection.open) {
+      patchSiModalHeaderAndBanner();
       if (errEl && state.selfInspection.error) {
         errEl.textContent = state.selfInspection.error;
         errEl.classList.remove('hidden');

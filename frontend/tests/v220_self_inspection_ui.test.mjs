@@ -1289,3 +1289,311 @@ test('v2.20.1 P0+P1+P2: live progress banner, polling lifecycle, settings preser
   assert.ok(domById.get('si-modal-health-badge').textContent.includes('79'));
   sandbox.stopSiLiveTimers();
 });
+
+test('v2.20.1 RCY-F8D79136C0F2 F-01 & F-02 regressions: summarySeq guard, refreshData non-cached slot, settings fail unlock, and pendingLatestRunId refresh', async () => {
+  // 1. Static guard on refreshData: must use shouldFetchSiSummary + Promise.resolve(null), never cached state.selfInspectionSummary.
+  const rdStart = appSrc.indexOf('const shouldFetchSiSummary =');
+  assert.ok(rdStart > 0, 'refreshData must compute shouldFetchSiSummary');
+  const rdSlice = appSrc.slice(rdStart, rdStart + 1600);
+  assert.ok(rdSlice.includes(': Promise.resolve(null),'));
+  assert.ok(!rdSlice.includes('Promise.resolve(state.selfInspectionSummary)'));
+  assert.ok(appSrc.includes('reqSiSeq >= (state.selfInspection.summarySeq || 0)'));
+
+  const start = appSrc.indexOf('const SI_DIM_LABELS = {');
+  const snippet = appSrc.slice(start);
+
+  const domById = new Map();
+  const makeEl = (id, props = {}) => {
+    const cls = new Set(['hidden']);
+    const el = {
+      id,
+      value: 'AUTO',
+      checked: true,
+      textContent: '',
+      innerHTML: '',
+      outerHTML: '',
+      disabled: false,
+      scrollTop: 0,
+      classList: {
+        add: (...c) => c.forEach(x => cls.add(x)),
+        remove: (...c) => c.forEach(x => cls.delete(x)),
+        contains: c => cls.has(c),
+      },
+      querySelectorAll: () => [],
+      ...props,
+    };
+    domById.set(id, el);
+    return el;
+  };
+  const bannerEl = makeEl('si-modal-live-banner');
+  const trigBtn = makeEl('si-trigger-btn');
+  const trigSel = makeEl('si-trigger-stage2-select', { value: 'AUTO' });
+  makeEl('si-cancel-btn');
+  makeEl('si-modal-health-badge');
+  makeEl('si-modal-stage2-badge');
+  const bodyEl = makeEl('si-modal-body');
+  const errEl = makeEl('si-modal-error');
+  makeEl('si-modal-tabs');
+  makeEl('overview-self-inspection-card');
+  makeEl('si-set-enabled', { checked: true });
+  makeEl('si-set-schedule-mode', { value: 'DAILY_TIME' });
+  makeEl('si-set-interval-hours', { value: '24' });
+  makeEl('si-set-daily-time', { value: '03:00' });
+  makeEl('si-set-min-turns', { value: '3' });
+  makeEl('si-set-stage2-mode', { value: 'READONLY_ACP_ON_SELF_WS' });
+  makeEl('si-set-idle-quiet', { value: '15' });
+  makeEl('si-self-dev-ws', { value: 'WS-1' });
+  makeEl('si-set-yield', { checked: true });
+  makeEl('si-set-auto-mode', { value: 'SUGGEST_ONLY' });
+  makeEl('si-set-auto-min-sev', { value: 'P1' });
+  makeEl('si-set-auto-conf', { value: '0.8' });
+  makeEl('si-set-auto-ws', { value: '2' });
+  makeEl('si-set-auto-occ', { value: '5' });
+  makeEl('si-set-auto-cfg-occ', { value: '3' });
+  makeEl('si-set-max-drafts', { value: '3' });
+  makeEl('si-set-max-todos', { value: '5' });
+  makeEl('si-auto-target-ws', { value: 'WS-1' });
+  makeEl('si-set-req-stage2', { checked: true });
+
+  const listeners = {};
+  const toasts = [];
+  const scheduled = [];
+  let nextTid = 1;
+  let resolveStalePoll;
+  let resolveStaleRunningPoll;
+  let summaryMode = 'stale-false';
+  let runFetchCount = 0;
+
+  const runningSummary = {
+    is_running: true,
+    active_run_id: 'SIR-NEW',
+    health_score: 64,
+    stage2_mode: 'READONLY_ACP_ON_SELF_WS',
+    live_progress: {
+      run_id: 'SIR-NEW',
+      stage: 'STAGE2_EXPLORING',
+      elapsed_ms: 5000,
+      timeout_secs: 300,
+      tool_calls_count: 2,
+      recent_steps: [],
+      last_heartbeat_at: new Date().toISOString(),
+    },
+    latest_run: { run_id: 'SIR-NEW', stage1_health_score: 64, status: 'RUNNING_STAGE2' },
+  };
+  const finishedSummary = {
+    is_running: false,
+    active_run_id: null,
+    health_score: 88,
+    stage2_mode: 'READONLY_ACP_ON_SELF_WS',
+    live_progress: null,
+    latest_run: {
+      run_id: 'SIR-NEW',
+      stage1_health_score: 88,
+      stage2_status: 'COMPLETED',
+      status: 'COMPLETED',
+    },
+  };
+
+  const sandbox = {
+    state: {
+      activeTab: 'overview',
+      allWorkspaces: [],
+      nodes: [],
+      resources: [],
+      selfInspectionSummary: runningSummary,
+      selfInspection: {
+        open: true,
+        tab: 'findings',
+        dimFilter: 'all',
+        statusFilter: 'open',
+        classFilter: 'all',
+        loading: false,
+        triggering: false,
+        cancelling: false,
+        saving: false,
+        error: null,
+        runs: [],
+        selectedRun: {
+          run_id: 'SIR-NEW',
+          trigger_kind: 'MANUAL',
+          active_turns_count: 5,
+          duration_ms: 100,
+          stage1_health_score: 64,
+          stage2_status: 'RUNNING',
+          stage2_summary: null,
+          findings: [],
+        },
+        settings: { enabled: true },
+        loadSeq: 0,
+        summarySeq: 0,
+        pendingLatestRunId: null,
+        stepsExpanded: false,
+        livePollTimer: null,
+        liveElapsedTimer: null,
+        livePollSeq: 1,
+        livePollInFlight: false,
+        lastSummaryFetchedAt: Date.now(),
+        liveRunStage1HydratedId: null,
+        wasRunning: true,
+        actionInFlight: new Set(),
+      },
+    },
+    api: {
+      triggerSelfInspectionRun: async () => ({ run_id: 'SIR-NEW', status: 'RUNNING_STAGE1' }),
+      getSelfInspectionSummary: () => {
+        if (summaryMode === 'stale-false') {
+          return new Promise(r => {
+            resolveStalePoll = r;
+          });
+        }
+        if (summaryMode === 'stale-true') {
+          return new Promise(r => {
+            resolveStaleRunningPoll = r;
+          });
+        }
+        if (summaryMode === 'running') return Promise.resolve(runningSummary);
+        return Promise.resolve(finishedSummary);
+      },
+      getSelfInspectionRun: async id => {
+        runFetchCount++;
+        if (summaryMode === 'running') {
+          return {
+            run_id: id,
+            trigger_kind: 'MANUAL',
+            active_turns_count: 5,
+            duration_ms: 200,
+            stage1_health_score: 64,
+            status: 'RUNNING_STAGE2',
+            stage2_status: 'RUNNING',
+            stage2_summary: null,
+            findings: [],
+          };
+        }
+        return {
+          run_id: id,
+          trigger_kind: 'MANUAL',
+          active_turns_count: 5,
+          duration_ms: 12000,
+          stage1_health_score: 88,
+          status: 'COMPLETED',
+          stage2_status: 'COMPLETED',
+          stage2_summary: { executive_summary: 'FINAL_STAGE2_DIAGNOSIS' },
+          findings: [],
+        };
+      },
+      listSelfInspectionRuns: async () => ({ runs: [finishedSummary.latest_run] }),
+      getSelfInspectionSettings: async () => ({ enabled: true }),
+      updateSelfInspectionSettings: async () => {
+        throw new Error('save rejected');
+      },
+    },
+    document: {
+      getElementById: id => domById.get(id) || null,
+      querySelectorAll: () => [],
+      addEventListener: (ev, fn) => {
+        listeners[ev] = fn;
+      },
+    },
+    setModalBusyUi: () => {},
+    openModal: () => {},
+    closeModal: () => {},
+    renderOverview: () => {},
+    toast: (msg, isErr) => toasts.push({ msg, isErr }),
+    esc: s => String(s ?? ''),
+    setTimeout: (fn, ms) => {
+      const id = nextTid++;
+      scheduled.push({ id, fn, ms, type: 'timeout' });
+      return id;
+    },
+    clearTimeout: () => {},
+    setInterval: (fn, ms) => {
+      const id = nextTid++;
+      scheduled.push({ id, fn, ms, type: 'interval' });
+      return id;
+    },
+    clearInterval: () => {},
+    Date,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(snippet, sandbox);
+
+  const flush = async () => {
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  };
+
+  // F-01a: In-flight stale poll returning is_running=false after a newer trigger must be ignored (no false stop / toast).
+  const stalePollPromise = sandbox.pollSelfInspectionLiveOnce(1);
+  sandbox.state.selfInspectionSummary = { is_running: false };
+  summaryMode = 'running';
+  await sandbox.handleSelfInspectionTriggerNow(true);
+  toasts.length = 0;
+  resolveStalePoll(finishedSummary);
+  await stalePollPromise;
+  await flush();
+  assert.equal(sandbox.state.selfInspectionSummary.is_running, true);
+  assert.equal(sandbox.state.selfInspection.wasRunning, true);
+  assert.equal(
+    toasts.some(t => t.msg.includes('已完成')),
+    false,
+    'stale poll must not trigger terminal toast'
+  );
+
+  // F-01b: Stale running=true response arriving after terminal summary must not roll back status or duplicate toast.
+  sandbox.state.selfInspection.livePollInFlight = false;
+  sandbox.state.selfInspection.livePollSeq = 2;
+  summaryMode = 'stale-true';
+  const staleTruePromise = sandbox.pollSelfInspectionLiveOnce(2);
+  summaryMode = 'finished';
+  await sandbox.refreshSelfInspectionModalData({ selectLatest: true });
+  resolveStaleRunningPoll(runningSummary);
+  await staleTruePromise;
+  await flush();
+  assert.equal(sandbox.state.selfInspectionSummary.is_running, false);
+
+  // F-02: Finish arriving during settings save failure must hide live banner, unlock trigger controls,
+  // preserve edited form DOM, record pendingLatestRunId, and auto-refresh findings on switch-tab.
+  sandbox.state.selfInspectionSummary = runningSummary;
+  sandbox.state.selfInspection.wasRunning = true;
+  sandbox.state.selfInspection.tab = 'settings';
+  sandbox.state.selfInspection.selectedRun = {
+    run_id: 'SIR-NEW',
+    stage1_health_score: 64,
+    stage2_summary: null,
+    findings: [],
+  };
+  sandbox.renderSelfInspectionModal();
+  assert.equal(bannerEl.classList.contains('hidden'), false);
+  assert.equal(trigBtn.disabled, true);
+  assert.equal(trigSel.disabled, true);
+
+  bodyEl.innerHTML = '<form id="si-settings-form">edited-draft</form>';
+  const submitBtn = { disabled: false, textContent: '保存策略' };
+  const submitPromise = listeners.submit({
+    target: { id: 'si-settings-form', querySelector: () => submitBtn },
+    preventDefault() {},
+  });
+  // Run finishes while saving === true.
+  sandbox.state.selfInspectionSummary = finishedSummary;
+  await sandbox.handleSelfInspectionRunFinished(finishedSummary);
+  await submitPromise;
+  assert.equal(bannerEl.classList.contains('hidden'), true);
+  assert.equal(trigBtn.disabled, false);
+  assert.equal(trigBtn.textContent, '立即自检');
+  assert.equal(trigSel.disabled, false);
+  assert.equal(bodyEl.innerHTML, '<form id="si-settings-form">edited-draft</form>');
+  assert.equal(errEl.textContent, 'save rejected');
+  assert.equal(sandbox.state.selfInspection.pendingLatestRunId, 'SIR-NEW');
+
+  const fetchesBeforeSwitch = runFetchCount;
+  await listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: k => (k === 'data-si-action' ? 'switch-tab' : 'findings'),
+      }),
+    },
+  });
+  assert.equal(sandbox.state.selfInspection.tab, 'findings');
+  assert.equal(sandbox.state.selfInspection.pendingLatestRunId, null);
+  assert.ok(runFetchCount > fetchesBeforeSwitch);
+  assert.ok(bodyEl.innerHTML.includes('FINAL_STAGE2_DIAGNOSIS'));
+});
