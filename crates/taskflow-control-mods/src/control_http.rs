@@ -15395,6 +15395,22 @@ async fn submit_workspace_turn_inner(
         }
     }
 
+    if !needs_start_or_resume {
+        let freshness = crate::shared_context_sync::ensure_workspace_freshness_before_turn(
+            &lease,
+            Some(&s.git_handle),
+            &s.transport,
+            &ws_id,
+        )
+        .await;
+        if !freshness.warnings.is_empty() {
+            tracing::warn!(
+                workspace_id = %ws_id,
+                warnings = ?freshness.warnings,
+                "pre-turn freshness barrier completed with warnings"
+            );
+        }
+    }
     let ws = lease.get_workspace(&ws_id).await?;
     match Box::pin(execute_prepared_workspace_turn(
         s,

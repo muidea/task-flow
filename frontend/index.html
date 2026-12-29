@@ -3355,6 +3355,25 @@
           <label for="skp-desc" class="block font-semibold text-slate-700 mb-1">说明</label>
           <input id="skp-desc" placeholder="简述该知识包承载的公共规范或契约文档..." class="w-full px-3 py-1.5 border border-slate-200 rounded-lg" />
         </div>
+        <div id="skp-origin-sync-wrap" class="hidden p-3 rounded-xl border border-sky-200 bg-sky-50/50 space-y-2 text-[11px]">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="font-bold text-sky-900">溯源自动同步（v2.21）</div>
+            <span id="skp-origin-source-badge" class="badge-mono text-[10px] text-sky-800"></span>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <label for="skp-origin-sync-mode" class="font-semibold text-slate-700">同步模式</label>
+            <select id="skp-origin-sync-mode" class="px-2.5 py-1 border border-slate-200 rounded-lg bg-white text-[11px]">
+              <option value="MANUAL">手动同步 (MANUAL)</option>
+              <option value="AUTO_ON_COMMIT">提交时自动刷新 (AUTO_ON_COMMIT)</option>
+              <option value="AUTO_ON_IDLE">空闲时自动刷新 (AUTO_ON_IDLE)</option>
+            </select>
+            <label id="skp-origin-resume-wrap" class="hidden items-center gap-1.5 text-amber-900 font-medium cursor-pointer">
+              <input type="checkbox" id="skp-origin-resume-auto-sync" class="rounded border-amber-300" />
+              <span>保存时恢复自动同步</span>
+            </label>
+          </div>
+          <div id="skp-origin-error-banner" class="hidden p-2 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-[10.5px] leading-relaxed"></div>
+        </div>
         <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex flex-wrap items-center gap-2">

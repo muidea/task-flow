@@ -1349,7 +1349,7 @@ test('resources audit regressions: SKP active pill CSS, nav count, Chinese comma
   domById.get('skp-visibility').value = 'EXPLICIT_WORKSPACES';
   domById.get('skp-allowed-ws').value = 'WS-A，WS-B';
   await hooks.submitSharedKnowledgePackForm();
-  assert.ok(toasts.some(t => t.isError && t.msg.includes('跳过超 1 MiB 配额 1 个: WS-OVER')));
+  assert.ok(toasts.some(t => t.isError && t.msg.includes('配额隔离 1 个: WS-OVER')));
 
   // 5. Static checks for splitCsvOrLines Chinese comma, sharedKnowledgePacksLoaded, and live preview update
   assert.match(appCodeRaw, /split\(\/\[\\r\\n,，\]\+\/\)/);
@@ -1462,4 +1462,90 @@ test('Batch 3 P2-1: exclude_globs round-trip, hit telemetry badge, f/e rev tag, 
   assert.equal(domById.get('skp-slug').value, 'ws-promo-1-pack');
   assert.equal(domById.get('skp-name').value, 'Promo Source 沉淀规范');
   assert.equal(domById.get('skp-owner-group').value, 'platform');
+});
+
+test('v2.21 Phase 1: context drawer shows QUOTA_ISOLATED read-only badge and origin pack modal manages auto-sync mode & pause state', async () => {
+  let lastUpdatePayload = null;
+  const packRecord = {
+    pack_id: 'skp-origin-auto',
+    slug: 'origin-auto',
+    name: 'Origin Auto Pack',
+    owner_group: 'core',
+    visibility: 'ALL_WORKSPACES',
+    allowed_workspace_ids: [],
+    tags: [],
+    description: '',
+    revision: 2,
+    entries: [{ path: 'api.md', title: 'API', content_markdown: '# API\n' }],
+    bound_workspace_count: 1,
+    origin_metadata: {
+      origin_workspace_id: 'WS-UP',
+      origin_rel_paths: ['artifacts/api.md'],
+      origin_content_digest: '0123456789abcdef',
+      synced_at: '2026-12-29T00:00:00Z',
+      sync_mode: 'AUTO_ON_COMMIT',
+      auto_sync_paused: true,
+      last_auto_sync_error: 'secret redaction hit (1)',
+    },
+  };
+  const { hooks, domById } = createSharingHarness({
+    getSharedKnowledgePack: async () => plain(packRecord),
+    listSharedKnowledgePackReferences: async () => [],
+    listSharedKnowledgePackRevisions: async () => [],
+    listSharedKnowledgePacks: async () => [plain(packRecord)],
+    updateSharedKnowledgePack: async (_id, payload) => {
+      lastUpdatePayload = payload;
+      return { pack: plain(packRecord), dispatched_count: 1, pending_sync_count: 0, skipped_quota_workspace_ids: [] };
+    },
+  });
+
+  // 1) Read-only context drawer displays QUOTA_ISOLATED without mutating controls or inline handlers
+  hooks.state.wsSharedContextById = {
+    'WS-Q': {
+      shared_context_digest: 'abcd1234',
+      pending_sync: false,
+      bindings: [
+        {
+          alias: 'huge_exp',
+          source_label: 'ws:WS-HUGE@e1',
+          version_mode: 'FOLLOW_LATEST',
+          authorized: true,
+          sync_health: 'QUOTA_ISOLATED',
+          quota_detail: 'QUOTA_ISOLATED: 600000 > 524288 bytes',
+        },
+      ],
+      files: [],
+    },
+  };
+  const drawerHtml = hooks.renderContextDrawerSharedContextReadOnlyHtml('WS-Q');
+  assert.ok(drawerHtml.includes('配额隔离'));
+  assert.ok(drawerHtml.includes('QUOTA_ISOLATED: 600000 &gt; 524288 bytes'));
+  assert.ok(!/<button\b/i.test(drawerHtml));
+  assert.ok(!/\son[a-z]+\s*=/i.test(drawerHtml));
+
+  // 2) Origin pack card displays paused badge
+  hooks.state.sharedKnowledgePacks = [plain(packRecord)];
+  hooks.state.sharedKnowledgePacksLoaded = true;
+  hooks.setResourcesSubTab('knowledge');
+  assert.ok(domById.get('skp-packs-grid').innerHTML.includes('自动同步已暂停'));
+
+  // 3) Opening modal hydrates sync_mode and pause warning; resuming submits auto_sync_paused=false
+  await hooks.openSharedKnowledgePackModal('skp-origin-auto');
+  assert.equal(domById.get('skp-origin-sync-wrap').classList.contains('hidden'), false);
+  assert.equal(domById.get('skp-origin-sync-mode').value, 'AUTO_ON_COMMIT');
+  assert.equal(domById.get('skp-origin-error-banner').classList.contains('hidden'), false);
+  assert.ok(domById.get('skp-origin-error-banner').textContent.includes('secret redaction hit'));
+  domById.get('skp-origin-resume-auto-sync').checked = true;
+  await hooks.submitSharedKnowledgePackForm();
+  assert.equal(lastUpdatePayload.origin_metadata.sync_mode, 'AUTO_ON_COMMIT');
+  assert.equal(lastUpdatePayload.origin_metadata.auto_sync_paused, false);
+  assert.equal(lastUpdatePayload.origin_metadata.last_auto_sync_error, null);
+  assert.equal(lastUpdatePayload.origin_metadata.origin_content_digest, '0123456789abcdef');
+  assert.equal(lastUpdatePayload.origin_metadata.synced_at, '2026-12-29T00:00:00Z');
+
+  // 4) Opening create modal without origin metadata hides & resets panel
+  await hooks.openSharedKnowledgePackModal(null);
+  assert.equal(domById.get('skp-origin-sync-wrap').classList.contains('hidden'), true);
+  assert.equal(domById.get('skp-origin-sync-mode').value, 'MANUAL');
+  assert.equal(domById.get('skp-origin-resume-auto-sync').checked, false);
 });

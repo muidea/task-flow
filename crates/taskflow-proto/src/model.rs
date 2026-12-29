@@ -3072,6 +3072,10 @@ pub struct PersistedSessionAnchorCursor {
     pub recent_failed_guard_ids: Vec<String>,
     #[serde(default)]
     pub last_layout_hint_generation: u64,
+    #[serde(default)]
+    pub last_shared_context_digest: Option<String>,
+    #[serde(default)]
+    pub last_shared_alias_versions: BTreeMap<String, String>,
 }
 
 /// Gitignored `.taskflow/runtime_state.json` for unexpected crash/reboot recovery.

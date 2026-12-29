@@ -152,6 +152,25 @@ pub struct TurnTelemetryEventRecord {
     pub recorded_at: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OriginSyncMode {
+    #[default]
+    Manual,
+    AutoOnCommit,
+    AutoOnIdle,
+}
+
+impl OriginSyncMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Manual => "MANUAL",
+            Self::AutoOnCommit => "AUTO_ON_COMMIT",
+            Self::AutoOnIdle => "AUTO_ON_IDLE",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedPackOriginMetadata {
     pub origin_workspace_id: String,
@@ -160,6 +179,12 @@ pub struct SharedPackOriginMetadata {
     /// Deterministic SHA-256 prefix (16 hex chars) computed over sorted `origin_rel_paths`.
     pub origin_content_digest: String,
     pub synced_at: String,
+    #[serde(default)]
+    pub sync_mode: OriginSyncMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_auto_sync_error: Option<String>,
+    #[serde(default)]
+    pub auto_sync_paused: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

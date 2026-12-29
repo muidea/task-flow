@@ -217,22 +217,59 @@ pub(crate) async fn update_shared_knowledge_pack(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let entries_updated = req.entries.is_some();
-    let explicit_origin = req.origin_metadata.is_some();
+    let existing = lease.get_shared_knowledge_pack(&pack_id).await?;
+    let norm_entry_path = |raw: &str| -> String {
+        raw.trim()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_string()
+    };
+    let entries_actually_changed = match (&req.entries, existing.as_ref()) {
+        (Some(next_entries), Some(ex)) => {
+            next_entries.len() != ex.entries.len()
+                || next_entries.iter().zip(ex.entries.iter()).any(|(n, e)| {
+                    norm_entry_path(&n.path) != norm_entry_path(&e.path)
+                        || n.content_markdown != e.content_markdown
+                })
+        }
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    let normalize_origin_paths = |paths: &[String]| -> Vec<String> {
+        let mut out: Vec<String> = paths
+            .iter()
+            .map(|r| norm_entry_path(r))
+            .filter(|p| !p.is_empty())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    };
+    let origin_target_changed = match (
+        &req.origin_metadata,
+        existing.as_ref().and_then(|e| e.origin_metadata.as_ref()),
+    ) {
+        (Some(next), Some(prev)) => {
+            next.origin_workspace_id.trim() != prev.origin_workspace_id.trim()
+                || normalize_origin_paths(&next.origin_rel_paths)
+                    != normalize_origin_paths(&prev.origin_rel_paths)
+        }
+        (Some(_), None) => true,
+        _ => false,
+    };
     if req.origin_metadata.is_none()
-        && entries_updated
-        && let Some(existing) = lease.get_shared_knowledge_pack(&pack_id).await?
+        && req.entries.is_some()
+        && let Some(ex) = existing.as_ref()
     {
-        req.origin_metadata = existing.origin_metadata;
+        req.origin_metadata = ex.origin_metadata.clone();
     }
     if req.origin_metadata.is_some() {
-        populate_pack_origin_metadata(
-            &s,
-            &lease,
-            &mut req.origin_metadata,
-            entries_updated || explicit_origin,
-        )
-        .await?;
+        let digest_empty = req
+            .origin_metadata
+            .as_ref()
+            .is_some_and(|m| m.origin_content_digest.trim().is_empty());
+        let force_refresh = entries_actually_changed || origin_target_changed || digest_empty;
+        populate_pack_origin_metadata(&s, &lease, &mut req.origin_metadata, force_refresh).await?;
     }
     let (pack, affected) = lease.update_shared_knowledge_pack(&pack_id, req).await?;
     let (dispatched_count, pending_sync_count, skipped_quota_workspace_ids) =
@@ -501,12 +538,13 @@ pub(crate) async fn put_workspace_shared_context_bindings(
             }
         }
     }
-    // Pre-validate total materialized size before persisting.
-    let pre_eval = crate::shared_context_sync::resolve_workspace_shared_context(
+    // Pre-validate total materialized size before persisting (strict unisolated check).
+    let pre_eval = crate::shared_context_sync::resolve_workspace_shared_context_with_options(
         &lease,
         Some(&*git_lease),
         &ws,
         Some(&req.bindings),
+        false,
     )
     .await?;
     if pre_eval.total_bytes > MAX_WORKSPACE_SHARED_TOTAL_BYTES as u64 {

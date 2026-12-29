@@ -4290,6 +4290,21 @@ async fn dispatch_reused_idle_queued_turn(
             )
             .await;
     }
+    let freshness = crate::shared_context_sync::ensure_workspace_freshness_before_turn(
+        lease,
+        git_handle,
+        transport,
+        workspace_id,
+    )
+    .await;
+    if !freshness.warnings.is_empty() {
+        tracing::warn!(
+            workspace_id = %workspace_id,
+            queue_id = %qt.queue_id,
+            warnings = ?freshness.warnings,
+            "queued-turn pre-turn freshness barrier completed with warnings"
+        );
+    }
     let marked_running_seq = lease
         .mark_session_idle_item_running_seq(workspace_id, &updated_item.item_id)
         .await

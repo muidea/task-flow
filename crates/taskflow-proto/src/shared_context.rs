@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 pub const MAX_SHARED_DOC_BYTES: usize = 128 * 1024;
 pub const MAX_KNOWLEDGE_PACK_ENTRIES: usize = 16;
 pub const MAX_KNOWLEDGE_PACK_TOTAL_BYTES: usize = 512 * 1024;
+pub const PER_BINDING_MAX_BYTES: usize = MAX_KNOWLEDGE_PACK_TOTAL_BYTES;
 pub const MAX_WORKSPACE_SHARED_BINDINGS: usize = 12;
 pub const MAX_WORKSPACE_SHARED_TOTAL_BYTES: usize = 1024 * 1024;
 pub const MAX_SHARED_MATCH_KEYWORDS: usize = 16;
@@ -14,8 +15,202 @@ pub const DEFAULT_EXPORT_SUMMARY_ENTRIES: u32 = 5;
 pub const MAX_EXPORT_SUMMARY_ENTRIES: u32 = 20;
 pub const MAX_EXPORT_EXCLUDE_GLOBS: usize = 32;
 pub const SHARED_CONTEXT_ANCHOR_MAX_CHARS: usize = 220;
+pub const SHARED_DELTA_ANCHOR_MAX_CHARS: usize = 260;
 pub const SHARED_INDEX_FILENAME: &str = "_shared_index.md";
+pub const SHARED_MANIFEST_FILENAME: &str = "_shared_manifest.json";
 pub const SHARED_SUMMARY_FILENAME: &str = "_summary.md";
+
+/// Health status of a single shared-context binding after quota/sync resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SharedBindingSyncHealth {
+    #[default]
+    Ok,
+    QuotaIsolated,
+    StaleWarning,
+    Unauthorized,
+    Missing,
+}
+
+impl SharedBindingSyncHealth {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ok => "OK",
+            Self::QuotaIsolated => "QUOTA_ISOLATED",
+            Self::StaleWarning => "STALE_WARNING",
+            Self::Unauthorized => "UNAUTHORIZED",
+            Self::Missing => "MISSING",
+        }
+    }
+}
+
+/// Deterministic Markdown ATX heading range inside a projected shared document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SharedDocHeading {
+    #[serde(default)]
+    pub level: u8,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub start_line: u32,
+    #[serde(default)]
+    pub end_line: u32,
+    #[serde(default)]
+    pub content_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SharedManifestFileEntry {
+    pub rel_path: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub line_count: u32,
+    #[serde(default)]
+    pub headings: Vec<SharedDocHeading>,
+    #[serde(default)]
+    pub changed_sections: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SharedManifestBindingEntry {
+    pub alias: String,
+    #[serde(default)]
+    pub source_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub upstream_newer_available: bool,
+    #[serde(default)]
+    pub sync_health: SharedBindingSyncHealth,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<SharedManifestFileEntry>,
+}
+
+/// Machine-readable deterministic manifest materialized alongside `_shared_index.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SharedContextManifest {
+    #[serde(default)]
+    pub schema_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_digest: Option<String>,
+    #[serde(default)]
+    pub generated_at: String,
+    #[serde(default)]
+    pub bindings: Vec<SharedManifestBindingEntry>,
+}
+
+fn clip_heading_title(raw: &str, max_chars: usize) -> String {
+    let clean = raw.trim().trim_end_matches('#').trim();
+    if clean.chars().count() <= max_chars {
+        return clean.to_string();
+    }
+    clean.chars().take(max_chars).collect()
+}
+
+/// Extracts ATX headings (levels 1..=3) outside fenced code blocks with 1-based line ranges
+/// and a deterministic 12-hex-char SHA-256 content hash per section.
+pub fn extract_markdown_headings(content: &str) -> Vec<SharedDocHeading> {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let mut raw: Vec<(u8, String, usize)> = Vec::new();
+    let mut fence_char: Option<char> = None;
+    let mut fence_len: usize = 0;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if let Some(fc) = fence_char {
+            let count = trimmed.chars().take_while(|&c| c == fc).count();
+            if count >= fence_len && trimmed[count..].trim().is_empty() {
+                fence_char = None;
+                fence_len = 0;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let fc = trimmed.chars().next().unwrap_or('`');
+            let count = trimmed.chars().take_while(|&c| c == fc).count();
+            if count >= 3 {
+                fence_char = Some(fc);
+                fence_len = count;
+                continue;
+            }
+        }
+        let hash_count = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=3).contains(&hash_count)
+            && trimmed
+                .as_bytes()
+                .get(hash_count)
+                .is_some_and(|&b| b == b' ' || b == b'\t')
+        {
+            let title = clip_heading_title(&trimmed[hash_count..], 80);
+            if !title.is_empty() {
+                raw.push((hash_count as u8, title, idx));
+                if raw.len() >= 64 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let total_lines = lines.len();
+    let mut out = Vec::with_capacity(raw.len());
+    for (i, &(level, ref title, start_idx)) in raw.iter().enumerate() {
+        let end_exclusive = raw
+            .iter()
+            .skip(i + 1)
+            .find(|&&(next_lvl, _, _)| next_lvl <= level)
+            .map(|&(_, _, next_idx)| next_idx)
+            .unwrap_or(total_lines);
+        let slice_end = end_exclusive.max(start_idx + 1).min(total_lines);
+        let section_text = lines[start_idx..slice_end].join("\n");
+        let full_hash = compute_sha256_hex(section_text.as_bytes());
+        let short_hash = full_hash[..full_hash.len().min(12)].to_string();
+        out.push(SharedDocHeading {
+            level,
+            title: title.clone(),
+            start_line: (start_idx + 1) as u32,
+            end_line: slice_end as u32,
+            content_hash: short_hash,
+        });
+    }
+    out
+}
+
+/// Computes deterministic changed/new heading descriptions between two snapshots (capped at 4).
+pub fn compute_changed_heading_sections(
+    prev_headings: &[SharedDocHeading],
+    next_headings: &[SharedDocHeading],
+) -> Vec<String> {
+    let mut prev_map = std::collections::BTreeMap::new();
+    for h in prev_headings {
+        prev_map.insert((h.level, h.title.as_str()), h.content_hash.as_str());
+    }
+    let mut changed = Vec::new();
+    for h in next_headings {
+        match prev_map.get(&(h.level, h.title.as_str())) {
+            None => {
+                changed.push(format!("+{} (L{}-L{})", h.title, h.start_line, h.end_line));
+            }
+            Some(&old_hash) if old_hash != h.content_hash => {
+                changed.push(format!("{} (L{}-L{})", h.title, h.start_line, h.end_line));
+            }
+            Some(_) => {}
+        }
+        if changed.len() >= 4 {
+            break;
+        }
+    }
+    changed
+}
 
 const BLACKLISTED_EXPORT_ROOTS: &[&str] = &[
     ".git",
@@ -535,6 +730,10 @@ pub struct SharedContextBindingStatus {
     pub recent_hit_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_hit_at: Option<String>,
+    #[serde(default)]
+    pub sync_health: SharedBindingSyncHealth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -617,6 +816,16 @@ pub struct SharedContextAnchorEntry {
     pub match_keywords: Vec<String>,
     #[serde(default)]
     pub key_rel_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub upstream_newer_available: bool,
+    #[serde(default)]
+    pub sync_health: SharedBindingSyncHealth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -646,6 +855,8 @@ pub struct ResolvedSharedContextPayload {
     pub anchor_entries: Vec<SharedContextAnchorEntry>,
     #[serde(default)]
     pub upstream_updates: Vec<String>,
+    #[serde(default)]
+    pub sync_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1275,6 +1486,47 @@ mod tests {
         let src: SharedContextBindingSource =
             serde_json::from_str(r#"{"kind":"KNOWLEDGE_PACK","pack_id":"skp-core"}"#).unwrap();
         assert_eq!(src.version_mode(), SharedVersionMode::FollowLatest);
+
+        let old_anchor: SharedContextAnchorEntry =
+            serde_json::from_str(r#"{"alias":"core"}"#).unwrap();
+        assert_eq!(old_anchor.sync_health, SharedBindingSyncHealth::Ok);
+        assert!(!old_anchor.upstream_newer_available);
+        assert!(old_anchor.sync_warning.is_none());
+    }
+
+    #[test]
+    fn extract_markdown_headings_and_changed_sections_ignore_fences() {
+        let doc_v1 = [
+            "# Overview",
+            "intro",
+            "```md",
+            "## Not A Heading",
+            "```",
+            "## Auth",
+            "bearer v1",
+            "### Scopes",
+            "read",
+            "## Errors",
+            "400 bad request",
+        ]
+        .join("\n");
+        let h1 = extract_markdown_headings(&doc_v1);
+        assert_eq!(h1.len(), 4);
+        assert_eq!(h1[0].title, "Overview");
+        assert_eq!((h1[0].start_line, h1[0].end_line), (1, 11));
+        assert_eq!(h1[1].title, "Auth");
+        assert_eq!((h1[1].start_line, h1[1].end_line), (6, 9));
+        assert_eq!(h1[2].title, "Scopes");
+        assert_eq!((h1[2].start_line, h1[2].end_line), (8, 9));
+        assert_eq!(h1[3].title, "Errors");
+        assert_eq!((h1[3].start_line, h1[3].end_line), (10, 11));
+
+        let doc_v2 = doc_v1.replace("bearer v1", "bearer v2") + "\n## Limits\n100/s";
+        let h2 = extract_markdown_headings(&doc_v2);
+        let changed = compute_changed_heading_sections(&h1, &h2);
+        assert!(changed.iter().any(|s| s.starts_with("Overview (L1-L13)")));
+        assert!(changed.iter().any(|s| s.starts_with("Auth (L6-L9)")));
+        assert!(changed.iter().any(|s| s.starts_with("+Limits (L12-L13)")));
     }
 
     #[test]

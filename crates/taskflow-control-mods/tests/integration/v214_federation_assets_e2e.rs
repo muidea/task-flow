@@ -1573,6 +1573,9 @@ async fn a8_knowledge_pack_cross_cluster_cleans_allowed_workspaces_and_origin_me
                 origin_rel_paths: vec!["README.md".into()],
                 origin_content_digest: "deadbeefdeadbeef".into(),
                 synced_at: "2026-12-28T00:00:00Z".into(),
+                sync_mode: Default::default(),
+                last_auto_sync_error: None,
+                auto_sync_paused: false,
             }),
         })
         .await

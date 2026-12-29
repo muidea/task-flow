@@ -8,7 +8,9 @@ use std::{
 use taskflow_proto::{
     EffectiveGovernancePolicy, MAX_WORKSPACE_SHARED_TOTAL_BYTES, ResolvedSecretEntry,
     ResolvedSharedContextPayload, ResolvedWorkspaceResourcesPayload, SHARED_INDEX_FILENAME,
-    TaskFlowError, TaskFlowResult, validate_shared_materialization_rel_path,
+    SHARED_MANIFEST_FILENAME, SharedContextManifest, SharedManifestBindingEntry,
+    SharedManifestFileEntry, TaskFlowError, TaskFlowResult, compute_changed_heading_sections,
+    extract_markdown_headings, validate_shared_materialization_rel_path,
 };
 
 pub const RUNTIME_DIR_REL: &str = "runtime";
@@ -327,6 +329,10 @@ pub struct MaterializedSharedContext {
     pub materialized_file_count: usize,
     pub total_bytes: u64,
     pub anchor_entries: Vec<taskflow_proto::SharedContextAnchorEntry>,
+    pub sync_warnings: Vec<String>,
+    pub upstream_updates: Vec<String>,
+    pub alias_versions: BTreeMap<String, String>,
+    pub changed_sections_by_alias: BTreeMap<String, Vec<String>>,
 }
 
 fn zero_wipe_regular_file(path: &Path) {
@@ -1241,6 +1247,128 @@ pub fn materialize_shared_context(
     let staging_dir = runtime_dir.join("shared.staging");
     let old_dir = runtime_dir.join("shared.old");
     let shared_dir = runtime_dir.join("shared");
+    let prev_manifest: Option<SharedContextManifest> =
+        std::fs::read_to_string(shared_dir.join(SHARED_MANIFEST_FILENAME))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok());
+    let mut prev_files_by_rel: BTreeMap<String, SharedManifestFileEntry> = BTreeMap::new();
+    if let Some(ref pm) = prev_manifest {
+        for b in &pm.bindings {
+            for f in &b.files {
+                prev_files_by_rel.insert(f.rel_path.clone(), f.clone());
+            }
+        }
+    }
+
+    let extract_alias_from_rel = |rel: &str| -> String {
+        let mut parts = rel.split('/');
+        match (parts.next(), parts.next()) {
+            (Some("packs") | Some("workspaces"), Some(alias)) if !alias.is_empty() => {
+                alias.to_string()
+            }
+            _ => "default".to_string(),
+        }
+    };
+    let mut manifest_files_by_alias: BTreeMap<String, Vec<SharedManifestFileEntry>> =
+        BTreeMap::new();
+    let mut changed_sections_by_alias: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for f in &payload.files {
+        let norm = match validate_shared_materialization_rel_path(&f.rel_path) {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        let alias = extract_alias_from_rel(&norm);
+        let lower = norm.to_ascii_lowercase();
+        let is_doc = lower.ends_with(".md")
+            || lower.ends_with(".markdown")
+            || lower.ends_with(".txt")
+            || lower.ends_with(".rst");
+        let headings = if is_doc {
+            extract_markdown_headings(&f.content)
+        } else {
+            Vec::new()
+        };
+        let line_count = f.content.lines().count() as u32;
+        let changed_sections = match prev_files_by_rel.get(&norm) {
+            Some(prev_f) if prev_f.sha256 != f.sha256 => {
+                let secs = compute_changed_heading_sections(&prev_f.headings, &headings);
+                if secs.is_empty() {
+                    vec!["(内容更新)".to_string()]
+                } else {
+                    secs
+                }
+            }
+            None if prev_manifest.is_some() => vec!["(新增文件)".to_string()],
+            _ => Vec::new(),
+        };
+        if !changed_sections.is_empty() {
+            let short_file = norm.rsplit('/').next().unwrap_or(&norm);
+            let dst = changed_sections_by_alias.entry(alias.clone()).or_default();
+            for sec in &changed_sections {
+                if dst.len() >= 4 {
+                    break;
+                }
+                dst.push(format!("{short_file}[{sec}]"));
+            }
+        }
+        manifest_files_by_alias
+            .entry(alias)
+            .or_default()
+            .push(SharedManifestFileEntry {
+                rel_path: norm,
+                sha256: f.sha256.clone(),
+                size_bytes: f.size_bytes,
+                line_count,
+                headings,
+                changed_sections,
+            });
+    }
+    let mut alias_versions: BTreeMap<String, String> = BTreeMap::new();
+    let mut manifest_bindings: Vec<SharedManifestBindingEntry> = Vec::new();
+    let mut covered_aliases = HashSet::new();
+    for entry in &payload.anchor_entries {
+        covered_aliases.insert(entry.alias.clone());
+        let ver = entry
+            .resolved_version
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| entry.source_label.clone());
+        alias_versions.insert(entry.alias.clone(), ver);
+        manifest_bindings.push(SharedManifestBindingEntry {
+            alias: entry.alias.clone(),
+            source_label: entry.source_label.clone(),
+            resolved_version: entry.resolved_version.clone(),
+            latest_version: entry.latest_version.clone(),
+            upstream_newer_available: entry.upstream_newer_available,
+            sync_health: entry.sync_health,
+            warnings: entry.sync_warning.clone().into_iter().collect(),
+            files: manifest_files_by_alias
+                .remove(&entry.alias)
+                .unwrap_or_default(),
+        });
+    }
+    for (alias, rem_files) in manifest_files_by_alias {
+        if !covered_aliases.contains(&alias) {
+            if let Some(first) = payload.files.iter().find(|f| f.rel_path.contains(&alias)) {
+                alias_versions.insert(alias.clone(), first.source_label.clone());
+            }
+            manifest_bindings.push(SharedManifestBindingEntry {
+                alias,
+                files: rem_files,
+                ..Default::default()
+            });
+        }
+    }
+    let manifest_obj = SharedContextManifest {
+        schema_version: "1".to_string(),
+        bundle_digest: payload.bundle_digest.clone(),
+        generated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        bindings: manifest_bindings,
+    };
+    let manifest_json = serde_json::to_vec_pretty(&manifest_obj).map_err(|e| {
+        TaskFlowError::Internal(format!("serialize shared context manifest failed: {e}"))
+    })?;
+
     safe_wipe_tree(&staging_dir);
     std::fs::create_dir_all(&staging_dir).map_err(|e| {
         TaskFlowError::Internal(format!(
@@ -1260,6 +1388,16 @@ pub fn materialize_shared_context(
             ))
         })?;
         set_readonly_playbook_permissions(&index_path)?;
+
+        let manifest_path = staging_dir.join(SHARED_MANIFEST_FILENAME);
+        reset_writable_for_replace(&manifest_path);
+        std::fs::write(&manifest_path, &manifest_json).map_err(|e| {
+            TaskFlowError::Internal(format!(
+                "failed writing shared context manifest {}: {e}",
+                manifest_path.display()
+            ))
+        })?;
+        set_readonly_playbook_permissions(&manifest_path)?;
 
         for (norm, bytes) in &validated_files {
             let target = staging_dir.join(norm);
@@ -1324,6 +1462,10 @@ pub fn materialize_shared_context(
         materialized_file_count: validated_files.len(),
         total_bytes,
         anchor_entries: payload.anchor_entries.clone(),
+        sync_warnings: payload.sync_warnings.clone(),
+        upstream_updates: payload.upstream_updates.clone(),
+        alias_versions,
+        changed_sections_by_alias,
     })
 }
 
@@ -2099,19 +2241,64 @@ mod tests {
             anchor_hints: vec!["adr@r1: packs/adr/001.md".into()],
             anchor_entries: vec![],
             upstream_updates: vec![],
+            sync_warnings: vec![],
         };
         let mat = materialize_shared_context(&tmp, Some(&payload)).unwrap();
         assert_eq!(mat.synced_digest.as_deref(), Some("sc-dig-1"));
         assert_eq!(mat.materialized_file_count, 1);
 
         let idx_path = tmp.join("runtime/shared/_shared_index.md");
+        let manifest_path = tmp.join("runtime/shared/_shared_manifest.json");
         let doc_path = tmp.join("runtime/shared/packs/adr/001.md");
         assert!(
             std::fs::read_to_string(&idx_path)
                 .unwrap()
                 .contains("# Shared Index")
         );
+        assert!(manifest_path.is_file());
+        assert!(!is_blocked_tmp_runtime_rel_path(
+            "runtime/shared/_shared_manifest.json"
+        ));
+        let manifest_parsed: SharedContextManifest =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest_parsed.bundle_digest.as_deref(), Some("sc-dig-1"));
+        assert_eq!(
+            manifest_parsed.bindings[0].files[0].headings[0].title,
+            "ADR 1"
+        );
         assert_eq!(std::fs::read_to_string(&doc_path).unwrap(), "# ADR 1\n");
+
+        // Updating a file detects changed Markdown headings deterministically via previous manifest.
+        let v2_text = "# ADR 1\n\n## Errors\n400 invalid\n";
+        let payload_v2 = ResolvedSharedContextPayload {
+            bundle_digest: Some("sc-dig-2".into()),
+            index_markdown: "# Shared Index\n- packs/adr/001.md\n".into(),
+            files: vec![taskflow_proto::ResolvedSharedContextFile {
+                rel_path: "packs/adr/001.md".into(),
+                source_label: "pack:adr@r2".into(),
+                sha256: taskflow_proto::compute_sha256_hex(v2_text.as_bytes()),
+                size_bytes: v2_text.len() as u64,
+                content: v2_text.into(),
+            }],
+            anchor_hints: vec![],
+            anchor_entries: vec![taskflow_proto::SharedContextAnchorEntry {
+                alias: "adr".into(),
+                source_label: "pack:adr@r2".into(),
+                resolved_version: Some("r2".into()),
+                ..Default::default()
+            }],
+            upstream_updates: vec![],
+            sync_warnings: vec![],
+        };
+        let mat_v2 = materialize_shared_context(&tmp, Some(&payload_v2)).unwrap();
+        assert!(
+            mat_v2
+                .changed_sections_by_alias
+                .get("adr")
+                .is_some_and(|v| v.iter().any(|s| s.contains("+Errors (L3-L4)")))
+        );
+        // Restore v1 for the rollback assertion below.
+        let _ = materialize_shared_context(&tmp, Some(&payload)).unwrap();
         assert!(!is_blocked_tmp_runtime_rel_path("runtime/shared"));
         assert!(!is_blocked_tmp_runtime_rel_path(
             "runtime/shared/_shared_index.md"

@@ -2964,16 +2964,42 @@ async fn t11_oversized_recompute_guard_and_upstream_delete_cleans_consumer_files
         .json()
         .await
         .unwrap();
-    assert_eq!(
+    // v2.21 Phase 1: Per-binding quota isolation keeps healthy bindings p0/p1 synced
+    // while isolating oversized p2 (QUOTA_ISOLATED) instead of stalling the whole workspace.
+    assert_ne!(
         f05_after.shared_context_digest.as_deref(),
         Some(valid_digest.as_str()),
-        "oversized recompute must not overwrite shared_context_digest"
+        "quota isolation updates bundle digest to healthy siblings + QUOTA_ISOLATED marker"
     );
     assert_eq!(
-        f05_after.node_synced_shared_context_digest.as_deref(),
-        Some(valid_digest.as_str())
+        f05_after.shared_context_digest,
+        f05_after.node_synced_shared_context_digest
     );
     assert!(!f05_after.pending_sync);
+    let p0_st = f05_after.bindings.iter().find(|b| b.alias == "p0").unwrap();
+    let p1_st = f05_after.bindings.iter().find(|b| b.alias == "p1").unwrap();
+    let p2_st = f05_after.bindings.iter().find(|b| b.alias == "p2").unwrap();
+    assert_eq!(
+        p0_st.sync_health,
+        taskflow_proto::SharedBindingSyncHealth::Ok
+    );
+    assert_eq!(
+        p1_st.sync_health,
+        taskflow_proto::SharedBindingSyncHealth::Ok
+    );
+    assert_eq!(
+        p2_st.sync_health,
+        taskflow_proto::SharedBindingSyncHealth::QuotaIsolated
+    );
+    assert_eq!(p2_st.file_count, 0);
+    assert!(
+        p2_st
+            .quota_detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("QUOTA_ISOLATED")
+    );
+    assert!(f05_after.index_markdown.contains("QUOTA_ISOLATED"));
 
     // Part 2 (F-06): Deleting an upstream exported workspace must recompute consumers
     // and purge stale files under runtime/shared/workspaces/<alias>/.

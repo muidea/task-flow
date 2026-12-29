@@ -779,6 +779,10 @@ pub struct HostedWorkspaceRuntime {
     pub synced_resource_digest: Option<String>,
     pub synced_shared_context_digest: Option<String>,
     pub shared_context_anchor_entries: Vec<taskflow_proto::SharedContextAnchorEntry>,
+    pub shared_context_sync_warnings: Vec<String>,
+    pub shared_context_upstream_updates: Vec<String>,
+    pub shared_context_alias_versions: BTreeMap<String, String>,
+    pub shared_context_changed_sections: BTreeMap<String, Vec<String>>,
     pub default_acp_profile: Option<String>,
     pub default_acp_model: Option<String>,
     pub default_acp_thought_level: Option<String>,
@@ -2326,6 +2330,10 @@ async fn activate_workspace_session(
             .and_then(|m| m.synced_digest.clone()),
         synced_shared_context_digest: materialized_shared_on_activate.synced_digest,
         shared_context_anchor_entries: materialized_shared_on_activate.anchor_entries,
+        shared_context_sync_warnings: materialized_shared_on_activate.sync_warnings,
+        shared_context_upstream_updates: materialized_shared_on_activate.upstream_updates,
+        shared_context_alias_versions: materialized_shared_on_activate.alias_versions,
+        shared_context_changed_sections: materialized_shared_on_activate.changed_sections_by_alias,
         default_acp_profile: req.runtime_spec.default_acp_profile.clone(),
         default_acp_model: req.runtime_spec.default_acp_model.clone(),
         default_acp_thought_level: req.runtime_spec.default_acp_thought_level.clone(),
@@ -2855,6 +2863,10 @@ async fn handle_sync_workspace_shared_context(
         let changed = g.synced_shared_context_digest != mat.synced_digest;
         g.synced_shared_context_digest = mat.synced_digest.clone();
         g.shared_context_anchor_entries = mat.anchor_entries;
+        g.shared_context_sync_warnings = mat.sync_warnings;
+        g.shared_context_upstream_updates = mat.upstream_updates;
+        g.shared_context_alias_versions = mat.alias_versions;
+        g.shared_context_changed_sections = mat.changed_sections_by_alias;
         if changed {
             g.layout_hint_generation = g.layout_hint_generation.saturating_add(1);
         }
@@ -6871,6 +6883,10 @@ async fn quiesce_workspace_inner_impl(
         g.synced_resource_digest = None;
         g.synced_shared_context_digest = None;
         g.shared_context_anchor_entries.clear();
+        g.shared_context_sync_warnings.clear();
+        g.shared_context_upstream_updates.clear();
+        g.shared_context_alias_versions.clear();
+        g.shared_context_changed_sections.clear();
         g.resource_env_vars.clear();
         g.acp_llm_env_vars.clear();
         g.review_acp_llm_env_vars.clear();
@@ -9317,6 +9333,10 @@ async fn recover_workspace_after_restart(
         synced_resource_digest: rec_synced_digest,
         synced_shared_context_digest: rec_shared.synced_digest,
         shared_context_anchor_entries: rec_shared.anchor_entries,
+        shared_context_sync_warnings: rec_shared.sync_warnings,
+        shared_context_upstream_updates: rec_shared.upstream_updates,
+        shared_context_alias_versions: rec_shared.alias_versions,
+        shared_context_changed_sections: rec_shared.changed_sections_by_alias,
         default_acp_profile: None,
         default_acp_model: None,
         default_acp_thought_level: None,
@@ -11324,6 +11344,12 @@ struct GoalAnchorRuntimeSignals<'a> {
     failed_guard_paths: &'a [String],
     recent_failed_guard_ids: &'a [String],
     shared_context_anchor_entries: &'a [taskflow_proto::SharedContextAnchorEntry],
+    shared_context_sync_warnings: &'a [String],
+    shared_context_upstream_updates: &'a [String],
+    shared_context_alias_versions: Option<&'a BTreeMap<String, String>>,
+    shared_context_changed_sections: Option<&'a BTreeMap<String, Vec<String>>>,
+    prev_shared_alias_versions: Option<&'a BTreeMap<String, String>>,
+    dirty_repo_names: &'a [String],
 }
 
 fn prompt_looks_like_question(prompt: &str) -> bool {
@@ -12405,13 +12431,45 @@ fn compose_budgeted_goal_anchor_with_signals_and_shared_refs(
         lines.push(fitted_t2);
     }
     let mut injected_shared_ref_aliases: Vec<String> = Vec::new();
-    if let Some((shared_ref_line, aliases)) = format_shared_ref_anchor_line(
+    let t1_keywords: Vec<String> = inp
+        .manifest
+        .feature_context_map
+        .iter()
+        .filter(|f| matched_keys.iter().any(|mk| mk == &f.feature_key))
+        .flat_map(|f| f.match_keywords.iter().cloned())
+        .collect();
+    let mut changed_aliases = std::collections::BTreeSet::new();
+    if let (Some(prev_vers), Some(cur_vers)) = (
+        signals.prev_shared_alias_versions,
+        signals.shared_context_alias_versions,
+    ) && !prev_vers.is_empty()
+    {
+        for (alias, cur_ver) in cur_vers {
+            if prev_vers.get(alias) != Some(cur_ver) {
+                changed_aliases.insert(alias.clone());
+            }
+        }
+    }
+    if let Some((shared_ref_line, aliases)) = format_shared_ref_anchor_line_with_signals(
         signals.shared_context_anchor_entries,
         inp.prompt_text,
         inp.item_name,
+        &t1_keywords,
+        signals.dirty_repo_names,
+        &changed_aliases,
     ) {
         lines.push(shared_ref_line);
         injected_shared_ref_aliases = aliases;
+    }
+    for extra_line in format_shared_delta_and_warning_lines(
+        signals.shared_context_anchor_entries,
+        signals.prev_shared_alias_versions,
+        signals.shared_context_alias_versions,
+        signals.shared_context_changed_sections,
+        signals.shared_context_upstream_updates,
+        signals.shared_context_sync_warnings,
+    ) {
+        lines.push(extra_line);
     }
     lines.push(footer);
     (
@@ -12422,12 +12480,36 @@ fn compose_budgeted_goal_anchor_with_signals_and_shared_refs(
     )
 }
 
+#[cfg(test)]
 fn format_shared_ref_anchor_line(
     entries: &[taskflow_proto::SharedContextAnchorEntry],
     prompt_text: &str,
     item_name: &str,
 ) -> Option<(String, Vec<String>)> {
-    if entries.is_empty() {
+    format_shared_ref_anchor_line_with_signals(
+        entries,
+        prompt_text,
+        item_name,
+        &[],
+        &[],
+        &std::collections::BTreeSet::new(),
+    )
+}
+
+fn format_shared_ref_anchor_line_with_signals(
+    entries: &[taskflow_proto::SharedContextAnchorEntry],
+    prompt_text: &str,
+    item_name: &str,
+    t1_feature_keywords: &[String],
+    repo_names: &[String],
+    changed_aliases: &std::collections::BTreeSet<String>,
+) -> Option<(String, Vec<String>)> {
+    let healthy: Vec<(usize, &taskflow_proto::SharedContextAnchorEntry)> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.sync_health == taskflow_proto::SharedBindingSyncHealth::Ok)
+        .collect();
+    if healthy.is_empty() {
         return None;
     }
     let effective_item_name = if is_generic_acp_session_item_name(item_name) {
@@ -12436,29 +12518,62 @@ fn format_shared_ref_anchor_line(
         item_name.trim()
     };
     let hay = format!("{effective_item_name} {prompt_text}").to_ascii_lowercase();
-    let mut ranked: Vec<(usize, usize, &taskflow_proto::SharedContextAnchorEntry)> = entries
+    let t1_low: Vec<String> = t1_feature_keywords
         .iter()
-        .enumerate()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let repo_low: Vec<String> = repo_names
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut ranked: Vec<(
+        bool,
+        usize,
+        usize,
+        &taskflow_proto::SharedContextAnchorEntry,
+    )> = healthy
+        .into_iter()
         .map(|(idx, e)| {
-            let hits = e
-                .match_keywords
-                .iter()
-                .filter(|kw| {
-                    let k = kw.trim().to_ascii_lowercase();
-                    !k.is_empty() && hay.contains(&k)
-                })
-                .count();
-            (hits, idx, e)
+            let has_delta = changed_aliases.contains(&e.alias);
+            let mut score = 0usize;
+            for kw in &e.match_keywords {
+                let k = kw.trim().to_ascii_lowercase();
+                if k.is_empty() {
+                    continue;
+                }
+                if t1_low.iter().any(|tk| tk == &k || tk.contains(&k)) {
+                    score = score.saturating_add(3);
+                }
+                if repo_low.iter().any(|rn| rn.contains(&k) || k.contains(rn)) {
+                    score = score.saturating_add(2);
+                }
+                if hay.contains(&k) {
+                    score = score.saturating_add(1);
+                }
+            }
+            let alias_low = e.alias.to_ascii_lowercase();
+            if repo_low.iter().any(|rn| rn.contains(&alias_low)) {
+                score = score.saturating_add(2);
+            }
+            (has_delta, score, idx, e)
         })
         .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
 
     const PREFIX: &str = "[Shared Ref] ";
     let max_chars = taskflow_proto::SHARED_CONTEXT_ANCHOR_MAX_CHARS;
+    let total = ranked.len();
     let mut parts: Vec<String> = Vec::new();
     let mut injected_aliases: Vec<String> = Vec::new();
     let mut used = PREFIX.chars().count();
-    for (_, _, entry) in ranked {
+
+    for (pos, (_, _, _, entry)) in ranked.iter().enumerate() {
         let paths: Vec<&str> = entry
             .key_rel_paths
             .iter()
@@ -12466,31 +12581,278 @@ fn format_shared_ref_anchor_line(
             .filter(|s| !s.is_empty())
             .take(2)
             .collect();
-        let seg = if paths.is_empty() {
-            format!("{}({})", entry.alias, entry.source_label)
-        } else {
-            format!(
+        // Atomic-unit fallback ladder: NEVER clip mid-path or mid-label.
+        let mut candidates: Vec<String> = Vec::new();
+        if paths.len() >= 2 {
+            candidates.push(format!(
+                "{}({}): {},{}",
+                entry.alias, entry.source_label, paths[0], paths[1]
+            ));
+        }
+        if let Some(first_p) = paths.first() {
+            candidates.push(format!(
                 "{}({}): {}",
-                entry.alias,
-                entry.source_label,
-                paths.join(",")
-            )
-        };
+                entry.alias, entry.source_label, first_p
+            ));
+        }
+        candidates.push(format!("{}({})", entry.alias, entry.source_label));
+        candidates.push(entry.alias.clone());
+
         let sep_len = if parts.is_empty() { 0 } else { 2 };
-        if used + sep_len + seg.chars().count() <= max_chars {
+        let shown_after = pos + 1;
+        let omitted_after = total.saturating_sub(shown_after);
+        let suffix_reserve = if omitted_after > 0 {
+            format!(
+                " ({shown_after}/{total} shown, +{omitted_after} in $TASKFLOW_TMP_DIR/runtime/shared/_shared_index.md)"
+            )
+            .chars()
+            .count()
+        } else {
+            0
+        };
+        let mut picked: Option<String> = None;
+        for cand in candidates {
+            let need = used + sep_len + cand.chars().count() + suffix_reserve;
+            if need <= max_chars {
+                picked = Some(cand);
+                break;
+            }
+        }
+        // If even omitting future entries allows a full first atomic alias with short suffix, use it.
+        if let Some(seg) = picked {
             used += sep_len + seg.chars().count();
             parts.push(seg);
             injected_aliases.push(entry.alias.clone());
         } else if parts.is_empty() {
-            let remain = max_chars.saturating_sub(PREFIX.chars().count());
-            parts.push(clip_chars_budget(&seg, remain));
-            injected_aliases.push(entry.alias.clone());
+            let omitted = total.saturating_sub(1);
+            let compact_suffix = if omitted > 0 {
+                format!(" (1/{total} shown, +{omitted} in _shared_index.md)")
+            } else {
+                String::new()
+            };
+            let alias_seg = entry.alias.clone();
+            if PREFIX.chars().count() + alias_seg.chars().count() + compact_suffix.chars().count()
+                <= max_chars
+            {
+                parts.push(alias_seg);
+                injected_aliases.push(entry.alias.clone());
+            }
             break;
         } else {
             break;
         }
     }
-    (!parts.is_empty()).then(|| (format!("{PREFIX}{}", parts.join("; ")), injected_aliases))
+    if parts.is_empty() {
+        return None;
+    }
+    let shown = parts.len();
+    let omitted = total.saturating_sub(shown);
+    let mut line = format!("{PREFIX}{}", parts.join("; "));
+    if omitted > 0 {
+        let full_suffix = format!(
+            " ({shown}/{total} shown, +{omitted} in $TASKFLOW_TMP_DIR/runtime/shared/_shared_index.md)"
+        );
+        if line.chars().count() + full_suffix.chars().count() <= max_chars {
+            line.push_str(&full_suffix);
+        } else {
+            let short_suffix = format!(" ({shown}/{total} shown, +{omitted} in _shared_index.md)");
+            if line.chars().count() + short_suffix.chars().count() <= max_chars {
+                line.push_str(&short_suffix);
+            }
+        }
+    }
+    Some((line, injected_aliases))
+}
+
+fn format_shared_delta_and_warning_lines(
+    entries: &[taskflow_proto::SharedContextAnchorEntry],
+    prev_alias_versions: Option<&BTreeMap<String, String>>,
+    cur_alias_versions: Option<&BTreeMap<String, String>>,
+    changed_sections_by_alias: Option<&BTreeMap<String, Vec<String>>>,
+    upstream_updates: &[String],
+    sync_warnings: &[String],
+) -> Vec<String> {
+    let max_chars = taskflow_proto::SHARED_DELTA_ANCHOR_MAX_CHARS;
+    let mut out = Vec::new();
+
+    // 1) [Shared Updated] atomic delta notice when a prior anchored cursor existed.
+    if let (Some(prev), Some(cur)) = (prev_alias_versions, cur_alias_versions)
+        && !prev.is_empty()
+    {
+        // Each item stores (preferred_with_detail, compact_fallback).
+        let mut items: Vec<(String, String)> = Vec::new();
+        for (alias, cur_ver) in cur {
+            let Some(prev_ver) = prev.get(alias) else {
+                let compact = format!("{alias}(new@{cur_ver})");
+                let sec_hint = changed_sections_by_alias
+                    .and_then(|m| m.get(alias))
+                    .and_then(|v| v.first())
+                    .map(|s| format!(": {s}"))
+                    .unwrap_or_default();
+                items.push((format!("{compact}{sec_hint}"), compact));
+                continue;
+            };
+            if prev_ver != cur_ver {
+                let compact = format!("{alias}({prev_ver}->{cur_ver})");
+                let sec_hint = changed_sections_by_alias
+                    .and_then(|m| m.get(alias))
+                    .and_then(|v| v.first())
+                    .map(|s| format!(": {s}"))
+                    .unwrap_or_default();
+                items.push((format!("{compact}{sec_hint}"), compact));
+            }
+        }
+        for alias in prev.keys() {
+            if !cur.contains_key(alias) {
+                let compact = format!("{alias}(removed)");
+                items.push((compact.clone(), compact));
+            }
+        }
+        if !items.is_empty() {
+            const P: &str = "[Shared Updated] ";
+            let total = items.len();
+            let mut chosen = Vec::new();
+            let mut used = P.chars().count();
+            for (idx, (full, compact)) in items.iter().enumerate() {
+                let sep = if chosen.is_empty() { 0 } else { 2 };
+                let rem = total.saturating_sub(idx + 1);
+                let suf_len = if rem > 0 {
+                    format!(" (+{rem} in _shared_manifest.json)")
+                        .chars()
+                        .count()
+                } else {
+                    0
+                };
+                if used + sep + full.chars().count() + suf_len <= max_chars {
+                    used += sep + full.chars().count();
+                    chosen.push(full.clone());
+                } else if used + sep + compact.chars().count() + suf_len <= max_chars {
+                    used += sep + compact.chars().count();
+                    chosen.push(compact.clone());
+                } else {
+                    break;
+                }
+            }
+            if !chosen.is_empty() {
+                let rem = total.saturating_sub(chosen.len());
+                let mut line = format!("{P}{}", chosen.join("; "));
+                if rem > 0 {
+                    line.push_str(&format!(" (+{rem} in _shared_manifest.json)"));
+                }
+                out.push(line);
+            } else {
+                out.push(format!(
+                    "{P}{total} binding(s) updated (see _shared_manifest.json)"
+                ));
+            }
+        }
+    }
+
+    // 2) [Shared Notice] for pinned bindings behind upstream.
+    let mut notice_items: Vec<String> = entries
+        .iter()
+        .filter(|e| e.upstream_newer_available)
+        .map(|e| {
+            format!(
+                "{} pinned@{} (latest {} available)",
+                e.alias,
+                e.resolved_version.as_deref().unwrap_or(&e.source_label),
+                e.latest_version.as_deref().unwrap_or("newer")
+            )
+        })
+        .collect();
+    if notice_items.is_empty() && !upstream_updates.is_empty() {
+        notice_items.extend(upstream_updates.iter().cloned());
+    }
+    if !notice_items.is_empty() {
+        const P: &str = "[Shared Notice] ";
+        let total = notice_items.len();
+        let mut chosen = Vec::new();
+        let mut used = P.chars().count();
+        for (idx, item) in notice_items.iter().enumerate() {
+            let sep = if chosen.is_empty() { 0 } else { 2 };
+            let rem = total.saturating_sub(idx + 1);
+            let suf_len = if rem > 0 {
+                format!(" (+{rem} in _shared_index.md)").chars().count()
+            } else {
+                0
+            };
+            if used + sep + item.chars().count() + suf_len <= max_chars {
+                used += sep + item.chars().count();
+                chosen.push(item.clone());
+            } else {
+                break;
+            }
+        }
+        if !chosen.is_empty() {
+            let rem = total.saturating_sub(chosen.len());
+            let mut line = format!("{P}{}", chosen.join("; "));
+            if rem > 0 {
+                line.push_str(&format!(" (+{rem} in _shared_index.md)"));
+            }
+            out.push(line);
+        } else {
+            out.push(format!(
+                "{P}{total} pinned binding(s) have upstream updates (see _shared_index.md)"
+            ));
+        }
+    }
+
+    // 3) [Shared Sync Warning] Fail-Loud notice for quota-isolated or stale bindings.
+    let mut warn_items: Vec<(String, String)> = entries
+        .iter()
+        .filter(|e| e.sync_health == taskflow_proto::SharedBindingSyncHealth::QuotaIsolated)
+        .map(|e| {
+            let full = format!(
+                "{}({})",
+                e.alias,
+                e.sync_warning.as_deref().unwrap_or("QUOTA_ISOLATED")
+            );
+            let compact = format!("{}({})", e.alias, e.sync_health.as_str());
+            (full, compact)
+        })
+        .collect();
+    if warn_items.is_empty() && !sync_warnings.is_empty() {
+        warn_items.extend(sync_warnings.iter().map(|w| (w.clone(), w.clone())));
+    }
+    if !warn_items.is_empty() {
+        const P: &str = "[Shared Sync Warning] ";
+        let total = warn_items.len();
+        let mut chosen = Vec::new();
+        let mut used = P.chars().count();
+        for (idx, (full, compact)) in warn_items.iter().enumerate() {
+            let sep = if chosen.is_empty() { 0 } else { 2 };
+            let rem = total.saturating_sub(idx + 1);
+            let suf_len = if rem > 0 {
+                format!(" (+{rem} in _shared_index.md)").chars().count()
+            } else {
+                0
+            };
+            if used + sep + full.chars().count() + suf_len <= max_chars {
+                used += sep + full.chars().count();
+                chosen.push(full.clone());
+            } else if used + sep + compact.chars().count() + suf_len <= max_chars {
+                used += sep + compact.chars().count();
+                chosen.push(compact.clone());
+            } else {
+                break;
+            }
+        }
+        if !chosen.is_empty() {
+            let rem = total.saturating_sub(chosen.len());
+            let mut line = format!("{P}{}", chosen.join("; "));
+            if rem > 0 {
+                line.push_str(&format!(" (+{rem} in _shared_index.md)"));
+            }
+            out.push(line);
+        } else {
+            out.push(format!(
+                "{P}{total} binding warning(s) (see _shared_index.md)"
+            ));
+        }
+    }
+
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -17604,12 +17966,22 @@ async fn launch_acp_turn(
                 effective_turn_index,
                 gov_policy_snap,
                 has_shared_context,
+                shared_context_digest_snap,
                 shared_context_entries_snap,
+                shared_context_sync_warnings_snap,
+                shared_context_upstream_updates_snap,
+                shared_context_alias_versions_snap,
+                shared_context_changed_sections_snap,
             ) = {
                 let g = rt.lock().await;
                 let has_res = g.resource_env_vars.contains_key("TASKFLOW_RESOURCES_FILE");
                 let has_shared = g.synced_shared_context_digest.is_some();
+                let shared_digest = g.synced_shared_context_digest.clone();
                 let shared_entries = g.shared_context_anchor_entries.clone();
+                let shared_warnings = g.shared_context_sync_warnings.clone();
+                let shared_upstream_updates = g.shared_context_upstream_updates.clone();
+                let shared_alias_versions = g.shared_context_alias_versions.clone();
+                let shared_changed_sections = g.shared_context_changed_sections.clone();
                 let branch = g
                     .process_data_store
                     .as_ref()
@@ -17649,7 +18021,12 @@ async fn launch_acp_turn(
                     eff_idx,
                     g.effective_governance_policy.clone(),
                     has_shared,
+                    shared_digest,
                     shared_entries,
+                    shared_warnings,
+                    shared_upstream_updates,
+                    shared_alias_versions,
+                    shared_changed_sections,
                 )
             };
             let need_layout_refresh =
@@ -17866,6 +18243,11 @@ async fn launch_acp_turn(
                     } else {
                         Vec::new()
                     };
+                    let shared_drifted = effective_turn_index > 1
+                        && (shared_context_digest_snap.is_some()
+                            || cursor_snap.last_shared_context_digest.is_some())
+                        && cursor_snap.last_shared_context_digest.as_deref()
+                            != shared_context_digest_snap.as_deref();
                     if is_review_subsession_key(&sess_key_anchor) {
                         let mut review_reasons = Vec::new();
                         if session_open_kind == AcpSessionOpenKind::FallbackSessionNew {
@@ -17876,17 +18258,19 @@ async fn launch_acp_turn(
                             );
                         }
                         (None, None, false, Vec::new(), review_reasons)
-                    } else if should_inject_goal_anchor(
-                        effective_turn_index,
-                        has_boot_anchor,
-                        &item_id_anchor,
-                        pending_refresh_snap,
-                        &t0_fp,
-                        cursor_snap.logical_dialog_bytes,
-                        &manifest_snap,
-                        &cursor_snap,
-                    ) {
-                        let reasons = collect_reanchor_reasons(
+                    } else if shared_drifted
+                        || should_inject_goal_anchor(
+                            effective_turn_index,
+                            has_boot_anchor,
+                            &item_id_anchor,
+                            pending_refresh_snap,
+                            &t0_fp,
+                            cursor_snap.logical_dialog_bytes,
+                            &manifest_snap,
+                            &cursor_snap,
+                        )
+                    {
+                        let mut reasons = collect_reanchor_reasons(
                             effective_turn_index,
                             has_boot_anchor,
                             &item_id_anchor,
@@ -17898,12 +18282,28 @@ async fn launch_acp_turn(
                             session_open_kind,
                             resume_error_class,
                         );
+                        if shared_drifted {
+                            reasons.push("shared_context_drift".to_string());
+                        }
+                        let dirty_repo_names = dirty_paths_anchor.repo_ids.clone();
                         let signals = GoalAnchorRuntimeSignals {
                             dirty_paths: &[],
                             dirty_split: Some(&dirty_paths_anchor),
                             failed_guard_paths: &cursor_snap.recent_failed_guard_paths,
                             recent_failed_guard_ids: &cursor_snap.recent_failed_guard_ids,
                             shared_context_anchor_entries: &shared_context_entries_snap,
+                            shared_context_sync_warnings: &shared_context_sync_warnings_snap,
+                            shared_context_upstream_updates: &shared_context_upstream_updates_snap,
+                            shared_context_alias_versions: Some(
+                                &shared_context_alias_versions_snap,
+                            ),
+                            shared_context_changed_sections: Some(
+                                &shared_context_changed_sections_snap,
+                            ),
+                            prev_shared_alias_versions: Some(
+                                &cursor_snap.last_shared_alias_versions,
+                            ),
+                            dirty_repo_names: &dirty_repo_names,
                         };
                         let (anchor, matched_keys, was_fresh_match, shared_aliases) =
                             compose_budgeted_goal_anchor_with_signals_and_shared_refs(
@@ -17944,6 +18344,8 @@ async fn launch_acp_turn(
                                 recent_failed_guard_ids: cursor_snap.recent_failed_guard_ids,
                                 last_layout_hint_generation: cursor_snap
                                     .last_layout_hint_generation,
+                                last_shared_context_digest: shared_context_digest_snap,
+                                last_shared_alias_versions: shared_context_alias_versions_snap,
                             }),
                             true,
                             shared_aliases,
@@ -27041,6 +27443,10 @@ while True:
             synced_resource_digest: None,
             synced_shared_context_digest: None,
             shared_context_anchor_entries: Vec::new(),
+            shared_context_sync_warnings: Vec::new(),
+            shared_context_upstream_updates: Vec::new(),
+            shared_context_alias_versions: BTreeMap::new(),
+            shared_context_changed_sections: BTreeMap::new(),
             default_acp_profile: None,
             default_acp_model: None,
             default_acp_thought_level: None,
@@ -37564,6 +37970,7 @@ for raw in sys.stdin:
             failed_guard_paths: &["frontend/src/app.js".into()],
             recent_failed_guard_ids: &["fe-tests".into()],
             shared_context_anchor_entries: &[],
+            ..Default::default()
         };
         let (anchor, _, _) = super::compose_budgeted_goal_anchor_with_signals(
             &super::GoalAnchorInput {
@@ -39177,6 +39584,8 @@ time.sleep(8)
                     recent_failed_guard_paths: vec!["src/lib.rs".to_string()],
                     recent_failed_guard_ids: vec!["rust-clippy".to_string()],
                     last_layout_hint_generation: 0,
+                    last_shared_context_digest: None,
+                    last_shared_alias_versions: Default::default(),
                 },
             );
             g.effective_governance_policy = Some(taskflow_proto::EffectiveGovernancePolicy {
@@ -45002,6 +45411,7 @@ while True:
                 source_label: "pack:legacy@r1".into(),
                 match_keywords: vec!["legacy".into()],
                 key_rel_paths: vec!["packs/legacy-docs/old.md".into()],
+                ..Default::default()
             },
             taskflow_proto::SharedContextAnchorEntry {
                 alias: "upstream-api".into(),
@@ -45012,6 +45422,7 @@ while True:
                     "workspaces/upstream-api/artifacts/errors.md".into(),
                     "workspaces/upstream-api/artifacts/extra.md".into(),
                 ],
+                ..Default::default()
             },
         ];
         let (fe_anchor_with_shared, _, _) = super::compose_budgeted_goal_anchor_with_signals(
@@ -48916,19 +49327,99 @@ while True:
                 source_label: "ws:WS-1@f2".into(),
                 match_keywords: vec!["api".into()],
                 key_rel_paths: vec!["docs/api.md".into()],
+                ..Default::default()
             },
             taskflow_proto::SharedContextAnchorEntry {
                 alias: "beta".into(),
                 source_label: "pack:core@r1".into(),
                 match_keywords: vec!["auth".into()],
                 key_rel_paths: vec!["a".repeat(220)],
+                ..Default::default()
             },
         ];
         let (line, aliases) =
             super::format_shared_ref_anchor_line(&entries, "update auth endpoint", "Auth task")
                 .expect("must format shared ref line");
         assert!(line.starts_with("[Shared Ref] "));
-        assert_eq!(aliases, vec!["beta".to_string()]);
+        assert!(line.chars().count() <= taskflow_proto::SHARED_CONTEXT_ANCHOR_MAX_CHARS);
+        // Atomic no-clip: beta drops oversized 220-char path instead of mid-clipping,
+        // keeps beta first (auth match), and leaves room for alpha intact.
+        assert!(!line.contains("..."));
+        assert!(!line.contains(&"a".repeat(40)));
+        assert_eq!(aliases, vec!["beta".to_string(), "alpha".to_string()]);
+
+        // Quota-isolated bindings are omitted from [Shared Ref] and surfaced in [Shared Sync Warning].
+        let mut isolated = entries[0].clone();
+        isolated.alias = "huge".into();
+        isolated.sync_health = taskflow_proto::SharedBindingSyncHealth::QuotaIsolated;
+        isolated.sync_warning = Some("QUOTA_ISOLATED: 600KiB > 512KiB".into());
+        let mut pinned = entries[1].clone();
+        pinned.alias = "pin".into();
+        pinned.resolved_version = Some("r1".into());
+        pinned.latest_version = Some("r3".into());
+        pinned.upstream_newer_available = true;
+        let mut prev_vers = BTreeMap::new();
+        prev_vers.insert("alpha".into(), "r1".into());
+        let mut cur_vers = BTreeMap::new();
+        cur_vers.insert("alpha".into(), "r2".into());
+        let mut changed_secs = BTreeMap::new();
+        changed_secs.insert("alpha".into(), vec!["api.md[Errors (L10-L20)]".into()]);
+        let extras = super::format_shared_delta_and_warning_lines(
+            &[isolated, pinned],
+            Some(&prev_vers),
+            Some(&cur_vers),
+            Some(&changed_secs),
+            &[],
+            &[],
+        );
+        assert!(extras.iter().any(|l| l.starts_with("[Shared Updated] ")
+            && l.contains("alpha(r1->r2)")
+            && l.contains("Errors (L10-L20)")));
+        assert!(extras.iter().any(|l| l.starts_with("[Shared Notice] ")
+            && l.contains("pin pinned@r1")
+            && l.contains("r3")));
+        assert!(
+            extras
+                .iter()
+                .any(|l| l.starts_with("[Shared Sync Warning] ")
+                    && l.contains("huge(QUOTA_ISOLATED"))
+        );
+
+        // Fail-Loud fallback: oversized section hints downgrade cleanly without dropping lines,
+        // removed aliases are reported, and oversized raw warnings emit a summary fallback line.
+        let mut prev_long = BTreeMap::new();
+        prev_long.insert("doc".into(), "r1".into());
+        prev_long.insert("old_alias".into(), "r9".into());
+        let mut cur_long = BTreeMap::new();
+        cur_long.insert("doc".into(), "r2".into());
+        let mut secs_long = BTreeMap::new();
+        secs_long.insert("doc".into(), vec!["x".repeat(320)]);
+        let long_warn = format!("oversized warning {}", "w".repeat(320));
+        let long_notice = format!("oversized notice {}", "n".repeat(320));
+        let fallback_extras = super::format_shared_delta_and_warning_lines(
+            &[],
+            Some(&prev_long),
+            Some(&cur_long),
+            Some(&secs_long),
+            &[long_notice],
+            &[long_warn],
+        );
+        assert!(
+            fallback_extras
+                .iter()
+                .any(|l| l.starts_with("[Shared Updated] ")
+                    && l.contains("doc(r1->r2)")
+                    && l.contains("old_alias(removed)")
+                    && !l.contains(&"x".repeat(40)))
+        );
+        assert!(fallback_extras.iter().any(|l| {
+            l == "[Shared Notice] 1 pinned binding(s) have upstream updates (see _shared_index.md)"
+        }));
+        assert!(
+            fallback_extras.iter().any(|l| {
+                l == "[Shared Sync Warning] 1 binding warning(s) (see _shared_index.md)"
+            })
+        );
     }
 
     #[test]
@@ -49161,6 +49652,8 @@ for line in sys.stdin:
                 recent_failed_guard_paths: vec!["src/lib.rs".into()],
                 recent_failed_guard_ids: vec!["rust-clippy".into()],
                 last_layout_hint_generation: 3,
+                last_shared_context_digest: None,
+                last_shared_alias_versions: Default::default(),
             },
         );
         super::reset_anchor_cursor_for_fresh_session(&mut cursors, "main");

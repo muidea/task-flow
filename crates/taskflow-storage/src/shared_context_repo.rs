@@ -584,6 +584,74 @@ impl TaskFlowRepo {
         Ok(out)
     }
 
+    async fn validate_unique_auto_sync_origin_paths_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        exclude_pack_id: Option<&str>,
+        candidate: Option<&taskflow_proto::SharedPackOriginMetadata>,
+    ) -> TaskFlowResult<()> {
+        let Some(meta) = candidate else {
+            return Ok(());
+        };
+        if meta.sync_mode == taskflow_proto::OriginSyncMode::Manual || meta.auto_sync_paused {
+            return Ok(());
+        }
+        let origin_ws = meta.origin_workspace_id.trim();
+        if origin_ws.is_empty() || meta.origin_rel_paths.is_empty() {
+            return Ok(());
+        }
+        let mut cand_paths = BTreeSet::new();
+        for p in &meta.origin_rel_paths {
+            let norm = p
+                .trim()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .to_string();
+            if !norm.is_empty() {
+                cand_paths.insert(norm.to_ascii_lowercase());
+            }
+        }
+        if cand_paths.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT pack_id, slug, origin_metadata_json FROM shared_knowledge_packs WHERE origin_metadata_json IS NOT NULL",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        for (pid, slug, meta_json_opt) in rows {
+            if exclude_pack_id.is_some_and(|ex| ex == pid) {
+                continue;
+            }
+            let Some(raw) = meta_json_opt else {
+                continue;
+            };
+            let Ok(other) = serde_json::from_str::<taskflow_proto::SharedPackOriginMetadata>(&raw)
+            else {
+                continue;
+            };
+            if other.sync_mode == taskflow_proto::OriginSyncMode::Manual || other.auto_sync_paused {
+                continue;
+            }
+            if other.origin_workspace_id.trim() != origin_ws {
+                continue;
+            }
+            for p in &other.origin_rel_paths {
+                let norm = p
+                    .trim()
+                    .replace('\\', "/")
+                    .trim_start_matches('/')
+                    .to_ascii_lowercase();
+                if cand_paths.contains(&norm) {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "auto-sync origin path '{norm}' from workspace '{origin_ws}' is already tracked by knowledge pack '{slug}' ({pid})"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn create_shared_knowledge_pack(
         &self,
         req: CreateSharedKnowledgePackRequest,
@@ -627,6 +695,13 @@ impl TaskFlowRepo {
                 "shared knowledge pack slug '{slug}' already exists"
             )));
         }
+
+        Self::validate_unique_auto_sync_origin_paths_tx(
+            &mut tx,
+            None,
+            req.origin_metadata.as_ref(),
+        )
+        .await?;
 
         let origin_metadata_json = req
             .origin_metadata
@@ -755,6 +830,12 @@ impl TaskFlowRepo {
             compute_pack_revision_digest(&name, visibility, &allowed_workspace_ids, &entries);
 
         let origin_metadata = req.origin_metadata.or(existing.origin_metadata);
+        Self::validate_unique_auto_sync_origin_paths_tx(
+            &mut tx,
+            Some(pack_id),
+            origin_metadata.as_ref(),
+        )
+        .await?;
         let origin_metadata_json = origin_metadata
             .as_ref()
             .map(serde_json::to_string)
@@ -1606,6 +1687,74 @@ impl TaskFlowRepo {
         Ok(res.rows_affected() > 0)
     }
 
+    /// Lists all active knowledge packs configured for automatic origin sync from `origin_ws_id`.
+    pub async fn list_auto_sync_packs_for_origin_workspace(
+        &self,
+        origin_ws_id: &str,
+    ) -> TaskFlowResult<Vec<SharedKnowledgePack>> {
+        let rows: Vec<KnowledgePackRow> = sqlx::query_as(
+            r#"
+            SELECT p.pack_id, p.slug, p.name, p.owner_group, p.tags_json, p.description,
+                   p.visibility, p.allowed_workspace_ids_json, p.revision, p.entries_json,
+                   p.origin_metadata_json, p.created_at, p.updated_at,
+                   COUNT(DISTINCT b.workspace_id) AS bound_workspace_count
+            FROM shared_knowledge_packs p
+            LEFT JOIN workspace_shared_context_bindings b
+              ON b.source_kind = 'KNOWLEDGE_PACK' AND b.source_ref_id = p.pack_id
+            WHERE p.origin_metadata_json IS NOT NULL
+            GROUP BY p.pack_id
+            ORDER BY p.pack_id ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let pack = row.into_model()?;
+            if let Some(ref meta) = pack.origin_metadata
+                && meta.origin_workspace_id.trim() == origin_ws_id.trim()
+                && meta.sync_mode != taskflow_proto::OriginSyncMode::Manual
+                && !meta.auto_sync_paused
+                && !meta.origin_rel_paths.is_empty()
+            {
+                out.push(pack);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fail-Closed helper: records auto-sync error and pauses auto-sync WITHOUT modifying
+    /// `entries_json` or bumping `revision`.
+    pub async fn record_shared_knowledge_pack_auto_sync_failure(
+        &self,
+        pack_id: &str,
+        err_msg: &str,
+    ) -> TaskFlowResult<()> {
+        let now = now_utc_str();
+        let mut tx = self.begin_write().await?;
+        let Some(existing) = Self::fetch_pack_tx(&mut tx, pack_id).await? else {
+            return Ok(());
+        };
+        let Some(mut meta) = existing.origin_metadata else {
+            return Ok(());
+        };
+        meta.last_auto_sync_error = Some(err_msg.chars().take(500).collect());
+        meta.auto_sync_paused = true;
+        let meta_json = serde_json::to_string(&meta).map_err(json_err)?;
+        sqlx::query(
+            "UPDATE shared_knowledge_packs SET origin_metadata_json = ?, updated_at = ? WHERE pack_id = ?",
+        )
+        .bind(&meta_json)
+        .bind(&now)
+        .bind(pack_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
     pub async fn mark_workspace_shared_context_synced(
         &self,
         workspace_id: &str,
@@ -2196,5 +2345,97 @@ mod tests {
             .unwrap();
         assert_eq!(p2.files_export_revision, f_rev1 + 1);
         assert!(p2.last_files_content_digest.is_none());
+    }
+
+    #[tokio::test]
+    async fn auto_sync_origin_single_source_and_fail_closed_pause_work() {
+        let repo = setup_repo_with_workspaces().await;
+        let origin_meta = |paths: Vec<&str>, mode: taskflow_proto::OriginSyncMode| {
+            taskflow_proto::SharedPackOriginMetadata {
+                origin_workspace_id: "WS-ORIGIN".into(),
+                origin_rel_paths: paths.into_iter().map(str::to_string).collect(),
+                origin_content_digest: "0123456789abcdef".into(),
+                synced_at: "2026-12-29T00:00:00Z".into(),
+                sync_mode: mode,
+                last_auto_sync_error: None,
+                auto_sync_paused: false,
+            }
+        };
+
+        let p1 = repo
+            .create_shared_knowledge_pack(CreateSharedKnowledgePackRequest {
+                slug: "auto-p1".into(),
+                name: "Auto P1".into(),
+                owner_group: Some("core".into()),
+                tags: vec![],
+                description: String::new(),
+                visibility: KnowledgeVisibility::AllWorkspaces,
+                allowed_workspace_ids: vec![],
+                entries: vec![SharedKnowledgeEntryInput {
+                    path: "api.md".into(),
+                    title: "API".into(),
+                    content_markdown: "# API v1".into(),
+                }],
+                origin_metadata: Some(origin_meta(
+                    vec!["artifacts/api.md"],
+                    taskflow_proto::OriginSyncMode::AutoOnCommit,
+                )),
+            })
+            .await
+            .unwrap();
+        assert_eq!(p1.revision, 1);
+
+        // Duplicate active auto-sync origin path must be rejected (Single Source of Truth).
+        let dup_err = repo
+            .create_shared_knowledge_pack(CreateSharedKnowledgePackRequest {
+                slug: "auto-p2".into(),
+                name: "Auto P2".into(),
+                owner_group: Some("core".into()),
+                tags: vec![],
+                description: String::new(),
+                visibility: KnowledgeVisibility::AllWorkspaces,
+                allowed_workspace_ids: vec![],
+                entries: vec![SharedKnowledgeEntryInput {
+                    path: "api.md".into(),
+                    title: "API".into(),
+                    content_markdown: "# API dup".into(),
+                }],
+                origin_metadata: Some(origin_meta(
+                    vec!["artifacts/api.md"],
+                    taskflow_proto::OriginSyncMode::AutoOnIdle,
+                )),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(dup_err, TaskFlowError::Conflict(_)));
+
+        let active = repo
+            .list_auto_sync_packs_for_origin_workspace("WS-ORIGIN")
+            .await
+            .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].pack_id, p1.pack_id);
+
+        // Fail-Closed failure recording pauses auto-sync WITHOUT modifying entries or revision.
+        repo.record_shared_knowledge_pack_auto_sync_failure(&p1.pack_id, "secret hit")
+            .await
+            .unwrap();
+        let after = repo
+            .get_shared_knowledge_pack(&p1.pack_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.revision, 1);
+        assert_eq!(after.entries[0].content_markdown, "# API v1");
+        let meta = after.origin_metadata.unwrap();
+        assert!(meta.auto_sync_paused);
+        assert_eq!(meta.last_auto_sync_error.as_deref(), Some("secret hit"));
+
+        assert!(
+            repo.list_auto_sync_packs_for_origin_workspace("WS-ORIGIN")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

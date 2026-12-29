@@ -6794,6 +6794,9 @@ mod tests {
             origin_rel_paths: vec!["artifacts/a.md".into(), "artifacts/b.md".into()],
             origin_content_digest: d1.clone(),
             synced_at: "2026-12-25T00:00:00.000Z".into(),
+            sync_mode: taskflow_proto::OriginSyncMode::Manual,
+            last_auto_sync_error: None,
+            auto_sync_paused: false,
         };
         let packs = vec![SelfInspectionPackRow {
             pack_id: "skp-origin".into(),

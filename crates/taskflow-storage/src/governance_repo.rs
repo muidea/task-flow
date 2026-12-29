@@ -2192,6 +2192,22 @@ impl TaskFlowRepo {
         })
     }
 
+    /// Lightweight lookup of `(governance_policy_revision, node_synced_governance_revision)`
+    /// for Pre-Turn Freshness Barrier drift checks.
+    pub async fn get_workspace_governance_sync_revisions(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<(i64, i64)> {
+        let row: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT governance_policy_revision, node_synced_governance_revision FROM workspaces WHERE workspace_id = ?",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.unwrap_or((0, 0)))
+    }
+
     pub async fn preview_effective_governance_policy(
         &self,
         req: PreviewEffectiveGovernanceRequest,

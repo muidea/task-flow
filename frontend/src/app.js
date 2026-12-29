@@ -47336,6 +47336,7 @@ function renderSharedKnowledgePacksGrid() {
               <div class="flex flex-wrap items-center gap-1.5">
                 <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${vis.cls}">${esc(vis.label)}</span>
                 ${isFedManaged ? renderFedManagedBadgeHtml() : ''}
+                ${p.origin_metadata?.auto_sync_paused ? '<span class="px-2 py-0.5 rounded-full border border-amber-300 bg-amber-50 text-amber-900 text-[10px] font-semibold" title="自动同步因安全校验或超限已暂停">自动同步已暂停</span>' : p.origin_metadata?.sync_mode === 'AUTO_ON_COMMIT' || p.origin_metadata?.sync_mode === 'AUTO_ON_IDLE' ? `<span class="px-2 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-emerald-800 text-[10px] font-semibold">${p.origin_metadata.sync_mode === 'AUTO_ON_COMMIT' ? '自动同步 · 提交' : '自动同步 · 空闲'}</span>` : ''}
                 <span class="badge-mono text-[10px] text-slate-500">rev.${esc(p.revision ?? 1)}</span>
               </div>
               <h4 class="font-bold text-sm text-slate-900 mt-1.5 truncate">${esc(p.name)}</h4>
@@ -47523,6 +47524,7 @@ async function openSharedKnowledgePackModal(packId = null, prefill = null) {
   if (refsListEl) refsListEl.innerHTML = isEdit ? '<div class="text-slate-400">加载中...</div>' : '';
   if (revsListEl) revsListEl.innerHTML = isEdit ? '<div class="text-slate-400">加载中...</div>' : '';
   syncSkpAllowedWsVisibility();
+  syncSkpOriginSyncPanel(state.skpEditorState.originMetadata);
   renderSkpEditorEntries();
   syncSkpEditorActionLocks();
   openModal('skp-editor-modal');
@@ -47574,6 +47576,7 @@ async function openSharedKnowledgePackModal(packId = null, prefill = null) {
     state.skpEditorState.loading = false;
     state.skpEditorState.loadError = null;
     syncSkpAllowedWsVisibility();
+    syncSkpOriginSyncPanel(state.skpEditorState.originMetadata);
     renderSkpEditorEntries();
     syncSkpEditorActionLocks();
     if (refsCntEl) refsCntEl.textContent = refsLoaded ? String(state.skpEditorState.refs.length) : '--';
@@ -47727,6 +47730,21 @@ async function submitSharedKnowledgePackForm(e) {
   const isCurrentSubmit = () => state.skpEditorState.reqSeq === submitSeq;
   state.skpEditorState.submitting = true;
   syncSkpEditorActionLocks();
+  const nextOriginMeta = (() => {
+    const om = state.skpEditorState.originMetadata;
+    if (!om) return null;
+    const modeEl = document.getElementById('skp-origin-sync-mode');
+    const resumeEl = document.getElementById('skp-origin-resume-auto-sync');
+    const syncMode = modeEl?.value || om.sync_mode || 'MANUAL';
+    const shouldResume = Boolean(resumeEl?.checked);
+    return {
+      ...om,
+      sync_mode: syncMode,
+      ...(isEdit && shouldResume
+        ? { auto_sync_paused: false, last_auto_sync_error: null }
+        : {}),
+    };
+  })();
   try {
     if (isEdit) {
       const resp = await callSharedContextApi('updateSharedKnowledgePack', targetPackId, {
@@ -47737,15 +47755,7 @@ async function submitSharedKnowledgePackForm(e) {
         visibility,
         allowed_workspace_ids: visibility === 'EXPLICIT_WORKSPACES' ? allowedWs : [],
         entries,
-        ...(state.skpEditorState.originMetadata
-          ? {
-              origin_metadata: {
-                ...state.skpEditorState.originMetadata,
-                origin_content_digest: '',
-                synced_at: '',
-              },
-            }
-          : {}),
+        ...(nextOriginMeta ? { origin_metadata: nextOriginMeta } : {}),
       });
       const disp = Number(resp?.dispatched_count || 0);
       const pend = Number(resp?.pending_sync_count || 0);
@@ -47755,7 +47765,7 @@ async function submitSharedKnowledgePackForm(e) {
       toast(
         `已更新知识包 ${name}（推送 ${disp} / 待同步 ${pend}${
           skippedQuota.length
-            ? ` · 跳过超 1 MiB 配额 ${skippedQuota.length} 个: ${skippedQuota.join(', ')}`
+            ? ` · 配额隔离 ${skippedQuota.length} 个: ${skippedQuota.join(', ')}`
             : ''
         }）`,
         skippedQuota.length > 0
@@ -47770,9 +47780,7 @@ async function submitSharedKnowledgePackForm(e) {
         visibility,
         allowed_workspace_ids: visibility === 'EXPLICIT_WORKSPACES' ? allowedWs : [],
         entries,
-        ...(state.skpEditorState.originMetadata
-          ? { origin_metadata: state.skpEditorState.originMetadata }
-          : {}),
+        ...(nextOriginMeta ? { origin_metadata: nextOriginMeta } : {}),
       });
       toast(`已创建共享知识包 ${name}`);
     }
@@ -48309,6 +48317,51 @@ async function syncPwSharedContext({ force = false, targetWsId = null } = {}) {
   }
 }
 
+function syncSkpOriginSyncPanel(originMeta) {
+  const wrap = document.getElementById('skp-origin-sync-wrap');
+  const badge = document.getElementById('skp-origin-source-badge');
+  const modeEl = document.getElementById('skp-origin-sync-mode');
+  const resumeWrap = document.getElementById('skp-origin-resume-wrap');
+  const resumeEl = document.getElementById('skp-origin-resume-auto-sync');
+  const errEl = document.getElementById('skp-origin-error-banner');
+  if (resumeEl) resumeEl.checked = false;
+  if (!wrap) return;
+  if (!originMeta || !originMeta.origin_workspace_id) {
+    wrap.classList.add('hidden');
+    if (modeEl) modeEl.value = 'MANUAL';
+    if (errEl) {
+      errEl.textContent = '';
+      errEl.classList.add('hidden');
+    }
+    if (resumeWrap) {
+      resumeWrap.classList.add('hidden');
+      resumeWrap.classList.remove('flex');
+    }
+    return;
+  }
+  wrap.classList.remove('hidden');
+  const pathCount = Array.isArray(originMeta.origin_rel_paths) ? originMeta.origin_rel_paths.length : 0;
+  if (badge) {
+    badge.textContent = `${originMeta.origin_workspace_id} · ${pathCount} 个路径`;
+  }
+  if (modeEl) modeEl.value = originMeta.sync_mode || 'MANUAL';
+  const paused = Boolean(originMeta.auto_sync_paused);
+  const errMsg = String(originMeta.last_auto_sync_error || '').trim();
+  if (resumeWrap) {
+    resumeWrap.classList.toggle('hidden', !paused);
+    resumeWrap.classList.toggle('flex', paused);
+  }
+  if (errEl) {
+    if (paused || errMsg) {
+      errEl.textContent = `⚠ 自动同步已暂停：${errMsg || '待人工确认后勾选恢复'}`;
+      errEl.classList.remove('hidden');
+    } else {
+      errEl.textContent = '';
+      errEl.classList.add('hidden');
+    }
+  }
+}
+
 function renderContextDrawerSharedContextReadOnlyHtml(wsId) {
   const view = state.wsSharedContextById?.[wsId];
   if (!view) {
@@ -48341,7 +48394,18 @@ function renderContextDrawerSharedContextReadOnlyHtml(wsId) {
           <span class="px-2 py-0.5 rounded-full border text-[10px] font-mono ${syncCls}">${esc(syncLabel)}</span>
         </div>
       </div>
-      ${bindings.length ? `<div class="flex flex-wrap gap-1.5">${bindings.map(b => `<span class="px-2 py-0.5 rounded-lg border ${b.authorized ? 'border-slate-200 bg-white text-slate-700' : 'border-rose-200 bg-rose-50 text-rose-700'} font-mono text-[10px]">${esc(b.alias)} (${esc(b.source_label)} · ${esc(b.version_mode)}${b.upstream_newer_available ? ` · 有新版 ${esc(b.latest_version || '')}` : ''})</span>`).join('')}</div>` : '<div class="text-slate-500">当前未挂载共享知识包或上游工作区导出</div>'}
+      ${bindings.length ? `<div class="flex flex-wrap gap-1.5">${bindings.map(b => {
+        const health = String(b.sync_health || 'OK').toUpperCase();
+        const isQuota = health === 'QUOTA_ISOLATED';
+        const isStale = health === 'STALE_WARNING';
+        const badgeCls = !b.authorized
+          ? 'border-rose-200 bg-rose-50 text-rose-700'
+          : isQuota || isStale
+            ? 'border-amber-300 bg-amber-50 text-amber-900'
+            : 'border-slate-200 bg-white text-slate-700';
+        const healthTag = isQuota ? ' · 配额隔离' : isStale ? ' · 同步告警' : '';
+        return `<span class="px-2 py-0.5 rounded-lg border ${badgeCls} font-mono text-[10px]"${b.quota_detail ? ` title="${esc(b.quota_detail)}"` : ''}>${esc(b.alias)} (${esc(b.source_label)} · ${esc(b.version_mode)}${b.upstream_newer_available ? ` · 有新版 ${esc(b.latest_version || '')}` : ''}${healthTag})</span>`;
+      }).join('')}</div>` : '<div class="text-slate-500">当前未挂载共享知识包或上游工作区导出</div>'}
       ${updates.length ? `<div class="p-2 rounded-lg border border-amber-200 bg-amber-50/80 text-amber-900 text-[10.5px] space-y-0.5">${updates.map(u => `<div>• ${esc(u)}</div>`).join('')}</div>` : ''}
       ${files.length ? `<details id="ctx-drawer-shared-details" class="rounded-lg border border-sky-200/70 bg-white/80 px-3 py-1.5 text-[10.5px]"><summary class="cursor-pointer font-semibold text-sky-900 select-none">展开查看已物化只读文件 (${files.length}) · $TASKFLOW_TMP_DIR/runtime/shared/</summary><ul class="mt-1.5 space-y-0.5 font-mono text-[10px] text-slate-700">${files.map(f => `<li class="break-all">${esc(f.rel_path)} (${esc(f.size_bytes)} B)</li>`).join('')}</ul></details>` : ''}
     </div>
