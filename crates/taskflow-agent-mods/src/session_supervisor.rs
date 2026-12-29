@@ -3969,6 +3969,13 @@ async fn handle_run_workspace_guards(
         });
     };
 
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace {} manual run-guards cancelled",
+            req.workspace_id
+        )));
+    }
+
     let started = std::time::Instant::now();
     let empty_heads = HashMap::new();
     let (ws_changed, data_changed, changed_files_err) = match git_lease

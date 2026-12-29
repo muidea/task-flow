@@ -2467,8 +2467,8 @@ fn parse_make_var_assignment_kind(no_comment: &str) -> Option<MakeVarAssignKind<
     }
     let rhs = no_comment[pos + op.len()..].trim();
     match op {
-        "+=" | "::=" | ":::=" | "!=" => Some(MakeVarAssignKind::Invalidate { name }),
-        ":=" | "?=" | "=" => Some(MakeVarAssignKind::Simple { name, rhs }),
+        "+=" | "::=" | ":::=" | "!=" | "?=" => Some(MakeVarAssignKind::Invalidate { name }),
+        ":=" | "=" => Some(MakeVarAssignKind::Simple { name, rhs }),
         _ => None,
     }
 }
@@ -2561,6 +2561,13 @@ fn unwrap_safe_make_node_script_command<F: Fn(&str) -> bool>(
             .next()
             .unwrap_or("");
         if UNSAFE_MAKE_DIRECTIVES.contains(&leading) {
+            return None;
+        }
+        // Fail closed on pattern-specific variable overrides (e.g. `%: PKG_RUN := npm`).
+        if let Some((lhs, rhs)) = no_comment.split_once(':')
+            && lhs.contains('%')
+            && rhs.contains('=')
+        {
             return None;
         }
         let line_continued = raw_line.trim_end().ends_with('\\');
@@ -2760,21 +2767,65 @@ fn is_heavy_guard_segment(segment: &str) -> bool {
     let rest = &tokens[i + 1..];
     match exe {
         "go" => matches!(rest.first().copied(), Some("test" | "build")),
-        "cargo" => matches!(
-            rest.first().copied(),
-            Some("test" | "clippy" | "build" | "check" | "bench")
-        ),
+        "cargo" => {
+            let sub = rest.iter().copied().find(|t| !t.starts_with('+'));
+            matches!(sub, Some("test" | "clippy" | "build" | "check" | "bench"))
+        }
         "make" => {
-            let target = rest.iter().copied().find(|t| !t.starts_with('-'));
+            let mut idx = 0usize;
+            let mut target = None;
+            while idx < rest.len() {
+                let tok = rest[idx];
+                if matches!(
+                    tok,
+                    "-C" | "--directory"
+                        | "-f"
+                        | "--file"
+                        | "--makefile"
+                        | "-I"
+                        | "--include-dir"
+                        | "-j"
+                        | "--jobs"
+                        | "-l"
+                        | "--load-average"
+                        | "-o"
+                        | "--old-file"
+                        | "-W"
+                        | "--what-if"
+                ) {
+                    idx += 2;
+                    continue;
+                }
+                if tok.starts_with('-') {
+                    idx += 1;
+                    continue;
+                }
+                target = Some(tok);
+                break;
+            }
             matches!(
                 target,
                 Some("test" | "build" | "check" | "unit-test" | "e2e" | "ci")
             )
         }
         "vitest" | "jest" | "playwright" | "cypress" | "pytest" | "mocha" => true,
+        "npx" | "bunx" => {
+            let tool = rest.iter().copied().find(|t| !t.starts_with('-'));
+            matches!(
+                tool,
+                Some("vitest" | "jest" | "playwright" | "cypress" | "mocha")
+            )
+        }
         "npm" | "yarn" | "pnpm" | "bun" => match rest {
             ["test" | "build", ..] => true,
             ["run", sub, ..] => matches!(*sub, "test" | "build" | "e2e"),
+            ["exec" | "dlx", tail @ ..] => {
+                let tool = tail.iter().copied().find(|t| !t.starts_with('-'));
+                matches!(
+                    tool,
+                    Some("vitest" | "jest" | "playwright" | "cypress" | "mocha")
+                )
+            }
             _ => false,
         },
         "mvn" | "gradle" => rest
@@ -2782,6 +2833,78 @@ fn is_heavy_guard_segment(segment: &str) -> bool {
             .any(|t| matches!(*t, "test" | "check" | "verify")),
         _ => false,
     }
+}
+
+fn split_shell_segments_quote_aware(cmd: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let bytes = cmd.as_bytes();
+    let mut cur_start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_double && b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if b == b';' {
+                let seg = cmd[cur_start..i].trim();
+                if !seg.is_empty() {
+                    segments.push(seg);
+                }
+                cur_start = i + 1;
+                i += 1;
+                continue;
+            }
+            if b == b'|' {
+                let seg = cmd[cur_start..i].trim();
+                if !seg.is_empty() {
+                    segments.push(seg);
+                }
+                i += if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    2
+                } else {
+                    1
+                };
+                cur_start = i;
+                continue;
+            }
+            if b == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                let seg = cmd[cur_start..i].trim();
+                if !seg.is_empty() {
+                    segments.push(seg);
+                }
+                i += 2;
+                cur_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let tail = cmd[cur_start..].trim();
+    if !tail.is_empty() {
+        segments.push(tail);
+    }
+    segments
 }
 
 fn is_heavy_guard_command(command: &str, canonical_command: &str) -> bool {
@@ -2801,12 +2924,9 @@ fn is_heavy_guard_command(command: &str, canonical_command: &str) -> bool {
         } else {
             command
         };
-    for part in check_cmd.split("&&") {
-        for seg in part.split(';') {
-            let trimmed = seg.trim();
-            if !trimmed.is_empty() && is_heavy_guard_segment(trimmed) {
-                return true;
-            }
+    for seg in split_shell_segments_quote_aware(check_cmd) {
+        if is_heavy_guard_segment(seg) {
+            return true;
         }
     }
     false
@@ -10410,6 +10530,31 @@ members = [
             "cargo test --workspace --lib"
         ));
         assert!(is_heavy_guard_command("make test", "make test"));
+        assert!(is_heavy_guard_command(
+            "make -C subdir test",
+            "make -C subdir test"
+        ));
+        assert!(is_heavy_guard_command(
+            "make -f custom.mk test",
+            "make -f custom.mk test"
+        ));
+        assert!(is_heavy_guard_command(
+            "cargo +nightly test --lib",
+            "cargo +nightly test --lib"
+        ));
+        assert!(is_heavy_guard_command("npx vitest run", "npx vitest run"));
+        assert!(is_heavy_guard_command(
+            "pnpm exec vitest run",
+            "pnpm exec vitest run"
+        ));
+        assert!(is_heavy_guard_command(
+            "yarn dlx playwright test",
+            "yarn dlx playwright test"
+        ));
+        assert!(!is_heavy_guard_command(
+            "echo \"a; go test ./...\"",
+            "echo \"a; go test ./...\""
+        ));
         assert!(is_heavy_guard_command("vitest run", "vitest run"));
         assert!(is_heavy_guard_command(
             "node -e \"...\"",
@@ -10659,12 +10804,15 @@ members = [
         .unwrap();
         let has_all = |_: &str| true;
 
-        // Reassignment via +=, ::=, :::=, !=, or continuation must invalidate prior safe value.
+        // Reassignment via +=, ::=, :::=, !=, ?=, continuation, or pattern-specific override must invalidate prior safe value.
         for bad_mk in [
             "PKG_RUN := yarn\nPKG_RUN += --cwd apps/web\ntest:\n\t$(PKG_RUN) test\n",
             "PKG_RUN := yarn\nPKG_RUN ::= pnpm\ntest:\n\t$(PKG_RUN) test\n",
             "PKG_RUN := yarn\nPKG_RUN :::= pnpm\ntest:\n\t$(PKG_RUN) test\n",
             "PKG_RUN := yarn\nPKG_RUN != echo npm\ntest:\n\t$(PKG_RUN) test\n",
+            "PKG_RUN := yarn\nPKG_RUN ?= npm\ntest:\n\t$(PKG_RUN) test\n",
+            "PKG_RUN ?= yarn\ntest:\n\t$(PKG_RUN) test\n",
+            "PKG_RUN := yarn\n%: PKG_RUN := npm\ntest:\n\t$(PKG_RUN) test\n",
             "PKG_RUN := yarn\nPKG_RUN := \\\n\tpnpm\ntest:\n\t$(PKG_RUN) test\n",
         ] {
             std::fs::write(repo.join("Makefile"), bad_mk).unwrap();
@@ -10859,6 +11007,77 @@ members = [
         assert_eq!(iso_res[1].rule_id, "adv-npm-direct");
         assert_eq!(iso_res[1].status, GuardRunStatus::Passed);
         assert!(!iso_res[1].output_tail_redacted.contains("[DEDUP_REUSED"));
+
+        // 3. Cross-platform effective_timeout_secs inheritance:
+        //    primary (npm test, timeout=1s) merged with follower (npm run test, timeout=4s)
+        //    must inherit 4s so a 1.3s command passes instead of timing out at 1s.
+        let ws_to = dir.path().join("ws_timeout_inherit");
+        std::fs::create_dir_all(&ws_to).unwrap();
+        std::fs::write(
+            ws_to.join("slow_ok.js"),
+            "setTimeout(() => console.log('timeout-inherited-ok'), 1300);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws_to.join("package.json"),
+            r#"{"name":"timeout-inherit-demo","scripts":{"test":"node slow_ok.js"}}"#,
+        )
+        .unwrap();
+        let mut r_short = mk_rule(
+            "req-npm-short",
+            vec![],
+            GuardCwdScope::Workspace,
+            "npm test",
+            GuardEnforcementMode::Required,
+        );
+        r_short.timeout_secs = 1;
+        let mut r_long = mk_rule(
+            "req-npm-long",
+            vec![],
+            GuardCwdScope::Workspace,
+            "npm run test",
+            GuardEnforcementMode::Required,
+        );
+        r_long.timeout_secs = 4;
+        let inherit_res = run_governance_guards_inner(
+            &GuardExecutionContext {
+                policy: &mk_policy(vec![r_short, r_long]),
+                workspace_dir: &ws_to,
+                data_dir: None,
+                process_data_store: None,
+                ws_changed_files: &["a.js".into()],
+                data_changed_files: &[],
+                changed_files_error: None,
+                secret_redactor: &redactor,
+                filter_rule_ids: None,
+                manual_run: false,
+                cancel_rx: None,
+                host_env: None,
+                progress_tx: None,
+                repo_pre_heads: None,
+            },
+            30,
+            1,
+            false,
+            2,
+        )
+        .await;
+        assert_eq!(inherit_res.len(), 2);
+        assert_eq!(
+            inherit_res[0].status,
+            GuardRunStatus::Passed,
+            "primary should inherit max timeout_secs=4s: {:?}",
+            inherit_res[0].output_tail_redacted
+        );
+        assert_eq!(inherit_res[1].status, GuardRunStatus::Passed);
+        assert!(
+            inherit_res[0]
+                .output_tail_redacted
+                .starts_with("[DEDUP_REUSED from=req-npm-long]\n")
+                || inherit_res[1]
+                    .output_tail_redacted
+                    .starts_with("[DEDUP_REUSED from=req-npm-short]\n")
+        );
     }
 
     #[tokio::test]
