@@ -1350,7 +1350,9 @@ test('multi-repo diff modal filters project dropdown to changed repos, auto-redi
   assert.ok(repoSel.innerHTML.includes('dirty-b (2)'));
   assert.ok(summaryEl.innerHTML.includes('变更项目 1/3'));
 
-  // 4. All-clean state disables #gd-repo-select with 0/3 copy and empty notice
+  // 4. [F-01]: All-clean state after refresh with non-empty selectedPath clears selectedPath,
+  //    disables #gd-open-explorer-btn, disables #gd-repo-select with 0/3 copy, and renders empty notice.
+  assert.equal(hooks.gitDiffState.selectedPath, 'src/b.rs');
   apiHandler = async () => ({
     workspace_id: wsId,
     scope: 'DATA',
@@ -1364,14 +1366,102 @@ test('multi-repo diff modal filters project dropdown to changed repos, auto-redi
       { repo_id: 'ro-dirty', mount_path: 'ro-dirty', sync_policy: 'READ_ONLY_PULL', has_changes: false, changed_files: 0 },
     ],
   });
-  await hooks.loadWorkspaceGitDiffFiles({ fromRefresh: true });
+  await hooks.loadWorkspaceGitDiffFiles({
+    preferredPath: hooks.gitDiffState.selectedPath,
+    preferredOldPath: 'src/old_b.rs',
+    fromRefresh: true,
+  });
   assert.equal(hooks.gitDiffState.repoId, '');
+  assert.equal(hooks.gitDiffState.selectedPath, '');
+  assert.equal(hooks.gitDiffState.selectedOldPath, '');
+  assert.equal(domById.get('gd-open-explorer-btn').disabled, true);
   assert.equal(repoSel.disabled, true);
   assert.ok(repoSel.innerHTML.includes('无变更项目 (0/3)'));
   assert.ok(summaryEl.innerHTML.includes('变更项目 0/3'));
   assert.ok(subEl.textContent.includes('全部 3 个项目均无文件变化'));
   assert.ok(listEl.innerHTML.includes('全部 3 个项目均无变更文件'));
   assert.ok(bodyEl.innerHTML.includes('全部 3 个项目均无变更文件'));
+
+  // 4b. [F-01]: Error catch branch also clears stale selectedPath/selectedOldPath and disables open button
+  hooks.gitDiffState.selectedPath = 'src/stale.rs';
+  hooks.gitDiffState.selectedOldPath = 'src/old_stale.rs';
+  apiHandler = async () => {
+    throw new Error('network boom');
+  };
+  await hooks.loadWorkspaceGitDiffFiles({
+    preferredPath: hooks.gitDiffState.selectedPath,
+    preferredOldPath: hooks.gitDiffState.selectedOldPath,
+    fromRefresh: true,
+  });
+  assert.equal(hooks.gitDiffState.selectedPath, '');
+  assert.equal(hooks.gitDiffState.selectedOldPath, '');
+  assert.equal(domById.get('gd-open-explorer-btn').disabled, true);
+
+  // 4c. [F-02]: Partial unavailable repo_summaries never misreports green 0/N or all-clean
+  apiHandler = async () => ({
+    workspace_id: wsId,
+    scope: 'DATA',
+    repo_id: 'clean-a',
+    mode: 'unpushed',
+    total_files: 0,
+    files: [],
+    repo_summaries: [
+      { repo_id: 'clean-a', mount_path: 'clean-a', sync_policy: 'AUTO_COMMIT_PUSH', has_changes: false, changed_files: 0 },
+      {
+        repo_id: 'new-branch-b',
+        mount_path: 'new-branch-b',
+        sync_policy: 'AUTO_COMMIT_PUSH',
+        has_changes: false,
+        changed_files: 0,
+        unavailable_reason: '当前分支尚未关联远端追踪分支 <script>x</script>',
+      },
+    ],
+  });
+  hooks.gitDiffState.mode = 'unpushed';
+  await hooks.loadWorkspaceGitDiffFiles({ fromRefresh: true });
+  const partialInfo = hooks.getGitDiffRepoSelectorInfo(wsId, 'unpushed');
+  assert.equal(partialInfo.unavailableRepos.length, 1);
+  assert.equal(repoSel.disabled, true);
+  assert.ok(repoSel.innerHTML.includes('无变更 (1 仓无法比对)'));
+  assert.ok(summaryEl.innerHTML.includes('1 仓无法比对'));
+  assert.ok(!summaryEl.innerHTML.includes('变更项目 0/2'));
+  assert.ok(summaryEl.innerHTML.includes('new-branch-b'));
+  assert.ok(!summaryEl.innerHTML.includes('<script>'));
+  assert.ok(subEl.textContent.includes('无已确认变更项目（1/2 仓无法比对）'));
+  assert.ok(!subEl.textContent.includes('全部 2 个项目均无'));
+  assert.ok(!listEl.innerHTML.includes('全部 2 个项目均无变更文件'));
+  assert.ok(!bodyEl.innerHTML.includes('全部 2 个项目均无变更文件'));
+  assert.ok(bodyEl.innerHTML.includes('new-branch-b'));
+  assert.ok(!bodyEl.innerHTML.includes('<script>'));
+
+  // 4d. [F-02]: Mixed changed + unavailable shows BOTH 变更项目 1/3 and 1 仓无法比对
+  apiHandler = async (_w, opts) => ({
+    workspace_id: wsId,
+    scope: 'DATA',
+    repo_id: opts.repoId || 'dirty-b',
+    mode: 'unpushed',
+    total_files: 2,
+    files: [{ path: 'src/b.rs', status: 'MODIFIED', additions: 2, deletions: 0 }],
+    repo_summaries: [
+      { repo_id: 'clean-a', mount_path: 'clean-a', sync_policy: 'AUTO_COMMIT_PUSH', has_changes: false, changed_files: 0 },
+      { repo_id: 'dirty-b', mount_path: 'dirty-b', sync_policy: 'AUTO_COMMIT_PUSH', has_changes: true, changed_files: 2 },
+      {
+        repo_id: 'ro-dirty',
+        mount_path: 'ro-dirty',
+        sync_policy: 'READ_ONLY_PULL',
+        has_changes: false,
+        changed_files: 0,
+        unavailable_reason: '数据子仓尚未在节点检出',
+      },
+    ],
+  });
+  await hooks.loadWorkspaceGitDiffFiles();
+  assert.equal(repoSel.disabled, false);
+  assert.ok(repoSel.innerHTML.includes('dirty-b (2)'));
+  assert.ok(!repoSel.innerHTML.includes('ro-dirty'));
+  assert.ok(summaryEl.innerHTML.includes('变更项目 1/3'));
+  assert.ok(summaryEl.innerHTML.includes('1 仓无法比对'));
+  hooks.gitDiffState.mode = 'working_tree';
 
   // 5. Mode switch auto-redirect single-hop guard (no infinite loop even if backend summaries disagree)
   const loopStart = calls.getWorkspaceGitDiffFiles.length;
@@ -1391,7 +1481,7 @@ test('multi-repo diff modal filters project dropdown to changed repos, auto-redi
   await hooks.loadWorkspaceGitDiffFiles();
   assert.equal(calls.getWorkspaceGitDiffFiles.length - loopStart, 2);
 
-  // 6. Legacy Agent fallback (no repo_summaries) filters via wsGitStatusById
+  // 6. Legacy Agent fallback (no repo_summaries) filters via reliable AGENT_LIVE wsGitStatusById
   hooks.closeModal('ws-git-diff-modal');
   assert.equal(hooks.gitDiffState.repoSummaries.length, 0);
   assert.equal(hooks.gitDiffState.repoSummariesWsId, null);
@@ -1414,4 +1504,99 @@ test('multi-repo diff modal filters project dropdown to changed repos, auto-redi
   assert.equal(unpInfo.changedRepos.length, 2);
   assert.equal(unpInfo.changedRepos[1].repo_id, 'ro-dirty');
   assert.equal(unpInfo.changedRepos[1].countUnknown, true);
+
+  // 6b. [F-03]: CONTROL_CACHE / DISABLED / is_git_repo=false / error must NOT trigger hasStatusFallback or disable #gd-repo-select
+  hooks.state.wsGitStatusById[wsId] = {
+    layout_mode: 'MULTI_SUBDIR',
+    data_repos: [
+      {
+        repo_id: 'clean-a',
+        mount_path: 'clean-a',
+        enabled: true,
+        status: {
+          source: 'CONTROL_CACHE',
+          is_git_repo: true,
+          dirty_count: 0,
+          has_uncommitted_changes: false,
+          sync_state: 'UNKNOWN',
+          dirty_sample: [],
+        },
+      },
+      {
+        repo_id: 'dirty-b',
+        mount_path: 'dirty-b',
+        enabled: true,
+        status: {
+          source: 'CONTROL_CACHE',
+          is_git_repo: true,
+          dirty_count: 0,
+          has_uncommitted_changes: false,
+          sync_state: 'UNKNOWN',
+          dirty_sample: [],
+        },
+      },
+      {
+        repo_id: 'ro-dirty',
+        mount_path: 'ro-dirty',
+        enabled: true,
+        status: {
+          source: 'CONTROL_CACHE',
+          is_git_repo: true,
+          dirty_count: 0,
+          has_uncommitted_changes: false,
+          sync_state: 'UNKNOWN',
+          dirty_sample: [],
+        },
+      },
+    ],
+  };
+  const cacheWtInfo = hooks.getGitDiffRepoSelectorInfo(wsId, 'working_tree');
+  assert.equal(cacheWtInfo.hasStatusFallback, false);
+  assert.equal(cacheWtInfo.changedRepos.length, 3);
+  apiHandler = async () => ({
+    workspace_id: wsId,
+    scope: 'DATA',
+    repo_id: 'clean-a',
+    mode: 'working_tree',
+    total_files: 0,
+    files: [],
+  });
+  await hooks.openWorkspaceGitDiffModal(wsId, { scope: 'data' });
+  assert.equal(repoSel.disabled, false);
+  assert.ok(repoSel.innerHTML.includes('clean-a'));
+  assert.ok(repoSel.innerHTML.includes('dirty-b'));
+  assert.ok(repoSel.innerHTML.includes('ro-dirty'));
+  hooks.closeModal('ws-git-diff-modal');
+
+  for (const badStatus of [
+    { source: 'DISABLED', dirty_count: 0, has_uncommitted_changes: false, sync_state: 'UNKNOWN', dirty_sample: [] },
+    { source: 'AGENT_LIVE', is_git_repo: false, dirty_count: 0, has_uncommitted_changes: false, sync_state: 'UNKNOWN', dirty_sample: [] },
+    { source: 'AGENT_LIVE', is_git_repo: true, dirty_count: 0, has_uncommitted_changes: false, sync_state: 'IN_SYNC', error: 'git failed', dirty_sample: [] },
+  ]) {
+    hooks.state.wsGitStatusById[wsId] = {
+      layout_mode: 'MULTI_SUBDIR',
+      data_repos: [
+        { repo_id: 'clean-a', mount_path: 'clean-a', enabled: true, status: badStatus },
+        { repo_id: 'dirty-b', mount_path: 'dirty-b', enabled: true, status: { source: 'AGENT_LIVE', is_git_repo: true, dirty_count: 0, sync_state: 'IN_SYNC' } },
+        { repo_id: 'ro-dirty', mount_path: 'ro-dirty', enabled: true, status: { source: 'AGENT_LIVE', is_git_repo: true, dirty_count: 0, sync_state: 'IN_SYNC' } },
+      ],
+    };
+    assert.equal(hooks.getGitDiffRepoSelectorInfo(wsId, 'working_tree').hasStatusFallback, false);
+  }
+
+  // 6c. [F-03]: Ambiguous unpushed sync_states (UNKNOWN / REMOTE_UNREACHABLE / NO_TRACKING_REF / DETACHED_HEAD)
+  //     must NOT be treated as confirmed clean in unpushed fallback mode.
+  for (const ambState of ['UNKNOWN', 'REMOTE_UNREACHABLE', 'NO_TRACKING_REF', 'DETACHED_HEAD']) {
+    hooks.state.wsGitStatusById[wsId] = {
+      layout_mode: 'MULTI_SUBDIR',
+      data_repos: [
+        { repo_id: 'clean-a', mount_path: 'clean-a', enabled: true, status: { source: 'AGENT_LIVE', is_git_repo: true, dirty_count: 0, sync_state: 'IN_SYNC' } },
+        { repo_id: 'dirty-b', mount_path: 'dirty-b', enabled: true, status: { source: 'AGENT_LIVE', is_git_repo: true, dirty_count: 0, sync_state: ambState } },
+        { repo_id: 'ro-dirty', mount_path: 'ro-dirty', enabled: true, status: { source: 'AGENT_LIVE', is_git_repo: true, dirty_count: 0, sync_state: 'IN_SYNC' } },
+      ],
+    };
+    const ambInfo = hooks.getGitDiffRepoSelectorInfo(wsId, 'unpushed');
+    assert.equal(ambInfo.hasStatusFallback, false, `ambiguous unpushed state ${ambState} must disable fallback`);
+    assert.equal(ambInfo.changedRepos.length, 3);
+  }
 });

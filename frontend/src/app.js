@@ -46475,6 +46475,7 @@ function getGitDiffRepoSelectorInfo(wsId, mode) {
       isMulti: false,
       totalCount: 0,
       changedRepos: [],
+      unavailableRepos: [],
       hasAuthoritative: false,
       hasStatusFallback: false,
     };
@@ -46485,13 +46486,21 @@ function getGitDiffRepoSelectorInfo(wsId, mode) {
     Array.isArray(gitDiffState.repoSummaries) &&
     gitDiffState.repoSummaries.length > 0
   ) {
+    const unavailableRepos = gitDiffState.repoSummaries.filter(
+      r => r && Boolean(String(r.unavailable_reason || '').trim())
+    );
     const changedRepos = gitDiffState.repoSummaries.filter(
-      r => r && r.has_changes && Number(r.changed_files || 0) > 0
+      r =>
+        r &&
+        r.has_changes &&
+        Number(r.changed_files || 0) > 0 &&
+        !String(r.unavailable_reason || '').trim()
     );
     return {
       isMulti: true,
       totalCount: gitDiffState.repoSummaries.length,
       changedRepos,
+      unavailableRepos,
       hasAuthoritative: true,
       hasStatusFallback: false,
     };
@@ -46503,50 +46512,75 @@ function getGitDiffRepoSelectorInfo(wsId, mode) {
     Array.isArray(gs?.data_repos) &&
     gs.data_repos.length > 0
   ) {
+    const AMBIGUOUS_UNPUSHED_STATES = new Set([
+      'UNKNOWN',
+      'REMOTE_UNREACHABLE',
+      'NO_TRACKING_REF',
+      'DETACHED_HEAD',
+      'NO_REMOTE',
+      'UNBORN_BRANCH',
+    ]);
     const byId = new Map();
     for (const nr of gs.data_repos) {
       const k = String(nr?.repo_id || '').trim().toLowerCase();
       if (k) byId.set(k, nr);
     }
-    let anyStatusInfo = false;
+    let allReposReliable = true;
     const changedRepos = [];
     for (const r of allRepos) {
       const nr = byId.get(String(r.repo_id || '').trim().toLowerCase());
       const st = nr?.status;
       if (
-        st &&
-        (st.source === 'AGENT_LIVE' ||
-          typeof st.dirty_count === 'number' ||
-          typeof st.has_uncommitted_changes === 'boolean' ||
-          Boolean(st.sync_state) ||
-          Array.isArray(st.dirty_sample))
+        !st ||
+        st.source === 'CONTROL_CACHE' ||
+        st.source === 'DISABLED' ||
+        st.is_git_repo === false ||
+        Boolean(st.error) ||
+        !(
+          st.source === 'AGENT_LIVE' ||
+          (st.source == null &&
+            (typeof st.dirty_count === 'number' ||
+              typeof st.has_uncommitted_changes === 'boolean' ||
+              Boolean(st.sync_state) ||
+              Array.isArray(st.dirty_sample)))
+        )
       ) {
-        anyStatusInfo = true;
-        const dirtyCnt = Number(
-          st.dirty_count ?? (Array.isArray(st.dirty_sample) ? st.dirty_sample.length : 0)
-        );
-        const hasDirty = dirtyCnt > 0 || Boolean(st.has_uncommitted_changes);
-        const hasChanges =
-          mode === 'working_tree'
-            ? hasDirty
-            : hasDirty || st.sync_state === 'AHEAD' || st.sync_state === 'DIVERGED';
-        if (hasChanges) {
-          changedRepos.push({
-            repo_id: r.repo_id,
-            mount_path: r.mount_path,
-            sync_policy: r.sync_policy,
-            has_changes: true,
-            changed_files: hasDirty ? dirtyCnt : 0,
-            countUnknown: !hasDirty,
-          });
-        }
+        allReposReliable = false;
+        break;
+      }
+      const dirtyCnt = Number(
+        st.dirty_count ?? (Array.isArray(st.dirty_sample) ? st.dirty_sample.length : 0)
+      );
+      const hasDirty = dirtyCnt > 0 || Boolean(st.has_uncommitted_changes);
+      if (
+        mode === 'unpushed' &&
+        !hasDirty &&
+        (!st.sync_state || AMBIGUOUS_UNPUSHED_STATES.has(st.sync_state))
+      ) {
+        allReposReliable = false;
+        break;
+      }
+      const hasChanges =
+        mode === 'working_tree'
+          ? hasDirty
+          : hasDirty || st.sync_state === 'AHEAD' || st.sync_state === 'DIVERGED';
+      if (hasChanges) {
+        changedRepos.push({
+          repo_id: r.repo_id,
+          mount_path: r.mount_path,
+          sync_policy: r.sync_policy,
+          has_changes: true,
+          changed_files: hasDirty ? dirtyCnt : 0,
+          countUnknown: !hasDirty,
+        });
       }
     }
-    if (anyStatusInfo) {
+    if (allReposReliable) {
       return {
         isMulti: true,
         totalCount: allRepos.length,
         changedRepos,
+        unavailableRepos: [],
         hasAuthoritative: false,
         hasStatusFallback: true,
       };
@@ -46561,6 +46595,7 @@ function getGitDiffRepoSelectorInfo(wsId, mode) {
       changed_files: 0,
       countUnknown: true,
     })),
+    unavailableRepos: [],
     hasAuthoritative: false,
     hasStatusFallback: false,
   };
@@ -46943,11 +46978,23 @@ function renderWorkspaceGitDiffModal() {
           isMulti: false,
           totalCount: 0,
           changedRepos: [],
+          unavailableRepos: [],
           hasAuthoritative: false,
           hasStatusFallback: false,
         };
   const hasKnownMultiCounts =
     repoInfo.isMulti && (repoInfo.hasAuthoritative || repoInfo.hasStatusFallback);
+  const unavailableRepos = Array.isArray(repoInfo.unavailableRepos)
+    ? repoInfo.unavailableRepos
+    : [];
+  const unavailableCount = unavailableRepos.length;
+  const unavailableTip = unavailableCount
+    ? unavailableRepos
+        .map(r => `${r.repo_id}: ${String(r.unavailable_reason || '无法比对')}`)
+        .join('\n')
+    : '';
+  const allConfirmedClean =
+    hasKnownMultiCounts && repoInfo.changedRepos.length === 0 && unavailableCount === 0;
   const titleEl = document.getElementById('gd-title');
   if (titleEl) {
     const scopeTxt = gitDiffState.scope === 'data' ? '数据目录' : '工作目录';
@@ -46957,13 +47004,21 @@ function renderWorkspaceGitDiffModal() {
   const fr = gitDiffState.filesResp;
   if (subEl) {
     if (
-      hasKnownMultiCounts &&
-      repoInfo.changedRepos.length === 0 &&
+      allConfirmedClean &&
       fr &&
       !fr.unavailable_reason &&
       Number(fr.total_files || 0) === 0
     ) {
       subEl.textContent = `${gitDiffState.wsId || '--'} · ${GD_MODE_LABELS[gitDiffState.mode] || gitDiffState.mode} · 全部 ${repoInfo.totalCount} 个项目均无文件变化`;
+    } else if (
+      hasKnownMultiCounts &&
+      repoInfo.changedRepos.length === 0 &&
+      unavailableCount > 0 &&
+      fr &&
+      !fr.unavailable_reason &&
+      Number(fr.total_files || 0) === 0
+    ) {
+      subEl.textContent = `${gitDiffState.wsId || '--'} · ${GD_MODE_LABELS[gitDiffState.mode] || gitDiffState.mode} · 无已确认变更项目（${unavailableCount}/${repoInfo.totalCount} 仓无法比对）`;
     } else if (fr) {
       const br = fr.branch || '游离 HEAD';
       const headShort = fr.head_sha ? String(fr.head_sha).slice(0, 8) : '--';
@@ -47002,9 +47057,15 @@ function renderWorkspaceGitDiffModal() {
       repoSel.disabled = false;
     } else if (repoInfo.changedRepos.length === 0) {
       repoSel.disabled = true;
-      repoSel.title = `当前基准下全部 ${repoInfo.totalCount} 个数据子仓均无文件变化`;
-      const optHtml = `<option value="" selected disabled>无变更项目 (0/${repoInfo.totalCount})</option>`;
-      if (repoSel.innerHTML !== optHtml) repoSel.innerHTML = optHtml;
+      if (unavailableCount > 0) {
+        repoSel.title = `当前基准下无已确认变更项目，另有 ${unavailableCount}/${repoInfo.totalCount} 个数据子仓无法比对：\n${unavailableTip}`;
+        const optHtml = `<option value="" selected disabled>无变更 (${unavailableCount} 仓无法比对)</option>`;
+        if (repoSel.innerHTML !== optHtml) repoSel.innerHTML = optHtml;
+      } else {
+        repoSel.title = `当前基准下全部 ${repoInfo.totalCount} 个数据子仓均无文件变化`;
+        const optHtml = `<option value="" selected disabled>无变更项目 (0/${repoInfo.totalCount})</option>`;
+        if (repoSel.innerHTML !== optHtml) repoSel.innerHTML = optHtml;
+      }
       repoSel.value = '';
     } else {
       repoSel.disabled = false;
@@ -47056,12 +47117,18 @@ function renderWorkspaceGitDiffModal() {
 
   const summaryEl = document.getElementById('gd-summary-bar');
   if (summaryEl) {
+    const unavailablePillHtml =
+      hasKnownMultiCounts && unavailableCount > 0
+        ? `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-medium" title="${esc(unavailableTip)}">${unavailableCount} 仓无法比对</span>`
+        : '';
     if (gitDiffState.filesLoading && !fr) {
       summaryEl.innerHTML = '<span class="text-slate-500">正在读取变更文件列表...</span>';
     } else if (gitDiffState.filesError) {
       summaryEl.innerHTML = `<span class="text-rose-700 font-medium">${esc(gitDiffState.filesError)}</span>`;
     } else if (fr?.unavailable_reason) {
-      summaryEl.innerHTML = `<span class="text-amber-800">${esc(fr.unavailable_reason)}</span>`;
+      summaryEl.innerHTML = unavailablePillHtml
+        ? `<div class="flex flex-wrap items-center gap-2"><span class="text-amber-800">${esc(fr.unavailable_reason)}</span>${unavailablePillHtml}</div>`
+        : `<span class="text-amber-800">${esc(fr.unavailable_reason)}</span>`;
     } else if (fr) {
       let commitHintHtml = '';
       if (gitDiffState.mode === 'unpushed') {
@@ -47096,7 +47163,11 @@ function renderWorkspaceGitDiffModal() {
         const changedCount = repoInfo.changedRepos.length;
         const totalCount = repoInfo.totalCount;
         if (changedCount > 0) {
-          repoCountPillHtml = `<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[10px] font-medium" title="${esc(`当前基准下仅展示存在文件变化的项目（共 ${changedCount}/${totalCount} 仓）`)}">变更项目 ${changedCount}/${totalCount}</span>`;
+          repoCountPillHtml =
+            `<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[10px] font-medium" title="${esc(`当前基准下仅展示存在文件变化的项目（共 ${changedCount}/${totalCount} 仓）`)}">变更项目 ${changedCount}/${totalCount}</span>` +
+            unavailablePillHtml;
+        } else if (unavailableCount > 0) {
+          repoCountPillHtml = unavailablePillHtml;
         } else {
           repoCountPillHtml = `<span class="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-medium" title="${esc(`当前基准下全部 ${totalCount} 个数据子仓均无文件变化`)}">变更项目 0/${totalCount}</span>`;
         }
@@ -47126,17 +47197,30 @@ function renderWorkspaceGitDiffModal() {
       const visible = getFilteredGitDiffFiles();
       if (!visible.length) {
         const allCleanMulti =
+          allConfirmedClean && !gitDiffState.filter && !fr?.unavailable_reason;
+        const partialUnavailableMulti =
           hasKnownMultiCounts &&
           repoInfo.changedRepos.length === 0 &&
+          unavailableCount > 0 &&
           !gitDiffState.filter &&
           !fr?.unavailable_reason;
-        listEl.innerHTML = `<div class="py-8 px-3 text-center text-slate-400">${
-          gitDiffState.filter
-            ? '无匹配过滤条件的文件'
-            : allCleanMulti
-              ? `当前基准下全部 ${repoInfo.totalCount} 个项目均无变更文件`
-              : '当前基准下无变更文件'
-        }</div>`;
+        if (partialUnavailableMulti) {
+          const itemsHtml = unavailableRepos
+            .map(
+              r =>
+                `<li><span class="font-mono font-semibold">${esc(r.repo_id)}</span>：${esc(String(r.unavailable_reason || '无法比对'))}</li>`
+            )
+            .join('');
+          listEl.innerHTML = `<div class="p-3 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 text-[11px] space-y-1.5"><div class="font-semibold">其余仓无变更，但 ${unavailableCount} 个子仓无法比对</div><ul class="list-disc pl-4 space-y-0.5 break-words">${itemsHtml}</ul></div>`;
+        } else {
+          listEl.innerHTML = `<div class="py-8 px-3 text-center text-slate-400">${
+            gitDiffState.filter
+              ? '无匹配过滤条件的文件'
+              : allCleanMulti
+                ? `当前基准下全部 ${repoInfo.totalCount} 个项目均无变更文件`
+                : '当前基准下无变更文件'
+          }</div>`;
+        }
       } else {
         listEl.innerHTML = visible
           .map(f => {
@@ -47207,17 +47291,29 @@ function renderWorkspaceGitDiffModal() {
     } else if (gitDiffState.fileError) {
       bodyEl.innerHTML = `<div class="p-6 m-4 rounded-xl border border-rose-200 bg-rose-50 text-rose-800">${esc(gitDiffState.fileError)}</div>`;
     } else if (!gitDiffState.selectedPath) {
-      const allCleanMulti =
+      const allCleanMulti = allConfirmedClean && !fr?.unavailable_reason;
+      const partialUnavailableMulti =
         hasKnownMultiCounts &&
         repoInfo.changedRepos.length === 0 &&
+        unavailableCount > 0 &&
         !fr?.unavailable_reason;
-      bodyEl.innerHTML = `<div class="h-full flex items-center justify-center text-slate-400 p-6 text-center">${
-        fr?.unavailable_reason
-          ? esc(fr.unavailable_reason)
-          : allCleanMulti
-            ? `当前基准下全部 ${repoInfo.totalCount} 个项目均无变更文件，可切换顶部「本地未提交 / 待推送 vs 远端 / 最近一次提交」查看其他差异`
-            : '当前基准下无变更文件，可切换顶部「本地未提交 / 待推送 vs 远端 / 最近一次提交」查看其他差异'
-      }</div>`;
+      if (partialUnavailableMulti) {
+        const itemsHtml = unavailableRepos
+          .map(
+            r =>
+              `<li><span class="font-mono font-semibold">${esc(r.repo_id)}</span>：${esc(String(r.unavailable_reason || '无法比对'))}</li>`
+          )
+          .join('');
+        bodyEl.innerHTML = `<div class="p-6 m-4 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 space-y-2"><div class="font-semibold">其余仓无变更，但有 ${unavailableCount} 个子仓在当前基准下无法比对</div><ul class="list-disc pl-5 space-y-1 text-[11px] break-words">${itemsHtml}</ul><div class="text-[11px] text-amber-800">可切换顶部「本地未提交 / 待推送 vs 远端 / 最近一次提交」，或先检出子仓 / 推送追踪分支后重试。</div></div>`;
+      } else {
+        bodyEl.innerHTML = `<div class="h-full flex items-center justify-center text-slate-400 p-6 text-center">${
+          fr?.unavailable_reason
+            ? esc(fr.unavailable_reason)
+            : allCleanMulti
+              ? `当前基准下全部 ${repoInfo.totalCount} 个项目均无变更文件，可切换顶部「本地未提交 / 待推送 vs 远端 / 最近一次提交」查看其他差异`
+              : '当前基准下无变更文件，可切换顶部「本地未提交 / 待推送 vs 远端 / 最近一次提交」查看其他差异'
+        }</div>`;
+      }
     } else if (fResp?.is_binary) {
       bodyEl.innerHTML = `<div class="p-8 m-6 rounded-2xl border border-slate-200 bg-slate-50 text-center text-slate-600">${esc(fResp.notice || '二进制文件不支持文本逐行差异比对')}</div>`;
     } else if (fResp && !fResp.patch) {
@@ -47384,11 +47480,9 @@ async function loadWorkspaceGitDiffFiles({
       : files[0] || null;
     if (pick && !resp?.unavailable_reason) {
       await loadWorkspaceGitDiffFile(pick.path, pick.old_path || '');
-    } else if (preferredPath && resp?.unavailable_reason) {
+    } else {
       gitDiffState.selectedPath = '';
       gitDiffState.selectedOldPath = '';
-      renderWorkspaceGitDiffModal();
-    } else {
       renderWorkspaceGitDiffModal();
     }
   } catch (err) {
@@ -47396,6 +47490,8 @@ async function loadWorkspaceGitDiffFiles({
     gitDiffState.filesLoading = false;
     gitDiffState.filesError = err.message || '加载变更文件列表失败';
     gitDiffState.filesResp = null;
+    gitDiffState.selectedPath = '';
+    gitDiffState.selectedOldPath = '';
     renderWorkspaceGitDiffModal();
   }
 }
@@ -47456,7 +47552,16 @@ async function openWorkspaceGitDiffModal(
       gs.data_repos.length > 0
     ) {
       const enabledStatuses = gs.data_repos
-        .filter(r => r && r.enabled !== false && r.status)
+        .filter(
+          r =>
+            r &&
+            r.enabled !== false &&
+            r.status &&
+            r.status.source !== 'CONTROL_CACHE' &&
+            r.status.source !== 'DISABLED' &&
+            r.status.is_git_repo !== false &&
+            !r.status.error
+        )
         .map(r => r.status);
       const anyDirty = enabledStatuses.some(
         st => Number(st.dirty_count || 0) > 0 || Boolean(st.has_uncommitted_changes)

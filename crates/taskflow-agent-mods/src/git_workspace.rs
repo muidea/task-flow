@@ -10723,6 +10723,17 @@ impl GitWorkspaceService {
             .position(|s| s.has_changes && s.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
             .or_else(|| summaries.iter().position(|s| s.has_changes))
             .or_else(|| {
+                summaries.iter().position(|s| {
+                    s.unavailable_reason.is_none()
+                        && s.sync_policy != DataRepoSyncPolicy::ReadOnlyPull
+                })
+            })
+            .or_else(|| {
+                summaries
+                    .iter()
+                    .position(|s| s.unavailable_reason.is_none())
+            })
+            .or_else(|| {
                 summaries
                     .iter()
                     .position(|s| s.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
@@ -23539,7 +23550,7 @@ source = "git+https://example.com/repo.git#111"
                 scope: GitRepoScope::Data,
                 repo_id: Some("does-not-exist".into()),
                 mode: GitDiffCompareMode::WorkingTree,
-                process_data_store: Some(pds),
+                process_data_store: Some(pds.clone()),
                 workspace_base_ref: None,
                 workspace_expected_branch: None,
                 data_expected_branch: Some("master".into()),
@@ -23547,6 +23558,38 @@ source = "git+https://example.com/repo.git#111"
             .await
             .unwrap_err();
         assert!(matches!(missing_err, TaskFlowError::NotFound(_)));
+
+        // 5. [F-02]: When repo[0] has unavailable_reason (local branch without remote tracking ref)
+        //    and repo[1] is healthy & clean in Unpushed mode, auto-select chooses healthy repo[1]
+        //    while keeping repo[0]'s unavailable_reason in repo_summaries.
+        run_git(&dir_dirty, &["push", "origin", "master"]);
+        run_git(&dir_clean, &["checkout", "-b", "local-only-no-remote"]);
+        let unp_partial = svc
+            .list_workspace_git_diff_files(&AgentWorkspaceGitDiffFilesRequest {
+                workspace_id: ws_id.into(),
+                work_dir: Some(ws_id.into()),
+                scope: GitRepoScope::Data,
+                repo_id: None,
+                mode: GitDiffCompareMode::Unpushed,
+                process_data_store: Some(pds),
+                workspace_base_ref: None,
+                workspace_expected_branch: None,
+                data_expected_branch: Some("master".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(unp_partial.repo_id.as_deref(), Some("dirty-b"));
+        assert!(unp_partial.unavailable_reason.is_none());
+        assert_eq!(unp_partial.total_files, 0);
+        assert!(
+            unp_partial.repo_summaries[0]
+                .unavailable_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("远端追踪分支"))
+        );
+        assert!(!unp_partial.repo_summaries[0].has_changes);
+        assert!(unp_partial.repo_summaries[1].unavailable_reason.is_none());
+        assert!(!unp_partial.repo_summaries[1].has_changes);
     }
 
     #[tokio::test]
