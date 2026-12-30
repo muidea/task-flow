@@ -25,14 +25,16 @@ use taskflow_proto::{
     CreateTaskItemRequest, CreateWorkTaskRequest, DataRepoSyncPolicy, ExecutionDriverMode,
     GitStatusScopeFilter, GovernanceReviewPolicy, GuardEnforcementMode, GuardRunEvidence,
     GuardRunStatus, HostedWorkspaceSnapshot, MAX_QUEUED_TURN_ATTACHMENTS,
+    MAX_REVIEW_FINDING_DECISION_IDEMPOTENCY_KEY_BYTES, MAX_REVIEW_FINDING_DECISION_OPINION_BYTES,
     MAX_REVIEW_SUPPLEMENTAL_NOTE_BYTES, NodeAdminStatus, NodeHealthStatus, ReviewAutoFixMeta,
-    ReviewFinding, ReviewFindingSeverity, ReviewSupplementalNote, ReviewTriggerTier, ReviewVerdict,
-    SessionMode, TaskFlowError, TaskFlowResult, TaskItem, TaskItemAction, TaskItemStatus,
-    TaskPriority, TurnAttachmentRef, TurnChangeKind, TurnHarvestRecord, UpdateRole, WorkTask,
-    Workspace, WorkspaceGitStatusQuery, WorkspaceGitStatusResponse, WorkspaceInputAck,
-    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceReviewCycle, WorkspaceReviewCycleStatus,
-    WorkspaceReviewSourceKind, WorkspaceStatus, collect_matching_sensitive_paths,
-    is_review_subsession_key, is_sim_endpoint, validate_turn_attachments,
+    ReviewFinding, ReviewFindingDecision, ReviewFindingDecisionAction, ReviewFindingSeverity,
+    ReviewSupplementalNote, ReviewTriggerTier, ReviewVerdict, SessionMode, TaskFlowError,
+    TaskFlowResult, TaskItem, TaskItemAction, TaskItemStatus, TaskPriority, TurnAttachmentRef,
+    TurnChangeKind, TurnHarvestRecord, UpdateRole, WorkTask, Workspace, WorkspaceGitStatusQuery,
+    WorkspaceGitStatusResponse, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
+    WorkspaceReviewCycle, WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
+    collect_matching_sensitive_paths, is_review_subsession_key, is_sim_endpoint,
+    validate_turn_attachments,
 };
 use taskflow_storage::TaskFlowRepo;
 use uuid::Uuid;
@@ -1861,6 +1863,166 @@ pub async fn deliver_review_supplemental_note_live(
     (latest.unwrap_or(fallback_cycle), false, Some(fallback_msg))
 }
 
+pub fn current_review_decision_round(cycle: &WorkspaceReviewCycle) -> u8 {
+    cycle.round_metrics.len().min(u8::MAX as usize) as u8
+}
+
+pub fn prepare_redacted_review_finding_decision(
+    action: ReviewFindingDecisionAction,
+    raw_opinion: &str,
+    raw_idempotency_key: Option<&str>,
+    extra_secrets: &[String],
+) -> TaskFlowResult<(String, Option<String>)> {
+    let trimmed = raw_opinion.trim();
+    if trimmed.len() > MAX_REVIEW_FINDING_DECISION_OPINION_BYTES {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "finding decision opinion exceeds {MAX_REVIEW_FINDING_DECISION_OPINION_BYTES} bytes"
+        )));
+    }
+    if action == ReviewFindingDecisionAction::Dismiss && trimmed.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "dismissing a review finding requires a non-empty reason".into(),
+        ));
+    }
+    let redacted = if trimmed.is_empty() {
+        String::new()
+    } else {
+        redact_field(
+            trimmed,
+            MAX_REVIEW_FINDING_DECISION_OPINION_BYTES,
+            extra_secrets,
+        )
+    };
+    let clean_idem = match raw_idempotency_key.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(k) => {
+            if k.len() > MAX_REVIEW_FINDING_DECISION_IDEMPOTENCY_KEY_BYTES {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "idempotency_key exceeds {MAX_REVIEW_FINDING_DECISION_IDEMPOTENCY_KEY_BYTES} bytes"
+                )));
+            }
+            if k.chars().any(|c| c.is_control()) {
+                return Err(TaskFlowError::InvalidRequest(
+                    "idempotency_key must not contain control characters".into(),
+                ));
+            }
+            Some(k.to_string())
+        }
+        None => None,
+    };
+    Ok((redacted, clean_idem))
+}
+
+pub struct RemediationFindingSelection<'a> {
+    pub to_remediate: Vec<(&'a ReviewFinding, Option<&'a ReviewFindingDecision>)>,
+    pub dismissed: Vec<(&'a ReviewFinding, &'a ReviewFindingDecision)>,
+}
+
+pub fn select_findings_for_remediation<'a>(
+    cycle: &'a WorkspaceReviewCycle,
+    policy: &GovernanceReviewPolicy,
+    scope: AutoRemediateMode,
+) -> RemediationFindingSelection<'a> {
+    let cur_round = current_review_decision_round(cycle);
+    let mut to_remediate = Vec::new();
+    let mut dismissed = Vec::new();
+    for f in &cycle.findings {
+        let dec = cycle
+            .finding_decisions
+            .iter()
+            .find(|d| d.finding_id == f.id && d.round == cur_round);
+        match dec.map(|d| d.action) {
+            Some(ReviewFindingDecisionAction::Dismiss) => {
+                if let Some(d) = dec {
+                    dismissed.push((f, d));
+                }
+            }
+            Some(ReviewFindingDecisionAction::ConfirmFix) => {
+                to_remediate.push((f, dec));
+            }
+            None => {
+                let included = match scope {
+                    AutoRemediateMode::AllFindings => true,
+                    AutoRemediateMode::BlockingOnly | AutoRemediateMode::Off => {
+                        is_severity_blocking(policy, f.severity)
+                    }
+                };
+                if included {
+                    to_remediate.push((f, None));
+                }
+            }
+        }
+    }
+    to_remediate.truncate(REVIEW_MAX_FINDINGS);
+    RemediationFindingSelection {
+        to_remediate,
+        dismissed,
+    }
+}
+
+pub fn append_finding_decisions_section(
+    out: &mut String,
+    decisions: &[ReviewFindingDecision],
+    extra_secrets: &[String],
+) {
+    if decisions.is_empty() {
+        return;
+    }
+    let mut seen_dismissed = HashSet::new();
+    let mut dismissed_lines = Vec::new();
+    let max_round = decisions.iter().map(|d| d.round).max().unwrap_or(0);
+    let mut confirmed_lines = Vec::new();
+
+    for d in decisions {
+        match d.action {
+            ReviewFindingDecisionAction::Dismiss => {
+                let dedup_key = (
+                    d.finding_id.to_ascii_lowercase(),
+                    normalize_review_finding_title(&d.finding_title),
+                );
+                if seen_dismissed.insert(dedup_key) {
+                    let title = if d.finding_title.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", redact_field(&d.finding_title, 200, extra_secrets))
+                    };
+                    let opinion = redact_field(&d.opinion, 800, extra_secrets);
+                    dismissed_lines.push(format!(
+                        "- [{}]{title} — **DISMISS** (round {}, rev {}): {opinion}（已人工豁免，请勿将原问题反复重报为 P0/P1 阻断项，除非本次新改动引入新的实质缺陷）",
+                        d.finding_id, d.round, d.revision
+                    ));
+                }
+            }
+            ReviewFindingDecisionAction::ConfirmFix => {
+                if d.round == max_round {
+                    let opinion = if d.opinion.trim().is_empty() {
+                        "按评审建议修复".to_string()
+                    } else {
+                        redact_field(&d.opinion, 800, extra_secrets)
+                    };
+                    confirmed_lines.push(format!(
+                        "- [{}] — **CONFIRM_FIX** (round {}, rev {}): {opinion}（请核验实现是否已按人工确认意见落实）",
+                        d.finding_id, d.round, d.revision
+                    ));
+                }
+            }
+        }
+    }
+
+    if dismissed_lines.is_empty() && confirmed_lines.is_empty() {
+        return;
+    }
+    out.push_str("\n## [人工逐项裁决记录]\n");
+    for line in confirmed_lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    for line in dismissed_lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.push('\n');
+}
+
 /// Builds an isolated, strictly redacted M1 read-only review prompt.
 /// Never injects queued turns (`workspace_queued_turns`) or unrelated `draft-*`/`sub-*` status.
 #[allow(clippy::too_many_arguments)]
@@ -1878,6 +2040,7 @@ pub fn build_readonly_review_prompt(
     prior_findings: Option<&[ReviewFinding]>,
     reverify_scope_frozen: bool,
     supplemental_notes: &[ReviewSupplementalNote],
+    finding_decisions: &[ReviewFindingDecision],
     extra_secrets: &[String],
 ) -> String {
     let mut out = String::new();
@@ -2017,6 +2180,7 @@ pub fn build_readonly_review_prompt(
         }
     }
 
+    append_finding_decisions_section(&mut out, finding_decisions, extra_secrets);
     append_supplemental_notes_section(&mut out, supplemental_notes, extra_secrets);
 
     out.push_str("\n## [M1 三维度核查清单]\n");
@@ -2067,26 +2231,29 @@ pub fn build_review_remediation_prompt(
         "> 进度播报要求：主控制台会持续向用户展示本轮收口实时进展。请在着手修复每个 Finding 前、以及开始运行测试验证前，输出简短 1 行中文进度说明（例如 `正在修复 [F-01]...`、`正在运行 REQUIRED 门禁测试...`），并善用步骤规划更新进展。\n\n",
     );
 
-    let selected: Vec<&ReviewFinding> = cycle
-        .findings
-        .iter()
-        .filter(|f| match scope {
-            AutoRemediateMode::AllFindings => true,
-            AutoRemediateMode::BlockingOnly | AutoRemediateMode::Off => {
-                is_severity_blocking(policy, f.severity)
-            }
-        })
-        .take(REVIEW_MAX_FINDINGS)
-        .collect();
+    let sel = select_findings_for_remediation(cycle, policy, scope);
 
-    for f in selected {
+    for (f, dec_opt) in &sel.to_remediate {
         let loc = match (f.line_start, f.line_end) {
             (Some(s), Some(e)) => format!("{}:L{s}-L{e}", f.file),
             (Some(s), None) => format!("{}:L{s}", f.file),
             _ => f.file.clone(),
         };
+        let decision_line = if let Some(dec) = dec_opt {
+            let clean_op = if dec.opinion.trim().is_empty() {
+                "按修复建议执行".to_string()
+            } else {
+                redact_field(&dec.opinion, 800, extra_secrets)
+            };
+            format!(
+                "- 人工确认意见（CONFIRM_FIX · rev {}）：{clean_op}\n",
+                dec.revision
+            )
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "### [{}][{}][{}] {}\n- 位置：`{}`\n- 证据：{}\n- 修复指引：{}\n\n",
+            "### [{}][{}][{}] {}\n- 位置：`{}`\n- 证据：{}\n- 修复指引：{}\n{decision_line}\n",
             f.id,
             f.severity.as_str(),
             if f.category.trim().is_empty() {
@@ -2099,6 +2266,20 @@ pub fn build_review_remediation_prompt(
             redact_field(&f.evidence, 600, extra_secrets),
             redact_field(&f.fix_hint, 600, extra_secrets),
         ));
+    }
+    if !sel.dismissed.is_empty() {
+        out.push_str("## [人工已驳回/豁免条目（勿修改）]\n");
+        out.push_str("以下条目已由人工显式驳回或豁免，本轮严禁修改相关逻辑：\n");
+        for (f, dec) in &sel.dismissed {
+            out.push_str(&format!(
+                "- [{}][{}] {} — 豁免理由：{}\n",
+                f.id,
+                f.severity.as_str(),
+                redact_field(&f.title, 200, extra_secrets),
+                redact_field(&dec.opinion, 800, extra_secrets),
+            ));
+        }
+        out.push('\n');
     }
     append_supplemental_notes_section(&mut out, &cycle.supplemental_notes, extra_secrets);
     if let Some(note) = user_note.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2210,15 +2391,31 @@ pub fn parse_taskflow_review_report(
         .ok_or_else(|| format!("unknown review verdict '{}'", raw.verdict))?;
 
     let mut findings = Vec::with_capacity(raw.findings.len());
+    let mut seen_ids: HashSet<String> = HashSet::new();
     for (idx, rf) in raw.findings.into_iter().enumerate() {
         let severity = ReviewFindingSeverity::parse(&rf.severity)
             .ok_or_else(|| format!("invalid finding severity '{}'", rf.severity))?;
         let id_clean = rf.id.trim();
-        let id = if id_clean.is_empty() {
+        let base_id = if id_clean.is_empty() {
             format!("F-{:02}", idx + 1)
         } else {
             truncate_utf8_bytes_with_suffix(id_clean, 32, "")
         };
+        let mut id = base_id.clone();
+        if !seen_ids.insert(id.to_ascii_lowercase()) {
+            let mut suffix_num = 2usize;
+            loop {
+                let suffix = format!("-{suffix_num}");
+                let max_base = 32usize.saturating_sub(suffix.len());
+                let trimmed_base = truncate_utf8_bytes_with_suffix(&base_id, max_base, "");
+                let candidate = format!("{trimmed_base}{suffix}");
+                if seen_ids.insert(candidate.to_ascii_lowercase()) {
+                    id = candidate;
+                    break;
+                }
+                suffix_num += 1;
+            }
+        }
         findings.push(ReviewFinding {
             id,
             severity,
@@ -3475,16 +3672,10 @@ async fn prepare_review_remediation_plan(
         updated_preview.remediate_round = next_round;
         let prompt =
             build_review_remediation_prompt(&updated_preview, &policy, scope, user_note, &secrets);
-        let blocking_ids: Vec<String> = cycle
-            .findings
-            .iter()
-            .filter(|f| match scope {
-                AutoRemediateMode::AllFindings => true,
-                AutoRemediateMode::BlockingOnly | AutoRemediateMode::Off => {
-                    is_severity_blocking(&policy, f.severity)
-                }
-            })
-            .map(|f| f.id.clone())
+        let blocking_ids: Vec<String> = select_findings_for_remediation(&cycle, &policy, scope)
+            .to_remediate
+            .into_iter()
+            .map(|(f, _)| f.id.clone())
             .collect();
         let rem_attachments = collect_supplemental_note_attachments(&cycle.supplemental_notes);
         if blocking_ids.is_empty()
@@ -5534,6 +5725,7 @@ async fn handle_remediate_finished_lifecycle(
         Some(&cycle.findings),
         reverify_scope_frozen,
         &cycle.supplemental_notes,
+        &cycle.finding_decisions,
         &secrets,
     );
     let reverify_round = cycle.remediate_round.saturating_add(1);
@@ -6033,6 +6225,7 @@ async fn handle_evaluate_new_review_trigger(
                 }),
                 last_summary: None,
                 supplemental_notes: vec![],
+                finding_decisions: vec![],
                 barrier_released: false,
                 expected_epoch: ws.current_epoch,
                 context_revision: ws.context_revision,
@@ -6123,6 +6316,7 @@ async fn handle_evaluate_new_review_trigger(
         &metrics,
         None,
         false,
+        &[],
         &[],
         &secrets,
     );
@@ -6560,20 +6754,17 @@ pub async fn manual_remediate_review_cycle(
             AutoRemediateMode::Off => AutoRemediateMode::BlockingOnly,
             other => other,
         });
-        let has_matching_findings = cycle.findings.iter().any(|f| match chosen {
-            AutoRemediateMode::AllFindings => true,
-            AutoRemediateMode::BlockingOnly | AutoRemediateMode::Off => {
-                is_severity_blocking(&policy, f.severity)
-            }
-        });
-        if !has_matching_findings
+        let sel = select_findings_for_remediation(&cycle, &policy, chosen);
+        if sel.to_remediate.is_empty()
             && cycle.supplemental_notes.is_empty()
             && user_note.map(str::trim).unwrap_or("").is_empty()
         {
-            return Err(TaskFlowError::InvalidRequest(
+            let msg = if !sel.dismissed.is_empty() {
+                "all blocking findings have been dismissed; no remediation needed — skip and advance baseline instead"
+            } else {
                 "review cycle has no matching findings for scope and no user_note to remediate"
-                    .into(),
-            ));
+            };
+            return Err(TaskFlowError::InvalidRequest(msg.into()));
         }
         if let Some(clean_note) = user_note.map(str::trim).filter(|s| !s.is_empty()) {
             let secrets = load_workspace_redaction_secrets(&lease, workspace_id).await;
@@ -6849,6 +7040,7 @@ pub async fn manual_retry_review_cycle(
         prior_findings,
         reverify_scope_frozen,
         &cycle.supplemental_notes,
+        &cycle.finding_decisions,
         &secrets,
     );
 
@@ -8203,6 +8395,7 @@ mod tests {
             None,
             false,
             &[],
+            &[],
             &secrets,
         );
         assert!(prompt.contains("https://github.com/muidea/task-flow"));
@@ -8259,6 +8452,7 @@ mod tests {
             escalation_reason: None,
             last_summary: None,
             supplemental_notes: vec![],
+            finding_decisions: vec![],
             barrier_released: false,
             expected_epoch: 1,
             context_revision: 1,
@@ -8355,6 +8549,7 @@ mod tests {
             escalation_reason: None,
             last_summary: None,
             supplemental_notes: vec![],
+            finding_decisions: vec![],
             barrier_released: false,
             expected_epoch: 1,
             context_revision: 1,
@@ -8889,6 +9084,7 @@ mod tests {
             escalation_reason: None,
             last_summary: None,
             supplemental_notes: vec![],
+            finding_decisions: vec![],
             barrier_released: true,
             expected_epoch: 1,
             context_revision: 1,
@@ -9416,6 +9612,7 @@ mod tests {
             escalation_reason: None,
             last_summary: None,
             supplemental_notes: vec![],
+            finding_decisions: vec![],
             barrier_released: false,
             expected_epoch: 1,
             context_revision: 1,
@@ -9599,6 +9796,7 @@ mod tests {
             true,
             &[],
             &[],
+            &[],
         );
         assert!(frozen_prompt.contains("[SCOPE_FREEZE=true]"));
         assert!(frozen_prompt.contains("进度播报"));
@@ -9709,6 +9907,7 @@ mod tests {
             escalation_reason: None,
             last_summary: None,
             supplemental_notes: vec![],
+            finding_decisions: vec![],
             barrier_released: false,
             expected_epoch: 1,
             context_revision: 1,
@@ -9765,6 +9964,7 @@ mod tests {
             &DiffMetrics::default(),
             Some(&[finding]),
             false,
+            &[],
             &[],
             &[],
         );
@@ -9896,6 +10096,7 @@ mod tests {
             None,
             false,
             &[],
+            &[],
             &secrets,
         );
         assert!(r1.contains("### 预内联变更 Diff 预览（repo `default`: aaa111..bbb222）"));
@@ -9930,6 +10131,7 @@ mod tests {
             &metrics,
             Some(&[finding]),
             true,
+            &[],
             &[],
             &secrets,
         );
@@ -9995,6 +10197,7 @@ mod tests {
                 escalation_reason: None,
                 last_summary: None,
                 supplemental_notes: vec![],
+                finding_decisions: vec![],
                 barrier_released: false,
                 expected_epoch: 1,
                 context_revision: 1,
@@ -10168,6 +10371,7 @@ mod tests {
                 escalation_reason: None,
                 last_summary: None,
                 supplemental_notes: vec![],
+                finding_decisions: vec![],
                 barrier_released: false,
                 expected_epoch: 1,
                 context_revision: 1,
@@ -10589,6 +10793,7 @@ mod tests {
             escalation_reason: None,
             last_summary: None,
             supplemental_notes: vec![],
+            finding_decisions: vec![],
             barrier_released: false,
             expected_epoch: 1,
             context_revision: 0,
@@ -10826,6 +11031,7 @@ mod tests {
             None,
             false,
             &[],
+            &[],
             &secrets,
         );
         assert!(prompt.contains("https://github.com/muidea/task-flow"));
@@ -11013,6 +11219,7 @@ mod tests {
             false,
             &[],
             &[],
+            &[],
         );
         assert!(prompt.contains("z/entry_00.md"));
         assert!(!prompt.contains("a/s00.md"));
@@ -11108,6 +11315,7 @@ mod tests {
                 &m,
                 None,
                 false,
+                &[],
                 &[],
                 &[],
             )
@@ -11241,5 +11449,186 @@ mod tests {
         assert_eq!(mixed.total_source_files, 1);
         assert!(mixed.any_code_changes);
         assert!(!mixed.only_non_code_or_release_bump);
+    }
+
+    #[test]
+    fn parse_dedups_duplicate_finding_ids_and_decisions_drive_remediation_and_reverify_prompts() {
+        let outcome = serde_json::json!({
+            "review_report_raw": serde_json::json!({
+                "verdict": "NEEDS_FIX",
+                "summary": "dup ids",
+                "findings": [
+                    { "id": "F-01", "severity": "P0", "title": "first", "evidence": "e1", "fix_hint": "h1" },
+                    { "id": "f-01", "severity": "P1", "title": "second", "evidence": "e2", "fix_hint": "h2" },
+                    { "id": "F-01", "severity": "P2", "title": "third", "evidence": "e3", "fix_hint": "h3" }
+                ]
+            }).to_string()
+        });
+        let parsed = parse_taskflow_review_report(Some(&outcome), &[]).unwrap();
+        let ids: Vec<&str> = parsed.findings.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, vec!["F-01", "f-01-2", "F-01-3"]);
+
+        // Redaction + dismiss mandatory reason + idem validation.
+        let secrets = vec!["my-secret-123".to_string()];
+        assert!(
+            prepare_redacted_review_finding_decision(
+                ReviewFindingDecisionAction::Dismiss,
+                "   ",
+                None,
+                &secrets
+            )
+            .is_err()
+        );
+        assert!(
+            prepare_redacted_review_finding_decision(
+                ReviewFindingDecisionAction::ConfirmFix,
+                "ok",
+                Some("bad\nkey"),
+                &secrets
+            )
+            .is_err()
+        );
+        let (clean_op, clean_idem) = prepare_redacted_review_finding_decision(
+            ReviewFindingDecisionAction::ConfirmFix,
+            "use token my-secret-123",
+            Some("  idem-ok  "),
+            &secrets,
+        )
+        .unwrap();
+        assert!(!clean_op.contains("my-secret-123"));
+        assert_eq!(clean_idem.as_deref(), Some("idem-ok"));
+
+        // P2 explicit ConfirmFix promotes into BLOCKING_ONLY remediation; Dismiss excludes and emits section.
+        let mut cycle = WorkspaceReviewCycle {
+            cycle_id: "RCY-DEC".into(),
+            workspace_id: "WS-UNIT-1".into(),
+            source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+            source_task_id: "T-1".into(),
+            source_item_id: "I-1".into(),
+            source_session_key: "main".into(),
+            source_draft_id: None,
+            status: WorkspaceReviewCycleStatus::AwaitingHuman,
+            trigger_tier: ReviewTriggerTier::Tier2,
+            trigger_reasons: vec![],
+            review_base_commits: BTreeMap::new(),
+            review_target_commits: BTreeMap::new(),
+            dirty_fingerprint_before: None,
+            current_review_item_id: None,
+            current_review_session_key: None,
+            current_remediate_item_id: None,
+            remediate_round: 0,
+            max_remediate_rounds: 2,
+            total_auto_rounds_used: 0,
+            max_total_auto_rounds: 4,
+            last_verdict: Some(ReviewVerdict::NeedsFix),
+            last_p0_count: 1,
+            last_p1_count: 1,
+            last_p2_count: 1,
+            initial_p0_count: 1,
+            initial_p1_count: 1,
+            initial_p2_count: 1,
+            round_metrics: vec![taskflow_proto::ReviewRoundMetric {
+                round: 0,
+                verdict: Some(ReviewVerdict::NeedsFix),
+                p0: 1,
+                p1: 1,
+                p2: 1,
+                duration_ms: Some(10),
+                finding_ids: vec!["F-01".into(), "f-01-2".into(), "F-01-3".into()],
+            }],
+            findings: parsed.findings,
+            escalation_reason: Some("choice".into()),
+            last_summary: None,
+            supplemental_notes: vec![],
+            finding_decisions: vec![
+                ReviewFindingDecision {
+                    finding_id: "F-01".into(),
+                    action: ReviewFindingDecisionAction::Dismiss,
+                    opinion: "waive with secret my-secret-123".into(),
+                    finding_title: "first".into(),
+                    round: 1,
+                    decided_at: "2026-12-30T06:00:00Z".into(),
+                    revision: 1,
+                    idempotency_key: None,
+                },
+                ReviewFindingDecision {
+                    finding_id: "F-01-3".into(),
+                    action: ReviewFindingDecisionAction::ConfirmFix,
+                    opinion: "promote p2 secret my-secret-123".into(),
+                    finding_title: "third".into(),
+                    round: 1,
+                    decided_at: "2026-12-30T06:01:00Z".into(),
+                    revision: 2,
+                    idempotency_key: None,
+                },
+                // Stale round 0 decision must not override round 1.
+                ReviewFindingDecision {
+                    finding_id: "f-01-2".into(),
+                    action: ReviewFindingDecisionAction::Dismiss,
+                    opinion: "old round dismiss".into(),
+                    finding_title: "second".into(),
+                    round: 0,
+                    decided_at: "2026-12-30T05:00:00Z".into(),
+                    revision: 1,
+                    idempotency_key: None,
+                },
+            ],
+            barrier_released: false,
+            expected_epoch: 1,
+            context_revision: 0,
+            created_at: "2026-12-30T05:00:00Z".into(),
+            updated_at: "2026-12-30T06:01:00Z".into(),
+            finished_at: None,
+        };
+        let policy = GovernanceReviewPolicy {
+            auto_remediate_mode: AutoRemediateMode::BlockingOnly,
+            ..Default::default()
+        };
+        let sel = select_findings_for_remediation(&cycle, &policy, AutoRemediateMode::BlockingOnly);
+        let rem_ids: Vec<&str> = sel
+            .to_remediate
+            .iter()
+            .map(|(f, _)| f.id.as_str())
+            .collect();
+        let dis_ids: Vec<&str> = sel.dismissed.iter().map(|(f, _)| f.id.as_str()).collect();
+        assert_eq!(rem_ids, vec!["f-01-2", "F-01-3"]);
+        assert_eq!(dis_ids, vec!["F-01"]);
+
+        cycle.remediate_round = 1;
+        let rem_prompt = build_review_remediation_prompt(
+            &cycle,
+            &policy,
+            AutoRemediateMode::BlockingOnly,
+            None,
+            &secrets,
+        );
+        assert!(rem_prompt.contains("人工确认意见（CONFIRM_FIX · rev 2）"));
+        assert!(rem_prompt.contains("## [人工已驳回/豁免条目（勿修改）]"));
+        assert!(rem_prompt.contains("### [f-01-2][P1]"));
+        assert!(rem_prompt.contains("### [F-01-3][P2]"));
+        assert!(!rem_prompt.contains("### [F-01][P0]"));
+        assert!(!rem_prompt.contains("my-secret-123"));
+
+        let rev_prompt = build_readonly_review_prompt(
+            &test_ws(),
+            &policy,
+            WorkspaceReviewSourceKind::ConsoleMultiturn,
+            "summary",
+            ReviewTriggerTier::Tier2,
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+            &DiffMetrics::default(),
+            Some(&cycle.findings),
+            false,
+            &[],
+            &cycle.finding_decisions,
+            &secrets,
+        );
+        assert!(rev_prompt.contains("## [人工逐项裁决记录]"));
+        assert!(rev_prompt.contains("[F-01] first — **DISMISS**"));
+        assert!(rev_prompt.contains("[F-01-3] — **CONFIRM_FIX**"));
+        assert!(!rev_prompt.contains("my-secret-123"));
     }
 }

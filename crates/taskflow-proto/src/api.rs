@@ -1756,6 +1756,25 @@ pub struct AppendReviewCycleNoteResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertReviewFindingDecisionRequest {
+    pub action: crate::model::ReviewFindingDecisionAction,
+    #[serde(default, alias = "note", alias = "reason")]
+    pub opinion: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewFindingDecisionResponse {
+    pub workspace_id: String,
+    pub cycle: WorkspaceReviewCycle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<crate::model::ReviewFindingDecision>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewCycleActionResponse {
     pub workspace_id: String,
     pub cycle: WorkspaceReviewCycle,
@@ -3963,6 +3982,7 @@ mod tests {
                 escalation_reason: None,
                 last_summary: None,
                 supplemental_notes: Vec::new(),
+                finding_decisions: Vec::new(),
                 barrier_released: false,
                 expected_epoch: 1,
                 context_revision: 0,

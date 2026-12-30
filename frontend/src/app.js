@@ -702,6 +702,8 @@ const state = {
     _openReviewCycles: {},
     _openReviewDetails: {},
     _reviewNotesByCycle: {},
+    _findingDecisionDrafts: {},
+    _findingDecisionFilters: {},
     _hydratedReviewSessions: new Set(),
     _hydratingReviewSessions: new Set(),
     _reviewHydrateRetryAt: {},
@@ -17945,6 +17947,22 @@ function renderConsoleOutput() {
           }
           prevRevSlot = slotNode;
           if (slotNode._reviewCardSig !== cardHtml) {
+            let activeDraftFocus = null;
+            const actEl = typeof document !== 'undefined' ? document.activeElement : null;
+            const actCid = actEl?.getAttribute?.('data-finding-opinion-for');
+            const actFid = actEl?.getAttribute?.('data-finding-id');
+            if (
+              actCid === cid &&
+              actFid &&
+              (typeof slotNode.contains !== 'function' || slotNode.contains(actEl))
+            ) {
+              activeDraftFocus = {
+                cid: actCid,
+                fid: actFid,
+                selStart: typeof actEl.selectionStart === 'number' ? actEl.selectionStart : null,
+                selEnd: typeof actEl.selectionEnd === 'number' ? actEl.selectionEnd : null,
+              };
+            }
             const scrollPositions = {};
             slotNode.querySelectorAll?.('[data-review-scroll]')?.forEach(sc => {
               const sk = sc.getAttribute?.('data-review-scroll');
@@ -17958,6 +17976,34 @@ function renderConsoleOutput() {
                 sc.scrollTop = scrollPositions[sk];
               }
             });
+            if (activeDraftFocus) {
+              const restored = Array.from(
+                slotNode.querySelectorAll?.('[data-finding-opinion-for][data-finding-id]') || []
+              ).find(
+                el =>
+                  el.getAttribute?.('data-finding-opinion-for') === activeDraftFocus.cid &&
+                  el.getAttribute?.('data-finding-id') === activeDraftFocus.fid
+              );
+              if (restored && !restored.disabled && typeof restored.focus === 'function') {
+                try {
+                  restored.focus({ preventScroll: true });
+                } catch (_) {
+                  restored.focus();
+                }
+                if (
+                  activeDraftFocus.selStart !== null &&
+                  activeDraftFocus.selEnd !== null &&
+                  typeof restored.setSelectionRange === 'function'
+                ) {
+                  try {
+                    restored.setSelectionRange(
+                      activeDraftFocus.selStart,
+                      activeDraftFocus.selEnd
+                    );
+                  } catch (_) {}
+                }
+              }
+            }
           }
         });
         revHost.classList.toggle('hidden', visibleReviewCycles.length === 0);
@@ -19162,14 +19208,62 @@ function formatReviewCommitRangesHtml(cycle) {
 
 function renderReviewFindingsListHtml(
   findings,
-  { emptyText = '暂无结构化评审条目记录。' } = {}
+  { emptyText = '暂无结构化评审条目记录。', lc = null, cycle = null } = {}
 ) {
   const list = Array.isArray(findings) ? findings : [];
   if (!list.length) {
     return `<div class="text-[11px] text-slate-500">${esc(emptyText)}</div>`;
   }
-  return list
+  const hasCycle = Boolean(cycle && cycle.cycle_id);
+  const cid = hasCycle ? String(cycle.cycle_id) : '';
+  const wsId = String(lc?.wsId || cycle?.workspace_id || '').trim();
+  const statusUpper = hasCycle ? String(cycle.status || '').toUpperCase() : '';
+  const isInteractive = Boolean(hasCycle && statusUpper === 'AWAITING_HUMAN' && lc);
+  const govPolicy = wsId ? state.wsGovernanceById?.[wsId]?.effective_policy?.review_policy || null : null;
+  const activeDecMap = hasCycle ? getActiveReviewFindingDecisionsMap(cycle, { fallbackLatest: !isInteractive }) : new Map();
+
+  let toolbarHtml = '';
+  let filteredList = list;
+  if (isInteractive) {
+    const summary = summarizeReviewFindingDecisions(cycle, govPolicy);
+    const activeFilter = String(lc?._findingDecisionFilters?.[cid] || 'all');
+    filteredList = list.filter(f => {
+      const fid = String(f?.id || '');
+      const dec = activeDecMap.get(fid) || null;
+      if (activeFilter === 'needs') return Boolean(f?.needs_human_decision || f?.blocks_auto_remediate_reason);
+      if (activeFilter === 'pending') return !dec;
+      if (activeFilter === 'confirm') return dec?.action === 'CONFIRM_FIX';
+      if (activeFilter === 'dismiss') return dec?.action === 'DISMISS';
+      return true;
+    });
+    const pills = [
+      { key: 'all', label: `全部 (${summary.total})` },
+      { key: 'needs', label: `需人工裁决 (${summary.needsTotal})` },
+      { key: 'pending', label: `待确认 (${summary.pendingCount})` },
+      { key: 'confirm', label: `已确认修复 (${summary.confirmCount})` },
+      { key: 'dismiss', label: `已驳回豁免 (${summary.dismissCount})` },
+    ];
+    toolbarHtml = `
+      <div class="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-slate-200 bg-slate-50/90 px-2 py-1.5">
+        <div class="flex flex-wrap items-center gap-1">
+          ${pills
+            .map(
+              p =>
+                `<button type="button" data-action="wc-finding-filter" data-cycle-id="${esc(cid)}" data-filter="${esc(p.key)}" class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${activeFilter === p.key ? 'bg-slate-900 border-slate-900 text-white' : 'bg-white border-slate-300 text-slate-600 hover:bg-slate-100'}">${esc(p.label)}</button>`
+            )
+            .join('')}
+        </div>
+        <span class="text-[10px] text-slate-500">支持逐条独立提交 · Ctrl+Enter 快捷提交</span>
+      </div>`;
+  }
+
+  if (!filteredList.length) {
+    return `${toolbarHtml}<div class="text-[11px] text-slate-500 px-2 py-2 rounded border border-dashed border-slate-300 bg-slate-50/60">当前筛选条件下暂无 Finding 条目。</div>`;
+  }
+
+  const cardsHtml = filteredList
     .map(f => {
+      const fid = String(f?.id || '--');
       const sev = String(f?.severity || 'INFO').toUpperCase();
       const sevCls =
         sev === 'P0'
@@ -19187,22 +19281,117 @@ function renderReviewFindingsListHtml(
       const ev = String(f?.evidence || '').trim();
       const hint = String(f?.fix_hint || '').trim();
       const blocksReason = String(f?.blocks_auto_remediate_reason || '').trim();
+      const needsDecision = Boolean(f?.needs_human_decision || blocksReason);
+      const dec = hasCycle ? activeDecMap.get(fid) || null : null;
+      const inFlight = Boolean(isInteractive && isReviewFindingDecisionInFlight(wsId, cid, fid));
+
+      const cardToneCls = dec
+        ? dec.action === 'CONFIRM_FIX'
+          ? 'border-emerald-200 bg-emerald-50/25'
+          : 'border-slate-300 bg-slate-50/80'
+        : needsDecision && isInteractive
+          ? 'border-rose-200 bg-white'
+          : 'border-slate-200 bg-white/90';
+
+      let decisionBadgeHtml = '';
+      if (inFlight) {
+        decisionBadgeHtml =
+          '<span class="px-1.5 py-0.5 rounded bg-indigo-100 border border-indigo-200 text-indigo-800 text-[10px] font-semibold">提交中...</span>';
+      } else if (dec) {
+        const isConfirm = dec.action === 'CONFIRM_FIX';
+        decisionBadgeHtml = `<span class="px-1.5 py-0.5 rounded border text-[10px] font-semibold ${isConfirm ? 'bg-emerald-100 border-emerald-300 text-emerald-900' : 'bg-slate-200 border-slate-300 text-slate-700'}">${isConfirm ? '✓ 已确认修复' : '✕ 已驳回豁免'} · rev ${esc(String(dec.revision || 1))}</span>`;
+      } else if (isInteractive && needsDecision) {
+        decisionBadgeHtml =
+          '<span class="px-1.5 py-0.5 rounded bg-rose-100 border border-rose-200 text-rose-800 text-[10px] font-semibold">待人工裁决</span>';
+      } else if (isInteractive) {
+        decisionBadgeHtml =
+          '<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[10px] font-semibold">待确认</span>';
+      }
+
+      let decisionControlHtml = '';
+      if (isInteractive) {
+        const draft = getOrInitFindingDecisionDraft(lc, cycle, f, dec);
+        if (draft.expanded) {
+          const isConfirmDraft = draft.action !== 'DISMISS';
+          const placeholder = isConfirmDraft
+            ? `输入针对 ${fid} 的确认修复意见（选填，留空按修复建议执行）...`
+            : `必填：说明驳回/豁免 ${fid} 的理由（防止收口误改及复核重复打回）...`;
+          decisionControlHtml = `
+            <div data-finding-editor="${esc(fid)}" class="mt-1.5 rounded-lg border ${needsDecision && !dec ? 'border-rose-200 bg-rose-50/40' : 'border-indigo-200 bg-indigo-50/40'} p-2 space-y-1.5">
+              <div class="flex flex-wrap items-center justify-between gap-1.5">
+                <div class="inline-flex rounded-md border border-slate-200 bg-white p-0.5 gap-0.5">
+                  <button type="button" data-action="wc-finding-set-action" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" data-decision-action="CONFIRM_FIX" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded text-[10px] font-semibold ${isConfirmDraft ? 'bg-emerald-600 text-white' : 'text-slate-600 hover:bg-slate-100'}">✓ 确认修复</button>
+                  <button type="button" data-action="wc-finding-set-action" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" data-decision-action="DISMISS" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded text-[10px] font-semibold ${!isConfirmDraft ? 'bg-slate-700 text-white' : 'text-slate-600 hover:bg-slate-100'}">✕ 驳回豁免</button>
+                </div>
+                <span class="text-[10px] text-slate-500">${isConfirmDraft ? (sev === 'P2' ? '显式确认后将提升纳入本轮收口' : '可填意见或留空确认') : '驳回豁免需填写理由'}</span>
+              </div>
+              <textarea data-finding-opinion-for="${esc(cid)}" data-finding-id="${esc(fid)}" rows="2" ${inFlight ? 'disabled' : ''} placeholder="${esc(placeholder)}" class="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-800 focus:border-indigo-500 focus:outline-none">${esc(String(draft.opinion || ''))}</textarea>
+              ${draft.error ? `<div data-finding-error="${esc(fid)}" class="flex flex-wrap items-center justify-between gap-1.5 rounded border border-rose-200 bg-rose-50 px-2 py-1 text-[10.5px] text-rose-800"><span>⚠ ${esc(draft.error)}</span><button type="button" data-action="wc-finding-submit" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" ${inFlight ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-rose-300 bg-white text-rose-700 font-semibold hover:bg-rose-100">重试提交</button></div>` : ''}
+              <div class="flex flex-wrap items-center justify-between gap-1.5">
+                <span class="text-[10px] text-slate-500">仅保存 ${esc(fid)}，确认完成后由顶部统一触发收口</span>
+                <div class="flex items-center gap-1.5">
+                  <button type="button" data-action="wc-finding-collapse" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-slate-300 bg-white text-slate-600 text-[10px] font-semibold hover:bg-slate-100 disabled:opacity-50">${dec ? '取消修改' : '收起'}</button>
+                  <button type="button" data-action="wc-finding-submit" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" ${inFlight ? 'disabled' : ''} class="px-2.5 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-[10px] font-semibold">${inFlight ? '提交中...' : '单独提交'}</button>
+                </div>
+              </div>
+            </div>`;
+        } else if (dec) {
+          const isConfirm = dec.action === 'CONFIRM_FIX';
+          const opText = String(dec.opinion || '').trim() || '（无补充意见，按修复建议执行）';
+          decisionControlHtml = `
+            <div data-finding-decided="${esc(fid)}" class="mt-1 flex flex-wrap items-start justify-between gap-2 rounded border px-2 py-1.5 text-[10.5px] ${isConfirm ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950' : 'border-slate-300 bg-slate-100/80 text-slate-800'}">
+              <div class="min-w-0 flex-1 space-y-0.5">
+                <div class="whitespace-pre-wrap break-words"><span class="font-semibold">${isConfirm ? '已确认修复：' : '已驳回豁免：'}</span>${esc(opText)}</div>
+                ${dec.decided_at ? `<div class="badge-mono text-[9.5px] opacity-75">rev ${esc(String(dec.revision || 1))} · ${esc(String(dec.decided_at))}</div>` : ''}
+              </div>
+              <div class="flex items-center gap-1 shrink-0">
+                <button type="button" data-action="wc-finding-edit" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" ${inFlight ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-300 bg-white text-slate-700 text-[10px] font-semibold hover:bg-slate-50 disabled:opacity-50">✎ 修改</button>
+                <button type="button" data-action="wc-finding-revert" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" ${inFlight ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-rose-200 bg-white text-rose-700 text-[10px] font-semibold hover:bg-rose-50 disabled:opacity-50">↩ 撤回</button>
+              </div>
+            </div>`;
+        } else {
+          decisionControlHtml = `
+            <div class="mt-1 pt-1.5 border-t border-dashed border-slate-200 flex flex-wrap items-center justify-between gap-1.5">
+              <div class="flex flex-wrap items-center gap-1">
+                <button type="button" data-action="wc-finding-quick-confirm" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 text-[10px] font-semibold">✓ 快速确认修复</button>
+                <button type="button" data-action="wc-finding-expand" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" data-decision-action="CONFIRM_FIX" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-[10px] font-semibold">✎ 填意见</button>
+                <button type="button" data-action="wc-finding-expand" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" data-decision-action="DISMISS" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-rose-200 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 text-[10px] font-semibold">✕ 驳回豁免</button>
+              </div>
+              <span class="text-[10px] text-slate-500">${sev === 'P2' ? 'INFO 项 · 显式确认后纳入收口' : '未单填时随顶部一键收口默认纳入'}</span>
+            </div>`;
+        }
+      } else if (dec) {
+        const isConfirm = dec.action === 'CONFIRM_FIX';
+        const opText = String(dec.opinion || '').trim() || '（无补充意见，按修复建议执行）';
+        decisionControlHtml = `
+          <div class="mt-1 rounded border px-2 py-1 text-[10.5px] ${isConfirm ? 'border-emerald-200 bg-emerald-50/60 text-emerald-900' : 'border-slate-300 bg-slate-100 text-slate-700'}">
+            <span class="font-semibold">${isConfirm ? '已确认修复：' : '已驳回豁免：'}</span><span class="whitespace-pre-wrap break-words">${esc(opText)}</span>
+            ${dec.decided_at ? `<span class="ml-1.5 badge-mono text-[9.5px] opacity-75">rev ${esc(String(dec.revision || 1))} · ${esc(String(dec.decided_at))}</span>` : ''}
+          </div>`;
+      }
+
       return `
-        <div class="p-2 rounded-lg border border-slate-200 bg-white/90 space-y-1">
-          <div class="flex flex-wrap items-center gap-1.5">
-            <span class="px-1.5 py-0.5 rounded border ${sevCls} font-bold text-[10px] badge-mono">${esc(sev)}</span>
-            <span class="badge-mono text-[10px] font-semibold text-slate-700">${esc(String(f?.id || '--'))}</span>
-            ${cat ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] badge-mono">${esc(cat)}</span>` : ''}
-            ${f?.needs_human_decision ? '<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-semibold">需人工裁决</span>' : ''}
-            <span class="font-semibold text-slate-800">${esc(String(f?.title || ''))}</span>
+        <div data-finding-card="${esc(fid)}" class="p-2 rounded-lg border ${cardToneCls} space-y-1">
+          <div class="flex flex-wrap items-center justify-between gap-1.5">
+            <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+              <span class="px-1.5 py-0.5 rounded border ${sevCls} font-bold text-[10px] badge-mono">${esc(sev)}</span>
+              <span class="badge-mono text-[10px] font-semibold text-slate-700">${esc(fid)}</span>
+              ${cat ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] badge-mono">${esc(cat)}</span>` : ''}
+              ${f?.needs_human_decision ? '<span class="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-semibold">需人工裁决</span>' : ''}
+              <span class="font-semibold text-slate-800">${esc(String(f?.title || ''))}</span>
+            </div>
+            ${decisionBadgeHtml}
           </div>
           ${locStr ? `<div class="badge-mono text-[10px] text-indigo-700 break-all">${esc(locStr)}</div>` : ''}
           ${ev ? `<div class="text-[11px] text-slate-700 leading-relaxed whitespace-pre-wrap break-words">${esc(ev)}</div>` : ''}
           ${hint ? `<div class="text-[11px] text-emerald-800 bg-emerald-50/70 border border-emerald-200/70 rounded px-2 py-1 whitespace-pre-wrap break-words">修复建议：${esc(hint)}</div>` : ''}
           ${blocksReason ? `<div class="text-[10px] text-rose-700">阻断自动收口：${esc(blocksReason)}</div>` : ''}
+          ${decisionControlHtml}
         </div>`;
     })
     .join('');
+
+  return `${toolbarHtml}${cardsHtml}`;
 }
 
 function renderConsoleReviewEvidenceDetailsHtml(
@@ -19239,7 +19428,7 @@ function renderConsoleReviewEvidenceDetailsHtml(
   const summaryTitle = isQuietReviewing
     ? `评审证据 (${esc(cid)}) · ${esc(tier)} · 评审进行中`
     : `评审证据 (${esc(cid)}) · ${esc(tier)} · 结论 ${esc(verdict)} · P0:${esc(String(p0))} P1:${esc(String(p1))} P2:${esc(String(p2))}`;
-  const findingsHtml = renderReviewFindingsListHtml(findings);
+  const findingsHtml = renderReviewFindingsListHtml(findings, { lc, cycle });
 
   return `
     <details data-review-cycle="${esc(cid)}" ${isOpen ? 'open' : ''} data-default-open="${openByDefault ? '1' : '0'}" class="mt-2 rounded-lg border border-slate-200/80 bg-white/75 px-2.5 py-1.5 text-[11px] text-slate-700">
@@ -20046,7 +20235,7 @@ function renderInlineReviewCycleCard(cycle, lc) {
             ${reasons.length ? `<div class="text-slate-600"><span class="font-semibold text-slate-700">触发原因：</span>${esc(reasons.join('、'))}</div>` : ''}
             ${escReason ? `<div class="text-[11px] text-slate-700 bg-white/80 border border-slate-200 rounded px-2 py-1 whitespace-pre-wrap break-words"><span class="font-semibold">${isPassed ? '补充说明：' : '跳过/升级说明：'}</span>${esc(escReason)}</div>` : ''}
             ${renderReviewSupplementalNotesHtml(cycle)}
-            <div data-review-scroll="findings" class="space-y-1.5 max-h-96 overflow-y-auto">${renderReviewFindingsListHtml(findings)}</div>
+            <div data-review-scroll="findings" class="space-y-1.5 max-h-96 overflow-y-auto">${renderReviewFindingsListHtml(findings, { lc, cycle })}</div>
           </div>
         </details>
       </div>`;
@@ -20218,17 +20407,40 @@ function renderConsoleReviewBarrierBar() {
     const isFailedDiag = diagStatus === 'FAILED';
     const diagId = String(latestCycle.cycle_id || '');
     const inFlight = isReviewCycleActionInFlight(lc.wsId, diagId);
+    const diagFindingInFlight = hasAnyReviewFindingDecisionInFlight(lc.wsId, diagId);
     const diagHasFindings = Array.isArray(latestCycle.findings) && latestCycle.findings.length > 0;
     const diagHasNotes =
       Array.isArray(latestCycle.supplemental_notes) && latestCycle.supplemental_notes.length > 0;
-    const diagCanRemediate = diagHasFindings || diagHasNotes;
+    const diagGovPolicy = state.wsGovernanceById?.[lc.wsId]?.effective_policy?.review_policy || null;
+    const diagDecSummary = summarizeReviewFindingDecisions(latestCycle, diagGovPolicy);
+    const diagAllDismissedNoAction =
+      diagHasFindings &&
+      diagDecSummary.allBlockingDismissed &&
+      diagDecSummary.confirmCount === 0 &&
+      !diagHasNotes;
+    const diagCanRemediate = (diagHasFindings || diagHasNotes) && !diagAllDismissedNoAction;
+    const diagProgressPill = diagHasFindings
+      ? `<span class="px-2 py-0.5 rounded-full border ${diagDecSummary.unresolvedNeeds.length === 0 ? 'bg-emerald-50 border-emerald-300 text-emerald-800' : 'bg-amber-50 border-amber-300 text-amber-900'} font-medium text-[10px]">${esc(`待裁决 ${diagDecSummary.needsDone}/${diagDecSummary.needsTotal} · 已确认 ${diagDecSummary.confirmCount} · 已驳回 ${diagDecSummary.dismissCount} · 待处理 ${diagDecSummary.pendingCount}`)}</span>`
+      : '';
+    const diagRemTitle = diagFindingInFlight
+      ? '单条评审意见正在提交中，请稍候'
+      : diagAllDismissedNoAction
+        ? '全部阻断项已驳回豁免，无需改码收口，请点击「跳过并确认基线」'
+        : !diagHasFindings && !diagHasNotes
+          ? '当前评审周期无结构化问题清单，无法一键收口'
+          : hasActiveBusyItem
+            ? activeBusyTitle
+            : '';
     const diagUnconcluded = isReviewCycleUnconcluded(latestCycle);
     const diagRetryBtnCls = diagUnconcluded
       ? 'px-2 py-0.5 rounded-md bg-cyan-600 hover:bg-cyan-700 disabled:opacity-50 text-white font-semibold'
       : 'px-2 py-0.5 rounded-md border border-cyan-300 bg-white hover:bg-cyan-50 disabled:opacity-50 text-cyan-800 font-semibold';
-    const diagRemBtnCls = diagUnconcluded
+    const diagRemBtnCls = diagUnconcluded || diagAllDismissedNoAction
       ? 'px-2 py-0.5 rounded-md border border-indigo-300 bg-white hover:bg-indigo-50 disabled:opacity-50 text-indigo-700 font-semibold'
       : 'px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold';
+    const diagSkipBaseBtnCls = diagAllDismissedNoAction
+      ? 'px-2 py-0.5 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-semibold'
+      : 'px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold';
     bar.classList.remove('hidden');
     const reasonText = String(latestCycle.escalation_reason || '').trim();
     const jumpBtn =
@@ -20248,15 +20460,16 @@ function renderConsoleReviewBarrierBar() {
            <div class="flex flex-wrap items-center gap-2 min-w-0">
              <span class="px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 font-semibold">⚠ 自动评审已暂缓（队列已释放，待人工处理）</span>
              <span class="badge-mono text-[10px] text-amber-900">${esc(diagId)}</span>
+             ${diagProgressPill}
              ${activeBusyPillHtml}
              ${reasonText ? `<span class="text-amber-900 truncate max-w-[300px]" title="${esc(reasonText)}">${esc(reasonText)}</span>` : ''}
            </div>
            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
              ${jumpBtn}
-             <button type="button" data-action="wc-retry-review-cycle" data-cycle-id="${esc(diagId)}" ${inFlight || hasActiveBusyItem ? 'disabled' : ''} title="${esc(hasActiveBusyItem ? activeBusyTitle : (diagUnconcluded ? '当前评审周期尚未产出有效只读评审结论，点击重新发起独立只读评审' : '重新发起独立只读评审核验最新改动'))}" class="${diagRetryBtnCls}">${inFlight ? '处理中...' : '🔁 重新执行只读评审'}</button>
-             <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(diagId)}" ${inFlight || !diagCanRemediate || hasActiveBusyItem ? 'disabled' : ''}${!diagCanRemediate ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : hasActiveBusyItem ? ` title="${esc(activeBusyTitle)}"` : ''} class="${diagRemBtnCls}">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
-             <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(diagId)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
-             <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(diagId)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
+             <button type="button" data-action="wc-retry-review-cycle" data-cycle-id="${esc(diagId)}" ${inFlight || diagFindingInFlight || hasActiveBusyItem ? 'disabled' : ''} title="${esc(diagFindingInFlight ? '单条评审意见正在提交中，请稍候' : hasActiveBusyItem ? activeBusyTitle : (diagUnconcluded ? '当前评审周期尚未产出有效只读评审结论，点击重新发起独立只读评审' : '重新发起独立只读评审核验最新改动'))}" class="${diagRetryBtnCls}">${inFlight ? '处理中...' : '🔁 重新执行只读评审'}</button>
+             <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(diagId)}" ${inFlight || diagFindingInFlight || !diagCanRemediate || hasActiveBusyItem ? 'disabled' : ''}${diagRemTitle ? ` title="${esc(diagRemTitle)}"` : ''} class="${diagRemBtnCls}">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
+             <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(diagId)}" data-advance-baseline="1" ${inFlight || diagFindingInFlight ? 'disabled' : ''} class="${diagSkipBaseBtnCls}">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
+             <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(diagId)}" data-advance-baseline="0" ${inFlight || diagFindingInFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
            </div>
          </div>`;
     setInnerHtmlIfChanged(bar, diagHtml);
@@ -20323,33 +20536,57 @@ function renderConsoleReviewBarrierBar() {
       </div>`;
   } else {
     const reasonText = String(blocking.escalation_reason || '').trim();
+    const blockingFindingInFlight = hasAnyReviewFindingDecisionInFlight(lc.wsId, cycleId);
     const blockingHasFindings = Array.isArray(blocking.findings) && blocking.findings.length > 0;
     const blockingHasNotes =
       Array.isArray(blocking.supplemental_notes) && blocking.supplemental_notes.length > 0;
-    const blockingCanRemediate = blockingHasFindings || blockingHasNotes;
+    const blockingGovPolicy = state.wsGovernanceById?.[lc.wsId]?.effective_policy?.review_policy || null;
+    const blockingDecSummary = summarizeReviewFindingDecisions(blocking, blockingGovPolicy);
+    const blockingAllDismissedNoAction =
+      blockingHasFindings &&
+      blockingDecSummary.allBlockingDismissed &&
+      blockingDecSummary.confirmCount === 0 &&
+      !blockingHasNotes;
+    const blockingCanRemediate = (blockingHasFindings || blockingHasNotes) && !blockingAllDismissedNoAction;
+    const blockingProgressPill = blockingHasFindings
+      ? `<span class="px-2 py-0.5 rounded-full border ${blockingDecSummary.unresolvedNeeds.length === 0 ? 'bg-emerald-50 border-emerald-300 text-emerald-800' : 'bg-amber-50 border-amber-300 text-amber-900'} font-medium text-[10px]">${esc(`待裁决 ${blockingDecSummary.needsDone}/${blockingDecSummary.needsTotal} · 已确认 ${blockingDecSummary.confirmCount} · 已驳回 ${blockingDecSummary.dismissCount} · 待处理 ${blockingDecSummary.pendingCount}`)}</span>`
+      : '';
+    const blockingRemTitle = blockingFindingInFlight
+      ? '单条评审意见正在提交中，请稍候'
+      : blockingAllDismissedNoAction
+        ? '全部阻断项已驳回豁免，无需改码收口，请点击「跳过并确认基线」'
+        : !blockingHasFindings && !blockingHasNotes
+          ? '当前评审周期无结构化问题清单，无法一键收口'
+          : hasActiveBusyItem
+            ? activeBusyTitle
+            : '';
     const blockingUnconcluded = isReviewCycleUnconcluded(blocking);
     const blockingRetryBtnCls = blockingUnconcluded
       ? 'px-2 py-0.5 rounded-md bg-cyan-600 hover:bg-cyan-700 disabled:opacity-50 text-white font-semibold'
       : 'px-2 py-0.5 rounded-md border border-cyan-300 bg-white hover:bg-cyan-50 disabled:opacity-50 text-cyan-800 font-semibold';
-    const blockingRemBtnCls = blockingUnconcluded
+    const blockingRemBtnCls = blockingUnconcluded || blockingAllDismissedNoAction
       ? 'px-2 py-0.5 rounded-md border border-indigo-300 bg-white hover:bg-indigo-50 disabled:opacity-50 text-indigo-700 font-semibold'
       : 'px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold';
+    const blockingSkipBaseBtnCls = blockingAllDismissedNoAction
+      ? 'px-2 py-0.5 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-semibold'
+      : 'px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold';
     bannerHtml = `
       <div class="flex flex-wrap items-center justify-between gap-2 text-rose-950">
         <div class="flex flex-wrap items-center gap-2 min-w-0">
           <span class="px-2 py-0.5 rounded-full bg-rose-100 border border-rose-300 font-semibold">⚠ 自动评审发现待人工决策项，队列已暂停保护工作树</span>
           <span class="badge-mono text-[10px] text-rose-900">${esc(cycleId)}</span>
+          ${blockingProgressPill}
           ${queuedPillHtml}
           ${activeBusyPillHtml}
           ${reasonText ? `<span class="text-rose-800 truncate max-w-[300px]" title="${esc(reasonText)}">${esc(reasonText)}</span>` : ''}
         </div>
         <div class="flex flex-wrap items-center gap-1.5 shrink-0">
           ${jumpBtn}
-          <button type="button" data-action="wc-retry-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight || hasActiveBusyItem ? 'disabled' : ''} title="${esc(hasActiveBusyItem ? activeBusyTitle : (blockingUnconcluded ? '当前评审周期尚未产出有效只读评审结论，点击重新发起独立只读评审' : '重新发起独立只读评审核验最新改动'))}" class="${blockingRetryBtnCls}">${inFlight ? '处理中...' : '🔁 重新执行只读评审'}</button>
-          <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight || !blockingCanRemediate || hasActiveBusyItem ? 'disabled' : ''}${!blockingCanRemediate ? ' title="当前评审周期无结构化问题清单，无法一键收口"' : hasActiveBusyItem ? ` title="${esc(activeBusyTitle)}"` : ''} class="${blockingRemBtnCls}">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
-          <button type="button" data-action="wc-release-review-queue" data-cycle-id="${esc(cycleId)}" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-amber-300 bg-white hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '⏭ 暂缓并释放队列'}</button>
-          <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
-          <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
+          <button type="button" data-action="wc-retry-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight || blockingFindingInFlight || hasActiveBusyItem ? 'disabled' : ''} title="${esc(blockingFindingInFlight ? '单条评审意见正在提交中，请稍候' : hasActiveBusyItem ? activeBusyTitle : (blockingUnconcluded ? '当前评审周期尚未产出有效只读评审结论，点击重新发起独立只读评审' : '重新发起独立只读评审核验最新改动'))}" class="${blockingRetryBtnCls}">${inFlight ? '处理中...' : '🔁 重新执行只读评审'}</button>
+          <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight || blockingFindingInFlight || !blockingCanRemediate || hasActiveBusyItem ? 'disabled' : ''}${blockingRemTitle ? ` title="${esc(blockingRemTitle)}"` : ''} class="${blockingRemBtnCls}">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
+          <button type="button" data-action="wc-release-review-queue" data-cycle-id="${esc(cycleId)}" ${inFlight || blockingFindingInFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-amber-300 bg-white hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '⏭ 暂缓并释放队列'}</button>
+          <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="1" ${inFlight || blockingFindingInFlight ? 'disabled' : ''} class="${blockingSkipBaseBtnCls}">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
+          <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="0" ${inFlight || blockingFindingInFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
         </div>
       </div>`;
   }
@@ -21206,6 +21443,8 @@ async function openLiveConsole(wsId, opts = {}) {
     _openReviewCycles: {},
     _openReviewDetails: {},
     _reviewNotesByCycle: {},
+    _findingDecisionDrafts: {},
+    _findingDecisionFilters: {},
     _hydratedReviewSessions: new Set(),
     _hydratingReviewSessions: new Set(),
     _reviewHydrateRetryAt: {},
@@ -21505,6 +21744,8 @@ function closeLiveConsole() {
   state.liveConsole._openReviewCycles = {};
   state.liveConsole._openReviewDetails = {};
   state.liveConsole._reviewNotesByCycle = {};
+  state.liveConsole._findingDecisionDrafts = {};
+  state.liveConsole._findingDecisionFilters = {};
   state.liveConsole._hydratedReviewSessions = new Set();
   state.liveConsole._hydratingReviewSessions = new Set();
   state.liveConsole._reviewHydrateRetryAt = {};
@@ -27966,207 +28207,83 @@ document.addEventListener('click', async e => {
       if (card && typeof card.scrollIntoView === 'function') {
         card.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
+    } else if (action === 'wc-finding-filter') {
+      const cycleId = String(btn.dataset.cycleId || '').trim();
+      const filter = String(btn.dataset.filter || 'all').trim() || 'all';
+      const lc = state.liveConsole;
+      if (!cycleId || !lc) return;
+      lc._findingDecisionFilters = lc._findingDecisionFilters || {};
+      lc._findingDecisionFilters[cycleId] = filter;
+      renderConsoleOutput();
+    } else if (
+      action === 'wc-finding-expand' ||
+      action === 'wc-finding-set-action' ||
+      action === 'wc-finding-collapse' ||
+      action === 'wc-finding-edit'
+    ) {
+      const cycleId = String(btn.dataset.cycleId || '').trim();
+      const fid = String(btn.dataset.findingId || '').trim();
+      const lc = state.liveConsole;
+      if (!cycleId || !fid || !lc) return;
+      const cycle = findReviewCycleById(lc.detail, cycleId);
+      const finding = (Array.isArray(cycle?.findings) ? cycle.findings : []).find(
+        f => String(f?.id || '') === fid
+      );
+      if (!cycle || !finding) return;
+      const activeDec = getActiveReviewFindingDecisionsMap(cycle).get(fid) || null;
+      const draft = getOrInitFindingDecisionDraft(lc, cycle, finding, activeDec);
+      if (action === 'wc-finding-expand') {
+        const nextAct = String(btn.dataset.decisionAction || 'CONFIRM_FIX').toUpperCase();
+        draft.action = nextAct === 'DISMISS' ? 'DISMISS' : 'CONFIRM_FIX';
+        draft.expanded = true;
+        draft.error = '';
+      } else if (action === 'wc-finding-set-action') {
+        const nextAct = String(btn.dataset.decisionAction || 'CONFIRM_FIX').toUpperCase();
+        const normalized = nextAct === 'DISMISS' ? 'DISMISS' : 'CONFIRM_FIX';
+        if (draft.action !== normalized) {
+          draft.action = normalized;
+          draft.idemKey = '';
+        }
+        draft.error = '';
+      } else if (action === 'wc-finding-collapse') {
+        draft.expanded = false;
+        draft.error = '';
+      } else if (action === 'wc-finding-edit') {
+        draft.action = activeDec?.action === 'DISMISS' ? 'DISMISS' : 'CONFIRM_FIX';
+        draft.opinion = String(activeDec?.opinion || '');
+        draft.idemKey = '';
+        draft.expanded = true;
+        draft.error = '';
+      }
+      renderConsoleOutput();
+    } else if (action === 'wc-finding-quick-confirm') {
+      const cycleId = String(btn.dataset.cycleId || '').trim();
+      const fid = String(btn.dataset.findingId || '').trim();
+      const lc = state.liveConsole;
+      if (!cycleId || !fid || !lc?.wsId) return;
+      await submitSingleFindingDecision(lc.wsId, cycleId, fid, {
+        overrideAction: 'CONFIRM_FIX',
+        overrideOpinion: '',
+      });
+    } else if (action === 'wc-finding-submit') {
+      const cycleId = String(btn.dataset.cycleId || '').trim();
+      const fid = String(btn.dataset.findingId || '').trim();
+      const lc = state.liveConsole;
+      if (!cycleId || !fid || !lc?.wsId) return;
+      await submitSingleFindingDecision(lc.wsId, cycleId, fid);
+    } else if (action === 'wc-finding-revert') {
+      const cycleId = String(btn.dataset.cycleId || '').trim();
+      const fid = String(btn.dataset.findingId || '').trim();
+      const lc = state.liveConsole;
+      if (!cycleId || !fid || !lc?.wsId) return;
+      await revertSingleFindingDecision(lc.wsId, cycleId, fid);
     } else if (
       action === 'wc-skip-review-cycle' ||
       action === 'wc-remediate-review-cycle' ||
       action === 'wc-retry-review-cycle' ||
       action === 'wc-release-review-queue'
     ) {
-      const cycleId = String(btn.dataset.cycleId || '').trim();
-      const lc = state.liveConsole;
-      const wsId = lc?.wsId;
-      if (!cycleId || !lc || !wsId) return;
-      const globalInFlight = getReviewCycleActionInFlightSet();
-      const flightKey = `${wsId}:${cycleId}`;
-      if (globalInFlight.has(flightKey)) return;
-      if (action === 'wc-remediate-review-cycle' || action === 'wc-retry-review-cycle') {
-        const busyIt = findConsoleBlockingActiveItem(lc.detail);
-        if (busyIt) {
-          toast(
-            `当前存在运行中任务（${busyIt.name || busyIt.item_id}），请等待空闲或先中断后再试`,
-            true
-          );
-          return;
-        }
-      }
-      const prevReviewSk = String(
-        (lc.detail?.active_review_cycle?.cycle_id === cycleId
-          ? lc.detail.active_review_cycle.current_review_session_key
-          : (lc.detail?.review_cycles || []).find(c => c?.cycle_id === cycleId)
-              ?.current_review_session_key) || ''
-      ).trim();
-      const rawAdv = btn.dataset.advanceBaseline;
-      const hasAdvAttr = rawAdv === '1' || rawAdv === 'true' || rawAdv === '0' || rawAdv === 'false';
-      const skipPayload = hasAdvAttr ? { advance_baseline: rawAdv === '1' || rawAdv === 'true' } : undefined;
-      const noteEl =
-        action === 'wc-remediate-review-cycle'
-          ? Array.from(document.querySelectorAll('[data-review-note-for]') || []).find(
-              el => el.getAttribute('data-review-note-for') === cycleId
-            )
-          : null;
-      const remNote =
-        action === 'wc-remediate-review-cycle'
-          ? String(noteEl?.value ?? lc._reviewNotesByCycle?.[cycleId] ?? '').trim()
-          : '';
-      const meta =
-        action === 'wc-skip-review-cycle'
-          ? {
-              call: () => api.skipWorkspaceReviewCycle(wsId, cycleId, skipPayload),
-              okMsg:
-                skipPayload?.advance_baseline === true
-                  ? '已跳过当前评审周期并确认推进基线，继续执行待办队列'
-                  : skipPayload?.advance_baseline === false
-                    ? '已仅跳过本次评审周期（保留评审基线），继续执行待办队列'
-                    : '已跳过当前评审周期并尝试继续执行待办队列',
-              errLabel: '跳过评审周期失败',
-            }
-          : action === 'wc-remediate-review-cycle'
-            ? {
-                call: () => api.remediateWorkspaceReviewCycle(wsId, cycleId, remNote ? { user_note: remNote } : {}),
-                okMsg: '已触发一键按评审意见自动收口',
-                errLabel: '触发一键收口失败',
-              }
-            : action === 'wc-retry-review-cycle'
-              ? {
-                  call: () => api.retryWorkspaceReviewCycle(wsId, cycleId, {}),
-                  okMsg: '已重新发起独立只读评审',
-                  errLabel: '重新执行只读评审失败',
-                }
-              : {
-                  call: () => api.releaseWorkspaceReviewCycleQueue(wsId, cycleId),
-                  okMsg: '已暂缓评审问题并释放待办队列',
-                  errLabel: '释放评审队列失败',
-                };
-      globalInFlight.add(flightKey);
-      const prevText = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = '处理中...';
-      renderConsoleReviewBarrierBar();
-      renderConsoleOutput();
-      try {
-        const res = await meta.call();
-        if (state.liveConsole !== lc || lc.wsId !== wsId) return;
-        if (action === 'wc-remediate-review-cycle') {
-          if (lc._reviewNotesByCycle) delete lc._reviewNotesByCycle[cycleId];
-          if (noteEl) noteEl.value = '';
-          for (const el of document.querySelectorAll('[data-review-note-for]') || []) {
-            if (el.getAttribute('data-review-note-for') === cycleId) el.value = '';
-          }
-        }
-        const newReviewStatus = String(res?.cycle?.status || '').toUpperCase();
-        const retryDispatched =
-          action === 'wc-retry-review-cycle' &&
-          res?.dispatched_next !== false &&
-          ['REVIEWING', 'REVERIFYING'].includes(newReviewStatus);
-        if (retryDispatched) {
-          const clearSks = new Set(
-            [prevReviewSk, String(res?.cycle?.current_review_session_key || '').trim()].filter(
-              Boolean
-            )
-          );
-          for (const sk of clearSks) {
-            lc._hydratedReviewSessions?.delete(sk);
-            if (lc._reviewHydrateRetryAt) delete lc._reviewHydrateRetryAt[sk];
-            if (
-              lc.turnsBySession &&
-              Object.prototype.hasOwnProperty.call(lc.turnsBySession, sk)
-            ) {
-              delete lc.turnsBySession[sk];
-            }
-            if (Array.isArray(lc.executions)) {
-              lc.executions = lc.executions.filter(ex => ex?.session_key !== sk);
-            }
-          }
-        }
-        if (res?.cycle && lc.detail) {
-          applyIncomingReviewCycleToDetail(lc.detail, res.cycle);
-        }
-        const refreshTasks = [];
-        if (
-          typeof api.getWorkspaceDetail === 'function' &&
-          typeof api.getWorkspaceRuntime === 'function'
-        ) {
-          const actionDetailSeq = (lc._detailReqSeq = (lc._detailReqSeq || 0) + 1);
-          refreshTasks.push(
-            Promise.allSettled([
-              api.getWorkspaceDetail(wsId, { compact: true }),
-              api.getWorkspaceRuntime(wsId, 200),
-            ]).then(([dRes, sRes]) => {
-              if (
-                state.liveConsole !== lc ||
-                !lc.open ||
-                lc.wsId !== wsId ||
-                lc._detailReqSeq !== actionDetailSeq
-              ) {
-                return;
-              }
-              const dVal = dRes.status === 'fulfilled' ? dRes.value : null;
-              const sVal = sRes.status === 'fulfilled' ? sRes.value : null;
-              if (dVal || sVal) {
-                applyFetchedConsoleState(wsId, dVal, sVal);
-              }
-            })
-          );
-        }
-        if (typeof refreshConsoleQueuedTurnsAsync === 'function') {
-          refreshTasks.push(refreshConsoleQueuedTurnsAsync(wsId));
-        }
-        await Promise.allSettled(refreshTasks);
-        if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
-          if (retryDispatched) {
-            hydrateActiveReviewSessionsForConsole(wsId, lc, { force: true });
-          }
-          reconcileActiveAcpRuntimeState();
-          syncLiveConsoleInteractiveState();
-          renderConsoleOutput();
-          if (!deriveAcpExecutionStatus().isBusy) {
-            drainQueuedAcpPromptIfReady();
-          }
-          if (lc.interactive && !lc.sse && !lc._sseConnecting && typeof connectConsoleSse === 'function') {
-            void connectConsoleSse();
-          }
-        }
-        scheduleRefreshData(200);
-        if (action === 'wc-retry-review-cycle' && res?.dispatched_next === false) {
-          toastForConsoleWorkspace(
-            wsId,
-            lc,
-            String(
-              res?.cycle?.escalation_reason ||
-                '重新执行只读评审未能立即派发，请检查节点状态后重试'
-            ),
-            true
-          );
-        } else if (
-          action === 'wc-retry-review-cycle' &&
-          String(res?.action || '').toUpperCase() === 'REVERIFYING'
-        ) {
-          toastForConsoleWorkspace(wsId, lc, '已重新发起独立增量复核评审');
-        } else {
-          const toastMsg =
-            action === 'wc-skip-review-cycle' && res?.baseline_advanced === true
-              ? '已跳过当前评审周期并推进评审基线'
-              : action === 'wc-skip-review-cycle' &&
-                  skipPayload?.advance_baseline === true &&
-                  res?.baseline_advanced === false
-                ? '已跳过当前评审周期（评审基线未推进），继续执行待办队列'
-                : meta.okMsg;
-          toastForConsoleWorkspace(wsId, lc, toastMsg);
-        }
-      } catch (err) {
-        if (state.liveConsole === lc && lc.wsId === wsId) {
-          toastForConsoleWorkspace(wsId, lc, `${meta.errLabel}: ${err?.message || err}`, true);
-        }
-      } finally {
-        globalInFlight.delete(flightKey);
-        btn.disabled = false;
-        btn.textContent = prevText;
-        if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
-          renderConsoleReviewBarrierBar();
-          renderConsoleQueuedItemsBar();
-          renderConsoleOutput();
-        }
-      }
+      await executeWorkspaceReviewCycleAction(action, btn);
     } else if (action === 'item-act') {
       const actName = btn.dataset.act;
       await api.postTaskItemAction(btn.dataset.id, { action: actName });
@@ -45279,6 +45396,561 @@ function sanitizeReviewAutoFixMeta(raw) {
     p2Count,
     sourceTurnCount,
   };
+}
+
+function getReviewFindingDecisionInFlightSet() {
+  if (!(state._reviewFindingDecisionInFlight instanceof Set)) {
+    state._reviewFindingDecisionInFlight = new Set();
+  }
+  return state._reviewFindingDecisionInFlight;
+}
+
+function isReviewFindingDecisionInFlight(wsId, cycleId, findingId) {
+  const w = String(wsId || '').trim();
+  const c = String(cycleId || '').trim();
+  const f = String(findingId || '').trim();
+  if (!w || !c || !f) return false;
+  return getReviewFindingDecisionInFlightSet().has(`${w}:${c}:${f}`);
+}
+
+function hasAnyReviewFindingDecisionInFlight(wsId, cycleId) {
+  const prefix = `${String(wsId || '').trim()}:${String(cycleId || '').trim()}:`;
+  if (prefix === '::') return false;
+  for (const key of getReviewFindingDecisionInFlightSet()) {
+    if (String(key).startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+function getCurrentReviewDecisionRound(cycle) {
+  return Array.isArray(cycle?.round_metrics) ? cycle.round_metrics.length : 0;
+}
+
+function getActiveReviewFindingDecisionsMap(cycle, { fallbackLatest = false } = {}) {
+  const map = new Map();
+  const list = Array.isArray(cycle?.finding_decisions) ? cycle.finding_decisions : [];
+  if (!list.length) return map;
+  const curRound = getCurrentReviewDecisionRound(cycle);
+  for (const d of list) {
+    if (!d || !d.finding_id) continue;
+    if (Number(d.round ?? 0) === curRound) {
+      map.set(String(d.finding_id), d);
+    }
+  }
+  if (fallbackLatest && map.size === 0) {
+    const maxRound = list.reduce((mx, d) => Math.max(mx, Number(d?.round ?? 0)), 0);
+    for (const d of list) {
+      if (!d || !d.finding_id) continue;
+      if (Number(d.round ?? 0) === maxRound) {
+        map.set(String(d.finding_id), d);
+      }
+    }
+  }
+  return map;
+}
+
+function isFindingSeverityBlockingForUi(sev, govPolicy) {
+  const s = String(sev || '').trim().toUpperCase();
+  const list = Array.isArray(govPolicy?.blocking_severities) ? govPolicy.blocking_severities : [];
+  if (!list.length) return s === 'P0' || s === 'P1';
+  return list.some(x => String(x || '').trim().toUpperCase() === s);
+}
+
+function summarizeReviewFindingDecisions(cycle, govPolicy = null) {
+  const findings = Array.isArray(cycle?.findings) ? cycle.findings : [];
+  const decMap = getActiveReviewFindingDecisionsMap(cycle);
+  const scopeIsAll =
+    String(govPolicy?.auto_remediate_mode || '').trim().toUpperCase() === 'ALL_FINDINGS';
+  let needsTotal = 0;
+  let needsDone = 0;
+  const unresolvedNeeds = [];
+  let pendingCount = 0;
+  let confirmCount = 0;
+  let dismissCount = 0;
+  let inScopeTotal = 0;
+  let inScopeUndismissed = 0;
+
+  for (const f of findings) {
+    const fid = String(f?.id || '');
+    const dec = decMap.get(fid) || null;
+    const isNeeds = Boolean(f?.needs_human_decision || f?.blocks_auto_remediate_reason);
+    if (isNeeds) {
+      needsTotal += 1;
+      if (dec) needsDone += 1;
+      else unresolvedNeeds.push(f);
+    }
+    if (!dec) pendingCount += 1;
+    else if (dec.action === 'CONFIRM_FIX') confirmCount += 1;
+    else if (dec.action === 'DISMISS') dismissCount += 1;
+    if (scopeIsAll || isFindingSeverityBlockingForUi(f?.severity, govPolicy)) {
+      inScopeTotal += 1;
+      if (dec?.action !== 'DISMISS') inScopeUndismissed += 1;
+    }
+  }
+
+  return {
+    total: findings.length,
+    needsTotal,
+    needsDone,
+    unresolvedNeeds,
+    pendingCount,
+    confirmCount,
+    dismissCount,
+    allBlockingDismissed: inScopeTotal > 0 && inScopeUndismissed === 0 && dismissCount > 0,
+  };
+}
+
+function findReviewCycleById(detail, cycleId) {
+  const cid = String(cycleId || '').trim();
+  if (!detail || !cid) return null;
+  if (detail.active_review_cycle?.cycle_id === cid) return detail.active_review_cycle;
+  const list = Array.isArray(detail.review_cycles) ? detail.review_cycles : [];
+  return list.find(c => c && c.cycle_id === cid) || null;
+}
+
+function getOrInitFindingDecisionDraft(lc, cycle, finding, existingDecision = null) {
+  const cycleId = typeof cycle === 'object' && cycle ? String(cycle.cycle_id || '') : String(cycle || '');
+  const curRound = typeof cycle === 'object' && cycle ? getCurrentReviewDecisionRound(cycle) : 0;
+  const fid = String(finding?.id || '');
+  const key = `${cycleId}:r${curRound}:${fid}`;
+  if (!lc._findingDecisionDrafts || typeof lc._findingDecisionDrafts !== 'object') {
+    lc._findingDecisionDrafts = {};
+  }
+  if (!lc._findingDecisionDrafts[key]) {
+    lc._findingDecisionDrafts[key] = {
+      action: existingDecision?.action === 'DISMISS' ? 'DISMISS' : 'CONFIRM_FIX',
+      opinion: String(existingDecision?.opinion || ''),
+      expanded:
+        !existingDecision &&
+        Boolean(finding?.needs_human_decision || finding?.blocks_auto_remediate_reason),
+      error: '',
+      idemKey: '',
+    };
+  }
+  return lc._findingDecisionDrafts[key];
+}
+
+function genFindingDecisionIdemKey(cycleId, findingId) {
+  const rand = Math.random().toString(16).slice(2, 10);
+  return `fd-${String(cycleId || '').slice(0, 16)}-${String(findingId || '').slice(0, 16)}-${Date.now().toString(36)}-${rand}`.slice(
+    0,
+    120
+  );
+}
+
+async function submitSingleFindingDecision(
+  wsId,
+  cycleId,
+  findingId,
+  { overrideAction = null, overrideOpinion = null } = {}
+) {
+  const lc = state.liveConsole;
+  if (!lc || lc.wsId !== wsId) return;
+  const cycle = findReviewCycleById(lc.detail, cycleId);
+  const finding = (Array.isArray(cycle?.findings) ? cycle.findings : []).find(
+    f => String(f?.id || '') === findingId
+  );
+  if (!cycle || !finding) return;
+  const flightSet = getReviewFindingDecisionInFlightSet();
+  const flightKey = `${wsId}:${cycleId}:${findingId}`;
+  if (flightSet.has(flightKey)) return;
+
+  const activeDec = getActiveReviewFindingDecisionsMap(cycle).get(findingId) || null;
+  const draft = getOrInitFindingDecisionDraft(lc, cycle, finding, activeDec);
+  const action =
+    overrideAction === 'DISMISS' || overrideAction === 'CONFIRM_FIX'
+      ? overrideAction
+      : draft.action === 'DISMISS'
+        ? 'DISMISS'
+        : 'CONFIRM_FIX';
+  const opinionRaw = overrideOpinion !== null ? String(overrideOpinion) : String(draft.opinion || '');
+  const opinionTrimmed = opinionRaw.trim();
+  draft.action = action;
+  draft.opinion = opinionRaw;
+
+  if (action === 'DISMISS' && !opinionTrimmed) {
+    draft.expanded = true;
+    draft.error = '驳回/豁免必须填写理由，避免收口误改及复核重复打回';
+    renderConsoleOutput();
+    return;
+  }
+
+  draft.error = '';
+  if (!draft.idemKey) {
+    draft.idemKey = genFindingDecisionIdemKey(cycleId, findingId);
+  }
+  const expectedRevision = activeDec ? Number(activeDec.revision || 1) : 0;
+  const payload = {
+    action,
+    opinion: opinionTrimmed,
+    expected_revision: expectedRevision,
+    idempotency_key: draft.idemKey,
+  };
+
+  flightSet.add(flightKey);
+  renderConsoleReviewBarrierBar();
+  renderConsoleOutput();
+  try {
+    const res = await api.upsertWorkspaceReviewFindingDecision(wsId, cycleId, findingId, payload);
+    if (state.liveConsole !== lc || lc.wsId !== wsId) return;
+    if (res?.cycle && lc.detail) {
+      applyIncomingReviewCycleToDetail(lc.detail, res.cycle);
+    }
+    draft.expanded = false;
+    draft.error = '';
+    draft.idemKey = '';
+    draft.opinion = String(res?.decision?.opinion ?? opinionTrimmed);
+    toastForConsoleWorkspace(
+      wsId,
+      lc,
+      `${findingId} 已提交：${action === 'DISMISS' ? '已驳回豁免' : '已确认修复'}`
+    );
+  } catch (err) {
+    if (state.liveConsole !== lc || lc.wsId !== wsId) return;
+    draft.expanded = true;
+    draft.error = String(err?.message || err || '提交失败，请重试');
+    toastForConsoleWorkspace(wsId, lc, `${findingId} 提交失败: ${draft.error}`, true);
+  } finally {
+    flightSet.delete(flightKey);
+    if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
+      renderConsoleReviewBarrierBar();
+      renderConsoleOutput();
+    }
+  }
+}
+
+async function revertSingleFindingDecision(wsId, cycleId, findingId) {
+  const lc = state.liveConsole;
+  if (!lc || lc.wsId !== wsId) return;
+  const cycle = findReviewCycleById(lc.detail, cycleId);
+  const finding = (Array.isArray(cycle?.findings) ? cycle.findings : []).find(
+    f => String(f?.id || '') === findingId
+  );
+  if (!cycle || !finding) return;
+  const activeDec = getActiveReviewFindingDecisionsMap(cycle).get(findingId) || null;
+  if (!activeDec) return;
+  const flightSet = getReviewFindingDecisionInFlightSet();
+  const flightKey = `${wsId}:${cycleId}:${findingId}`;
+  if (flightSet.has(flightKey)) return;
+
+  flightSet.add(flightKey);
+  renderConsoleReviewBarrierBar();
+  renderConsoleOutput();
+  try {
+    const res = await api.deleteWorkspaceReviewFindingDecision(
+      wsId,
+      cycleId,
+      findingId,
+      Number(activeDec.revision || 1)
+    );
+    if (state.liveConsole !== lc || lc.wsId !== wsId) return;
+    if (res?.cycle && lc.detail) {
+      applyIncomingReviewCycleToDetail(lc.detail, res.cycle);
+    }
+    const draft = getOrInitFindingDecisionDraft(lc, cycle, finding, null);
+    draft.action = activeDec.action === 'DISMISS' ? 'DISMISS' : 'CONFIRM_FIX';
+    draft.opinion = String(activeDec.opinion || '');
+    draft.expanded = Boolean(finding?.needs_human_decision || finding?.blocks_auto_remediate_reason);
+    draft.error = '';
+    draft.idemKey = '';
+    toastForConsoleWorkspace(wsId, lc, `${findingId} 已撤回至待确认状态`);
+  } catch (err) {
+    if (state.liveConsole !== lc || lc.wsId !== wsId) return;
+    toastForConsoleWorkspace(wsId, lc, `${findingId} 撤回失败: ${err?.message || err}`, true);
+  } finally {
+    flightSet.delete(flightKey);
+    if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
+      renderConsoleReviewBarrierBar();
+      renderConsoleOutput();
+    }
+  }
+}
+
+async function executeWorkspaceReviewCycleAction(
+  action,
+  btn,
+  { skipDecisionConfirm = false } = {}
+) {
+  const cycleId = String(btn?.dataset?.cycleId || '').trim();
+  const lc = state.liveConsole;
+  const wsId = lc?.wsId;
+  if (!cycleId || !lc || !wsId) return;
+  const globalInFlight = getReviewCycleActionInFlightSet();
+  const flightKey = `${wsId}:${cycleId}`;
+  if (globalInFlight.has(flightKey)) return;
+  if (hasAnyReviewFindingDecisionInFlight(wsId, cycleId)) {
+    toast('单条评审意见正在提交中，请等待完成后再操作', true);
+    return;
+  }
+  if (action === 'wc-remediate-review-cycle' || action === 'wc-retry-review-cycle') {
+    const busyIt = findConsoleBlockingActiveItem(lc.detail);
+    if (busyIt) {
+      toast(
+        `当前存在运行中任务（${busyIt.name || busyIt.item_id}），请等待空闲或先中断后再试`,
+        true
+      );
+      return;
+    }
+  }
+  if (action === 'wc-remediate-review-cycle') {
+    const targetCycle = findReviewCycleById(lc.detail, cycleId);
+    if (targetCycle) {
+      const govPolicy =
+        state.wsGovernanceById?.[wsId]?.effective_policy?.review_policy || null;
+      const decSummary = summarizeReviewFindingDecisions(targetCycle, govPolicy);
+      const hasNotes =
+        Array.isArray(targetCycle.supplemental_notes) &&
+        targetCycle.supplemental_notes.length > 0;
+      if (
+        Array.isArray(targetCycle.findings) &&
+        targetCycle.findings.length > 0 &&
+        decSummary.allBlockingDismissed &&
+        decSummary.confirmCount === 0 &&
+        !hasNotes
+      ) {
+        toast('全部阻断项已驳回豁免，无需改码收口，请点击「跳过并确认基线」', true);
+        return;
+      }
+      // 3A soft intercept: confirm when unresolved needs_human_decision items remain.
+      if (
+        decSummary.unresolvedNeeds.length > 0 &&
+        !skipDecisionConfirm &&
+        document.getElementById('confirm-modal')
+      ) {
+        const ids = decSummary.unresolvedNeeds
+          .map(f => `[${String(f?.id || '--')}]`)
+          .join('、');
+        openConfirm({
+          title: '尚有待人工裁决项',
+          sub: `评审周期 ${cycleId}`,
+          message: `检测到以下「需人工裁决」阻断项尚未逐一提交意见：${ids}。建议先在对应卡片单独提交方案意见；如已在补充说明中确认，也可继续直接收口。`,
+          target: ids,
+          confirmText: '仍按现状直接收口',
+          danger: false,
+          onConfirm: async () => {
+            await executeWorkspaceReviewCycleAction('wc-remediate-review-cycle', btn, {
+              skipDecisionConfirm: true,
+            });
+          },
+        });
+        return;
+      }
+    }
+  }
+  const prevReviewSk = String(
+    (lc.detail?.active_review_cycle?.cycle_id === cycleId
+      ? lc.detail.active_review_cycle.current_review_session_key
+      : (lc.detail?.review_cycles || []).find(c => c?.cycle_id === cycleId)
+          ?.current_review_session_key) || ''
+  ).trim();
+  const rawAdv = btn.dataset.advanceBaseline;
+  const hasAdvAttr = rawAdv === '1' || rawAdv === 'true' || rawAdv === '0' || rawAdv === 'false';
+  const skipPayload = hasAdvAttr ? { advance_baseline: rawAdv === '1' || rawAdv === 'true' } : undefined;
+  const noteEl =
+    action === 'wc-remediate-review-cycle'
+      ? Array.from(document.querySelectorAll('[data-review-note-for]') || []).find(
+          el => el.getAttribute('data-review-note-for') === cycleId
+        )
+      : null;
+  const remNote =
+    action === 'wc-remediate-review-cycle'
+      ? String(noteEl?.value ?? lc._reviewNotesByCycle?.[cycleId] ?? '').trim()
+      : '';
+  const meta =
+    action === 'wc-skip-review-cycle'
+      ? {
+          call: () => api.skipWorkspaceReviewCycle(wsId, cycleId, skipPayload),
+          okMsg:
+            skipPayload?.advance_baseline === true
+              ? '已跳过当前评审周期并确认推进基线，继续执行待办队列'
+              : skipPayload?.advance_baseline === false
+                ? '已仅跳过本次评审周期（保留评审基线），继续执行待办队列'
+                : '已跳过当前评审周期并尝试继续执行待办队列',
+          errLabel: '跳过评审周期失败',
+        }
+      : action === 'wc-remediate-review-cycle'
+        ? {
+            call: () => api.remediateWorkspaceReviewCycle(wsId, cycleId, remNote ? { user_note: remNote } : {}),
+            okMsg: '已触发一键按评审意见自动收口',
+            errLabel: '触发一键收口失败',
+          }
+        : action === 'wc-retry-review-cycle'
+          ? {
+              call: () => api.retryWorkspaceReviewCycle(wsId, cycleId, {}),
+              okMsg: '已重新发起独立只读评审',
+              errLabel: '重新执行只读评审失败',
+            }
+          : {
+              call: () => api.releaseWorkspaceReviewCycleQueue(wsId, cycleId),
+              okMsg: '已暂缓评审问题并释放待办队列',
+              errLabel: '释放评审队列失败',
+            };
+  globalInFlight.add(flightKey);
+  const prevText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '处理中...';
+  renderConsoleReviewBarrierBar();
+  renderConsoleOutput();
+  try {
+    const res = await meta.call();
+    if (state.liveConsole !== lc || lc.wsId !== wsId) return;
+    if (action === 'wc-remediate-review-cycle') {
+      if (lc._reviewNotesByCycle) delete lc._reviewNotesByCycle[cycleId];
+      if (noteEl) noteEl.value = '';
+      for (const el of document.querySelectorAll('[data-review-note-for]') || []) {
+        if (el.getAttribute('data-review-note-for') === cycleId) el.value = '';
+      }
+    }
+    const newReviewStatus = String(res?.cycle?.status || '').toUpperCase();
+    const retryDispatched =
+      action === 'wc-retry-review-cycle' &&
+      res?.dispatched_next !== false &&
+      ['REVIEWING', 'REVERIFYING'].includes(newReviewStatus);
+    if (retryDispatched) {
+      const clearSks = new Set(
+        [prevReviewSk, String(res?.cycle?.current_review_session_key || '').trim()].filter(
+          Boolean
+        )
+      );
+      for (const sk of clearSks) {
+        lc._hydratedReviewSessions?.delete(sk);
+        if (lc._reviewHydrateRetryAt) delete lc._reviewHydrateRetryAt[sk];
+        if (
+          lc.turnsBySession &&
+          Object.prototype.hasOwnProperty.call(lc.turnsBySession, sk)
+        ) {
+          delete lc.turnsBySession[sk];
+        }
+        if (Array.isArray(lc.executions)) {
+          lc.executions = lc.executions.filter(ex => ex?.session_key !== sk);
+        }
+      }
+    }
+    if (res?.cycle && lc.detail) {
+      applyIncomingReviewCycleToDetail(lc.detail, res.cycle);
+    }
+    const refreshTasks = [];
+    if (
+      typeof api.getWorkspaceDetail === 'function' &&
+      typeof api.getWorkspaceRuntime === 'function'
+    ) {
+      const actionDetailSeq = (lc._detailReqSeq = (lc._detailReqSeq || 0) + 1);
+      refreshTasks.push(
+        Promise.allSettled([
+          api.getWorkspaceDetail(wsId, { compact: true }),
+          api.getWorkspaceRuntime(wsId, 200),
+        ]).then(([dRes, sRes]) => {
+          if (
+            state.liveConsole !== lc ||
+            !lc.open ||
+            lc.wsId !== wsId ||
+            lc._detailReqSeq !== actionDetailSeq
+          ) {
+            return;
+          }
+          const dVal = dRes.status === 'fulfilled' ? dRes.value : null;
+          const sVal = sRes.status === 'fulfilled' ? sRes.value : null;
+          if (dVal || sVal) {
+            applyFetchedConsoleState(wsId, dVal, sVal);
+          }
+        })
+      );
+    }
+    if (typeof refreshConsoleQueuedTurnsAsync === 'function') {
+      refreshTasks.push(refreshConsoleQueuedTurnsAsync(wsId));
+    }
+    await Promise.allSettled(refreshTasks);
+    if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
+      if (retryDispatched) {
+        hydrateActiveReviewSessionsForConsole(wsId, lc, { force: true });
+      }
+      reconcileActiveAcpRuntimeState();
+      syncLiveConsoleInteractiveState();
+      renderConsoleOutput();
+      if (!deriveAcpExecutionStatus().isBusy) {
+        drainQueuedAcpPromptIfReady();
+      }
+      if (lc.interactive && !lc.sse && !lc._sseConnecting && typeof connectConsoleSse === 'function') {
+        void connectConsoleSse();
+      }
+    }
+    scheduleRefreshData(200);
+    if (action === 'wc-retry-review-cycle' && res?.dispatched_next === false) {
+      toastForConsoleWorkspace(
+        wsId,
+        lc,
+        String(
+          res?.cycle?.escalation_reason ||
+            '重新执行只读评审未能立即派发，请检查节点状态后重试'
+        ),
+        true
+      );
+    } else if (
+      action === 'wc-retry-review-cycle' &&
+      String(res?.action || '').toUpperCase() === 'REVERIFYING'
+    ) {
+      toastForConsoleWorkspace(wsId, lc, '已重新发起独立增量复核评审');
+    } else {
+      const toastMsg =
+        action === 'wc-skip-review-cycle' && res?.baseline_advanced === true
+          ? '已跳过当前评审周期并推进评审基线'
+          : action === 'wc-skip-review-cycle' &&
+              skipPayload?.advance_baseline === true &&
+              res?.baseline_advanced === false
+            ? '已跳过当前评审周期（评审基线未推进），继续执行待办队列'
+            : meta.okMsg;
+      toastForConsoleWorkspace(wsId, lc, toastMsg);
+    }
+  } catch (err) {
+    if (state.liveConsole === lc && lc.wsId === wsId) {
+      toastForConsoleWorkspace(wsId, lc, `${meta.errLabel}: ${err?.message || err}`, true);
+    }
+  } finally {
+    globalInFlight.delete(flightKey);
+    btn.disabled = false;
+    btn.textContent = prevText;
+    if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
+      renderConsoleReviewBarrierBar();
+      renderConsoleQueuedItemsBar();
+      renderConsoleOutput();
+    }
+  }
+}
+
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('input', ev => {
+    const el = ev?.target;
+    const cid = el?.getAttribute?.('data-finding-opinion-for');
+    const fid = el?.getAttribute?.('data-finding-id');
+    if (!cid || !fid) return;
+    const lc = state.liveConsole;
+    if (!lc?.open) return;
+    const cycle = findReviewCycleById(lc.detail, cid);
+    const finding = (Array.isArray(cycle?.findings) ? cycle.findings : []).find(
+      f => String(f?.id || '') === fid
+    );
+    if (!finding) return;
+    const activeDec = getActiveReviewFindingDecisionsMap(cycle).get(fid) || null;
+    const draft = getOrInitFindingDecisionDraft(lc, cycle, finding, activeDec);
+    draft.opinion = String(el.value || '');
+    draft.idemKey = '';
+    if (draft.error && draft.opinion.trim()) {
+      draft.error = '';
+      renderConsoleOutput();
+    }
+  });
+
+  document.addEventListener('keydown', ev => {
+    if (!(ev?.ctrlKey || ev?.metaKey) || ev.key !== 'Enter') return;
+    const el = ev?.target;
+    const cid = el?.getAttribute?.('data-finding-opinion-for');
+    const fid = el?.getAttribute?.('data-finding-id');
+    if (!cid || !fid) return;
+    const lc = state.liveConsole;
+    if (!lc?.open || !lc.wsId) return;
+    if (typeof ev.preventDefault === 'function') ev.preventDefault();
+    void submitSingleFindingDecision(lc.wsId, cid, fid);
+  });
 }
 
 function getReviewCycleActionInFlightSet() {

@@ -704,6 +704,7 @@ async fn t1_head_snapshot_export_and_keep_ids_import_roundtrip() {
         escalation_reason: None,
         last_summary: None,
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: ws.current_epoch,
         context_revision: 1,

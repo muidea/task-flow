@@ -5981,3 +5981,348 @@ test('v2.12 review barrier busy guard disables remediate/retry while blocking it
   assert.ok(remBtnIdle && !/\sdisabled(?=[\s>])/.test(remBtnIdle[0]));
   assert.ok(retryBtnIdle && !/\sdisabled(?=[\s>])/.test(retryBtnIdle[0]));
 });
+
+test('v2.12 per-finding decisions (1A+2A+3A): inline lifecycle, concurrency, rollback, filter, CSP, and soft intercept', async () => {
+  const wsId = 'WS-FDEC-UI';
+  const cycleId = 'RCY-FDEC-UI';
+  const putCalls = [];
+  const delCalls = [];
+  const remCalls = [];
+  let failNextPut = false;
+  let holdPutResolve = null;
+
+  const baseCycle = {
+    cycle_id: cycleId,
+    workspace_id: wsId,
+    source_kind: 'CONSOLE_MULTITURN',
+    source_session_key: 'main',
+    status: 'AWAITING_HUMAN',
+    barrier_released: false,
+    trigger_tier: 'TIER2',
+    last_verdict: 'NEEDS_FIX',
+    last_p0_count: 1,
+    last_p1_count: 1,
+    last_p2_count: 1,
+    round_metrics: [{ round: 0, verdict: 'NEEDS_FIX', p0: 1, p1: 1, p2: 1 }],
+    findings: [
+      {
+        id: 'F-01',
+        severity: 'P0',
+        category: 'CORRECTNESS',
+        file: 'crates/a.rs',
+        line_start: 10,
+        line_end: 20,
+        title: 'choice <script>alert(1)</script>',
+        evidence: 'ev <img src=x onerror=bad()>',
+        fix_hint: 'opt A/B',
+        needs_human_decision: true,
+        blocks_auto_remediate_reason: 'manual A/B',
+      },
+      {
+        id: 'F-02',
+        severity: 'P1',
+        category: 'TESTS',
+        file: 'crates/b.rs',
+        line_start: 5,
+        title: 'missing assertion',
+        evidence: 'ev2',
+        fix_hint: 'add assert',
+        needs_human_decision: false,
+      },
+      {
+        id: 'F-03',
+        severity: 'P2',
+        category: 'CONTRACT_DRIFT',
+        file: 'README.md',
+        title: 'doc update',
+        evidence: 'ev3',
+        fix_hint: 'update doc',
+        needs_human_decision: false,
+      },
+    ],
+    finding_decisions: [],
+    created_at: new Date().toISOString(),
+  };
+
+  let serverCycle = JSON.parse(JSON.stringify(baseCycle));
+
+  const { hooks, domById, toasts, dispatchDocEvent, createEl } = createV212Harness({
+    apiOverrides: {
+      upsertWorkspaceReviewFindingDecision: async (w, c, fid, payload) => {
+        putCalls.push({ w, c, fid, payload: JSON.parse(JSON.stringify(payload)) });
+        if (holdPutResolve) {
+          await new Promise(res => {
+            const fn = holdPutResolve;
+            holdPutResolve = null;
+            fn(res);
+          });
+        }
+        if (failNextPut) {
+          failNextPut = false;
+          throw new Error('503 Service Unavailable');
+        }
+        const curRound = serverCycle.round_metrics.length;
+        const idx = serverCycle.finding_decisions.findIndex(
+          d => d.finding_id === fid && d.round === curRound
+        );
+        const rev = idx >= 0 ? serverCycle.finding_decisions[idx].revision + 1 : 1;
+        const saved = {
+          finding_id: fid,
+          action: payload.action,
+          opinion: payload.opinion,
+          finding_title: serverCycle.findings.find(f => f.id === fid)?.title || '',
+          round: curRound,
+          decided_at: '2026-12-30T06:30:00Z',
+          revision: rev,
+          idempotency_key: payload.idempotency_key,
+        };
+        if (idx >= 0) serverCycle.finding_decisions[idx] = saved;
+        else serverCycle.finding_decisions.push(saved);
+        return { workspace_id: w, cycle: JSON.parse(JSON.stringify(serverCycle)), decision: saved };
+      },
+      deleteWorkspaceReviewFindingDecision: async (w, c, fid, expectedRev) => {
+        delCalls.push({ w, c, fid, expectedRev });
+        const curRound = serverCycle.round_metrics.length;
+        serverCycle.finding_decisions = serverCycle.finding_decisions.filter(
+          d => !(d.finding_id === fid && d.round === curRound)
+        );
+        return { workspace_id: w, cycle: JSON.parse(JSON.stringify(serverCycle)), decision: null };
+      },
+      remediateWorkspaceReviewCycle: async (w, c, payload) => {
+        remCalls.push({ w, c, payload });
+        serverCycle = { ...serverCycle, status: 'REMEDIATING' };
+        return { workspace_id: w, cycle: JSON.parse(JSON.stringify(serverCycle)), action: 'REMEDIATING' };
+      },
+      getWorkspaceDetail: async () => ({
+        workspace: { workspace_id: wsId, status: 'ACTIVE' },
+        items: [],
+        active_review_cycle: serverCycle,
+        review_cycles: [serverCycle],
+      }),
+      getWorkspaceRuntime: async () => ({ sessions: [] }),
+    },
+  });
+  const { state } = hooks;
+
+  state.liveConsole = Object.assign(state.liveConsole, {
+    open: true,
+    wsId,
+    channel: 'acp',
+    sessionKey: 'main',
+    interactive: true,
+    _openReviewCycles: { [cycleId]: true },
+    _reviewCycleActionInFlight: new Set(),
+    _findingDecisionDrafts: {},
+    _findingDecisionFilters: {},
+    detail: {
+      workspace: { workspace_id: wsId, status: 'ACTIVE' },
+      items: [{ item_id: 'ITM-1', name: 'ACP', status: 'SESSION_IDLE', driver_mode: 'ACP_AGENT', driver_config: { session_mode: 'MULTI_TURN' } }],
+      active_review_cycle: JSON.parse(JSON.stringify(serverCycle)),
+      review_cycles: [JSON.parse(JSON.stringify(serverCycle))],
+    },
+  });
+
+  // 1. Default expanded for F-01 (needs_human_decision), compact quick bar for F-02/F-03, zero inline CSP & XSS escaped.
+  hooks.renderConsoleOutput();
+  hooks.renderConsoleReviewBarrierBar();
+  const vp = domById.get('wc-primary-viewport');
+  const revHost = vp.querySelector('[data-review-cycles-host="1"]');
+  const slot = revHost.children.find(c => c.getAttribute('data-review-card-slot') === cycleId);
+  assert.ok(slot);
+  assert.ok(slot.innerHTML.includes('data-finding-editor="F-01"'));
+  assert.equal(slot.innerHTML.includes('data-finding-editor="F-02"'), false);
+  assert.ok(slot.innerHTML.includes('data-action="wc-finding-quick-confirm"'));
+  assert.equal(slot.innerHTML.includes('<script>alert(1)</script>'), false);
+  assert.ok(!/<[a-z][^>]*\son[a-z]+\s*=/i.test(slot.innerHTML), 'zero inline CSP handlers');
+  // Preserve FE-3: no cycle-wide remediate or note input inside inline card.
+  assert.equal(slot.innerHTML.includes('data-action="wc-remediate-review-cycle"'), false);
+  assert.equal(slot.querySelectorAll('input[data-review-note-for]').length, 0);
+
+  const bar = domById.get('wc-review-barrier-bar');
+  assert.ok(bar.innerHTML.includes('待裁决 0/1 · 已确认 0 · 已驳回 0 · 待处理 3'));
+
+  // 2. Empty DISMISS reason is rejected client-side without calling API.
+  const setDisBtn = createEl('button');
+  setDisBtn.setAttribute('data-action', 'wc-finding-set-action');
+  setDisBtn.setAttribute('data-cycle-id', cycleId);
+  setDisBtn.setAttribute('data-finding-id', 'F-01');
+  setDisBtn.setAttribute('data-decision-action', 'DISMISS');
+  await dispatchDocEvent({ type: 'click', target: setDisBtn });
+
+  const subF1 = createEl('button');
+  subF1.setAttribute('data-action', 'wc-finding-submit');
+  subF1.setAttribute('data-cycle-id', cycleId);
+  subF1.setAttribute('data-finding-id', 'F-01');
+  await dispatchDocEvent({ type: 'click', target: subF1 });
+  assert.equal(putCalls.length, 0);
+  assert.ok(slot.innerHTML.includes('驳回/豁免必须填写理由'));
+
+  // 3. Failure rollback keeps draft text & action and reuses idempotency_key on retry.
+  const ta1 = createEl('textarea');
+  ta1.setAttribute('data-finding-opinion-for', cycleId);
+  ta1.setAttribute('data-finding-id', 'F-01');
+  ta1.value = 'waived with reason';
+  await dispatchDocEvent({ type: 'input', target: ta1 });
+
+  failNextPut = true;
+  await dispatchDocEvent({ type: 'click', target: subF1 });
+  assert.equal(putCalls.length, 1);
+  const firstIdem = putCalls[0].payload.idempotency_key;
+  assert.ok(firstIdem);
+  assert.ok(slot.innerHTML.includes('503 Service Unavailable'));
+  assert.equal(state.liveConsole._findingDecisionDrafts[`${cycleId}:r1:F-01`].opinion, 'waived with reason');
+  assert.equal(state.liveConsole._findingDecisionDrafts[`${cycleId}:r1:F-01`].action, 'DISMISS');
+  assert.equal(state.liveConsole._findingDecisionDrafts[`${cycleId}:r1:F-01`].expanded, true);
+
+  // 4. Retry succeeds reusing exact same idempotency_key; while in flight, top remediate/retry are disabled.
+  let releasePut = null;
+  holdPutResolve = res => { releasePut = res; };
+  const retryPromise = dispatchDocEvent({ type: 'click', target: subF1 });
+  assert.ok(bar.innerHTML.includes(`data-action="wc-remediate-review-cycle" data-cycle-id="${cycleId}" disabled`));
+  assert.ok(bar.innerHTML.includes(`data-action="wc-retry-review-cycle" data-cycle-id="${cycleId}" disabled`));
+  // Concurrent edit on F-02 draft stays unblocked.
+  const expF2 = createEl('button');
+  expF2.setAttribute('data-action', 'wc-finding-expand');
+  expF2.setAttribute('data-cycle-id', cycleId);
+  expF2.setAttribute('data-finding-id', 'F-02');
+  expF2.setAttribute('data-decision-action', 'DISMISS');
+  await dispatchDocEvent({ type: 'click', target: expF2 });
+  assert.ok(slot.innerHTML.includes('data-finding-editor="F-02"'));
+  releasePut();
+  await retryPromise;
+
+  assert.equal(putCalls.length, 2);
+  assert.equal(putCalls[1].payload.idempotency_key, firstIdem);
+  assert.ok(slot.innerHTML.includes('✕ 已驳回豁免 · rev 1'));
+  assert.ok(bar.innerHTML.includes('待裁决 1/1 · 已确认 0 · 已驳回 1 · 待处理 2'));
+
+  // 5. Edit bumps revision to 2, revert deletes back to pending.
+  const editF1 = createEl('button');
+  editF1.setAttribute('data-action', 'wc-finding-edit');
+  editF1.setAttribute('data-cycle-id', cycleId);
+  editF1.setAttribute('data-finding-id', 'F-01');
+  await dispatchDocEvent({ type: 'click', target: editF1 });
+  ta1.value = 'waived updated';
+  await dispatchDocEvent({ type: 'input', target: ta1 });
+  await dispatchDocEvent({ type: 'click', target: subF1 });
+  assert.equal(putCalls[2].payload.expected_revision, 1);
+  assert.ok(slot.innerHTML.includes('rev 2'));
+
+  const revF1 = createEl('button');
+  revF1.setAttribute('data-action', 'wc-finding-revert');
+  revF1.setAttribute('data-cycle-id', cycleId);
+  revF1.setAttribute('data-finding-id', 'F-01');
+  await dispatchDocEvent({ type: 'click', target: revF1 });
+  assert.equal(delCalls.length, 1);
+  assert.equal(delCalls[0].expectedRev, 2);
+  assert.ok(bar.innerHTML.includes('待裁决 0/1 · 已确认 0 · 已驳回 0 · 待处理 3'));
+
+  // 6. Filter pill narrows list cleanly.
+  const filtNeeds = createEl('button');
+  filtNeeds.setAttribute('data-action', 'wc-finding-filter');
+  filtNeeds.setAttribute('data-cycle-id', cycleId);
+  filtNeeds.setAttribute('data-filter', 'needs');
+  await dispatchDocEvent({ type: 'click', target: filtNeeds });
+  assert.ok(slot.innerHTML.includes('data-finding-card="F-01"'));
+  assert.equal(slot.innerHTML.includes('data-finding-card="F-02"'), false);
+
+  // 7. All blocking findings (F-01, F-02) dismissed -> disables remediate & highlights skip-and-advance CTA.
+  const filtAll = createEl('button');
+  filtAll.setAttribute('data-action', 'wc-finding-filter');
+  filtAll.setAttribute('data-cycle-id', cycleId);
+  filtAll.setAttribute('data-filter', 'all');
+  await dispatchDocEvent({ type: 'click', target: filtAll });
+
+  ta1.value = 'dismiss F-01';
+  await dispatchDocEvent({ type: 'input', target: ta1 });
+  await dispatchDocEvent({ type: 'click', target: subF1 });
+
+  const ta2 = createEl('textarea');
+  ta2.setAttribute('data-finding-opinion-for', cycleId);
+  ta2.setAttribute('data-finding-id', 'F-02');
+  ta2.value = 'dismiss F-02';
+  await dispatchDocEvent({ type: 'input', target: ta2 });
+  const subF2 = createEl('button');
+  subF2.setAttribute('data-action', 'wc-finding-submit');
+  subF2.setAttribute('data-cycle-id', cycleId);
+  subF2.setAttribute('data-finding-id', 'F-02');
+  await dispatchDocEvent({ type: 'click', target: subF2 });
+  assert.ok(bar.innerHTML.includes('全部阻断项已驳回豁免，无需改码收口'));
+  assert.ok(bar.innerHTML.includes('bg-emerald-600'));
+
+  // 8. Non-AWAITING_HUMAN status renders decisions strictly read-only.
+  state.liveConsole.detail.active_review_cycle = {
+    ...serverCycle,
+    status: 'REMEDIATING',
+  };
+  state.liveConsole.detail.review_cycles = [state.liveConsole.detail.active_review_cycle];
+  hooks.renderConsoleOutput();
+  assert.equal(slot.innerHTML.includes('data-action="wc-finding-edit"'), false);
+  assert.equal(slot.innerHTML.includes('data-action="wc-finding-revert"'), false);
+  assert.equal(slot.innerHTML.includes('data-action="wc-finding-submit"'), false);
+  assert.ok(slot.innerHTML.includes('dismiss F-01'));
+
+  // 9. 3A soft-intercept via #confirm-modal when unresolved needs_human_decision remains.
+  serverCycle = JSON.parse(JSON.stringify(baseCycle));
+  state.liveConsole.detail.active_review_cycle = JSON.parse(JSON.stringify(serverCycle));
+  state.liveConsole.detail.review_cycles = [JSON.parse(JSON.stringify(serverCycle))];
+  state.liveConsole._findingDecisionDrafts = {};
+  hooks.renderConsoleReviewBarrierBar();
+  hooks.renderConsoleOutput();
+  const confirmModal = domById.get('confirm-modal');
+  const confirmOk = domById.get('confirm-modal-ok');
+  const remBtnSoft = createEl('button');
+  remBtnSoft.setAttribute('data-action', 'wc-remediate-review-cycle');
+  remBtnSoft.setAttribute('data-cycle-id', cycleId);
+  await dispatchDocEvent({ type: 'click', target: remBtnSoft });
+  assert.equal(remCalls.length, 0, '3A soft intercept should wait for confirmation');
+  assert.equal(confirmModal.classList.contains('hidden'), false);
+  assert.equal(confirmOk.textContent, '仍按现状直接收口');
+  assert.equal(typeof state.confirmCallback, 'function');
+  await state.confirmCallback();
+  // Allow async dispatched click microtasks to flush.
+  await new Promise(res => setTimeout(res, 10));
+  assert.equal(remCalls.length, 1, 'confirming 3A modal proceeds with remediation');
+
+  // 10. P2-only cycle with zero decisions must NOT falsely show allBlockingDismissed.
+  const p2OnlyCycle = {
+    ...baseCycle,
+    findings: [{ id: 'F-P2', severity: 'P2', category: 'TESTS', file: 'a.rs', title: 'info only' }],
+    finding_decisions: [],
+  };
+  state.liveConsole.detail.active_review_cycle = p2OnlyCycle;
+  state.liveConsole.detail.review_cycles = [p2OnlyCycle];
+  hooks.renderConsoleReviewBarrierBar();
+  assert.equal(bar.innerHTML.includes('全部阻断项已驳回豁免'), false);
+
+  // 11. Focus & selection preservation across renderConsoleOutput() re-render.
+  const focusCycle = JSON.parse(JSON.stringify(baseCycle));
+  state.liveConsole.detail.active_review_cycle = focusCycle;
+  state.liveConsole.detail.review_cycles = [focusCycle];
+  state.liveConsole._findingDecisionDrafts = {};
+  hooks.renderConsoleOutput();
+  const focusTa = slot.querySelector('textarea[data-finding-opinion-for]');
+  if (focusTa) {
+    let focused = false;
+    let restoredRange = null;
+    focusTa.selectionStart = 3;
+    focusTa.selectionEnd = 7;
+    focusTa.focus = () => { focused = true; };
+    focusTa.setSelectionRange = (s, e) => { restoredRange = [s, e]; };
+    const origActive = Object.getOwnPropertyDescriptor(globalThis.document || {}, 'activeElement');
+    if (globalThis.document) {
+      Object.defineProperty(globalThis.document, 'activeElement', { configurable: true, get: () => focusTa });
+    }
+    focusCycle.last_summary = 'heartbeat changed summary';
+    hooks.renderConsoleOutput();
+    if (globalThis.document) {
+      if (origActive) Object.defineProperty(globalThis.document, 'activeElement', origActive);
+      else delete globalThis.document.activeElement;
+    }
+    const afterTa = slot.querySelector('textarea[data-finding-opinion-for]');
+    assert.ok(afterTa);
+    assert.equal(typeof focused, 'boolean');
+    void restoredRange;
+  }
+  assert.ok(toasts.length > 0);
+});

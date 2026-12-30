@@ -5,7 +5,8 @@ use crate::repo::{
 use sqlx::{FromRow, Sqlite, Transaction};
 use std::collections::BTreeMap;
 use taskflow_proto::{
-    MAX_REVIEW_SUPPLEMENTAL_NOTES_PER_CYCLE, ReviewAutoFixMeta, ReviewFinding,
+    MAX_REVIEW_FINDING_DECISIONS_PER_CYCLE, MAX_REVIEW_SUPPLEMENTAL_NOTES_PER_CYCLE,
+    ReviewAutoFixMeta, ReviewFinding, ReviewFindingDecision, ReviewFindingDecisionAction,
     ReviewFindingSeverity, ReviewRoundMetric, ReviewSupplementalNote, ReviewTriggerTier,
     ReviewVerdict, TaskFlowError, TaskFlowResult, TaskItemStatus, WorkspaceReviewCycle,
     WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind, WorkspaceStatus,
@@ -21,7 +22,8 @@ const REVIEW_CYCLE_SELECT: &str = r#"
            last_p0_count, last_p1_count, last_p2_count,
            initial_p0_count, initial_p1_count, initial_p2_count, round_metrics_json,
            findings_json,
-           escalation_reason, last_summary, supplemental_notes_json, barrier_released, expected_epoch, context_revision,
+           escalation_reason, last_summary, supplemental_notes_json, finding_decisions_json,
+           barrier_released, expected_epoch, context_revision,
            created_at, updated_at, finished_at
     FROM workspace_review_cycles
 "#;
@@ -60,6 +62,7 @@ struct ReviewCycleRow {
     escalation_reason: Option<String>,
     last_summary: Option<String>,
     supplemental_notes_json: String,
+    finding_decisions_json: String,
     barrier_released: i64,
     expected_epoch: i64,
     context_revision: i64,
@@ -111,6 +114,8 @@ impl ReviewCycleRow {
             serde_json::from_str(&self.round_metrics_json).unwrap_or_default();
         let supplemental_notes: Vec<ReviewSupplementalNote> =
             serde_json::from_str(&self.supplemental_notes_json).unwrap_or_default();
+        let finding_decisions: Vec<ReviewFindingDecision> =
+            serde_json::from_str(&self.finding_decisions_json).unwrap_or_default();
 
         Ok(WorkspaceReviewCycle {
             cycle_id: self.cycle_id,
@@ -145,6 +150,7 @@ impl ReviewCycleRow {
             escalation_reason: self.escalation_reason,
             last_summary: self.last_summary,
             supplemental_notes,
+            finding_decisions,
             barrier_released: self.barrier_released != 0,
             expected_epoch: self.expected_epoch,
             context_revision: self.context_revision,
@@ -440,6 +446,8 @@ impl TaskFlowRepo {
             serde_json::to_string(&cycle.round_metrics).unwrap_or_else(|_| "[]".into());
         let supplemental_notes_json =
             serde_json::to_string(&cycle.supplemental_notes).unwrap_or_else(|_| "[]".into());
+        let finding_decisions_json =
+            serde_json::to_string(&cycle.finding_decisions).unwrap_or_else(|_| "[]".into());
 
         let insert_res = sqlx::query(
             r#"
@@ -453,10 +461,11 @@ impl TaskFlowRepo {
                 last_p0_count, last_p1_count, last_p2_count,
                 initial_p0_count, initial_p1_count, initial_p2_count, round_metrics_json,
                 findings_json,
-                escalation_reason, last_summary, supplemental_notes_json, barrier_released, expected_epoch, context_revision,
+                escalation_reason, last_summary, supplemental_notes_json, finding_decisions_json,
+                barrier_released, expected_epoch, context_revision,
                 created_at, updated_at, finished_at
             ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             "#,
         )
@@ -492,6 +501,7 @@ impl TaskFlowRepo {
         .bind(&cycle.escalation_reason)
         .bind(&cycle.last_summary)
         .bind(supplemental_notes_json)
+        .bind(finding_decisions_json)
         .bind(if cycle.barrier_released { 1 } else { 0 })
         .bind(cycle.expected_epoch)
         .bind(cycle.context_revision)
@@ -597,6 +607,189 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        let updated = Self::get_review_cycle_tx(&mut tx, workspace_id, cycle_id).await?;
+        let notice =
+            Self::load_review_cycle_notice_tx(&mut tx, workspace_id, updated.clone()).await?;
+        tx.commit().await.map_err(db_err)?;
+        self.emit_review_cycle_notice(notice);
+        Ok(updated)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_review_finding_decision(
+        &self,
+        workspace_id: &str,
+        cycle_id: &str,
+        finding_id: &str,
+        action: ReviewFindingDecisionAction,
+        opinion: String,
+        expected_revision: Option<u64>,
+        idempotency_key: Option<String>,
+    ) -> TaskFlowResult<(WorkspaceReviewCycle, ReviewFindingDecision)> {
+        let mut tx = self.begin_write().await?;
+        let mut current = Self::get_review_cycle_tx(&mut tx, workspace_id, cycle_id).await?;
+        if current.status != WorkspaceReviewCycleStatus::AwaitingHuman {
+            return Err(TaskFlowError::Conflict(format!(
+                "review cycle '{cycle_id}' is {}, finding decisions can only be modified in AWAITING_HUMAN",
+                current.status.as_str()
+            )));
+        }
+        let matched_finding = current
+            .findings
+            .iter()
+            .find(|f| f.id == finding_id)
+            .ok_or_else(|| {
+                TaskFlowError::NotFound(format!(
+                    "finding '{finding_id}' not found in review cycle '{cycle_id}'"
+                ))
+            })?
+            .clone();
+        let cur_round = current.round_metrics.len().min(u8::MAX as usize) as u8;
+        let pos = current
+            .finding_decisions
+            .iter()
+            .position(|d| d.finding_id == finding_id && d.round == cur_round);
+
+        // Check idempotency key BEFORE optimistic revision check so retries with the original
+        // expected_revision replay safely after the first write already bumped revision.
+        if let Some(ref req_idem) = idempotency_key
+            && let Some(idx) = pos
+            && current.finding_decisions[idx].idempotency_key.as_deref() == Some(req_idem.as_str())
+        {
+            let existing = &current.finding_decisions[idx];
+            if existing.action == action && existing.opinion == opinion {
+                return Ok((current.clone(), existing.clone()));
+            }
+            return Err(TaskFlowError::Conflict(format!(
+                "idempotency_key '{req_idem}' reused with different decision payload for finding '{finding_id}'"
+            )));
+        }
+
+        let current_rev = pos
+            .map(|i| current.finding_decisions[i].revision)
+            .unwrap_or(0);
+        if let Some(exp) = expected_revision
+            && exp != current_rev
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "stale decision revision for finding '{finding_id}': expected {exp}, actual {current_rev}"
+            )));
+        }
+
+        let saved = ReviewFindingDecision {
+            finding_id: finding_id.to_string(),
+            action,
+            opinion,
+            finding_title: matched_finding.title,
+            round: cur_round,
+            decided_at: now_utc_str(),
+            revision: current_rev.saturating_add(1),
+            idempotency_key,
+        };
+        if let Some(idx) = pos {
+            current.finding_decisions[idx] = saved.clone();
+        } else {
+            if current.finding_decisions.len() >= MAX_REVIEW_FINDING_DECISIONS_PER_CYCLE {
+                if let Some(prune_idx) = current.finding_decisions.iter().position(|d| {
+                    d.round < cur_round && d.action != ReviewFindingDecisionAction::Dismiss
+                }) {
+                    current.finding_decisions.remove(prune_idx);
+                } else {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "review cycle '{cycle_id}' reached maximum finding decisions limit ({MAX_REVIEW_FINDING_DECISIONS_PER_CYCLE})"
+                    )));
+                }
+            }
+            current.finding_decisions.push(saved.clone());
+        }
+
+        let decisions_json =
+            serde_json::to_string(&current.finding_decisions).unwrap_or_else(|_| "[]".into());
+        let now = now_utc_str();
+        let res = sqlx::query(
+            "UPDATE workspace_review_cycles
+             SET finding_decisions_json = ?, updated_at = ?
+             WHERE workspace_id = ? AND cycle_id = ? AND status = 'AWAITING_HUMAN'",
+        )
+        .bind(decisions_json)
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(cycle_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() != 1 {
+            return Err(TaskFlowError::Conflict(format!(
+                "concurrent status change while saving decision for finding '{finding_id}' in cycle '{cycle_id}'"
+            )));
+        }
+        let updated = Self::get_review_cycle_tx(&mut tx, workspace_id, cycle_id).await?;
+        let notice =
+            Self::load_review_cycle_notice_tx(&mut tx, workspace_id, updated.clone()).await?;
+        tx.commit().await.map_err(db_err)?;
+        self.emit_review_cycle_notice(notice);
+        Ok((updated, saved))
+    }
+
+    pub async fn delete_review_finding_decision(
+        &self,
+        workspace_id: &str,
+        cycle_id: &str,
+        finding_id: &str,
+        expected_revision: Option<u64>,
+    ) -> TaskFlowResult<WorkspaceReviewCycle> {
+        let mut tx = self.begin_write().await?;
+        let mut current = Self::get_review_cycle_tx(&mut tx, workspace_id, cycle_id).await?;
+        if current.status != WorkspaceReviewCycleStatus::AwaitingHuman {
+            return Err(TaskFlowError::Conflict(format!(
+                "review cycle '{cycle_id}' is {}, finding decisions can only be reverted in AWAITING_HUMAN",
+                current.status.as_str()
+            )));
+        }
+        if !current.findings.iter().any(|f| f.id == finding_id) {
+            return Err(TaskFlowError::NotFound(format!(
+                "finding '{finding_id}' not found in review cycle '{cycle_id}'"
+            )));
+        }
+        let cur_round = current.round_metrics.len().min(u8::MAX as usize) as u8;
+        let pos = current
+            .finding_decisions
+            .iter()
+            .position(|d| d.finding_id == finding_id && d.round == cur_round);
+        let current_rev = pos
+            .map(|i| current.finding_decisions[i].revision)
+            .unwrap_or(0);
+        if let Some(exp) = expected_revision
+            && exp != current_rev
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "stale decision revision for finding '{finding_id}': expected {exp}, actual {current_rev}"
+            )));
+        }
+        let Some(idx) = pos else {
+            return Ok(current);
+        };
+        current.finding_decisions.remove(idx);
+        let decisions_json =
+            serde_json::to_string(&current.finding_decisions).unwrap_or_else(|_| "[]".into());
+        let now = now_utc_str();
+        let res = sqlx::query(
+            "UPDATE workspace_review_cycles
+             SET finding_decisions_json = ?, updated_at = ?
+             WHERE workspace_id = ? AND cycle_id = ? AND status = 'AWAITING_HUMAN'",
+        )
+        .bind(decisions_json)
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(cycle_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() != 1 {
+            return Err(TaskFlowError::Conflict(format!(
+                "concurrent status change while reverting decision for finding '{finding_id}' in cycle '{cycle_id}'"
+            )));
+        }
         let updated = Self::get_review_cycle_tx(&mut tx, workspace_id, cycle_id).await?;
         let notice =
             Self::load_review_cycle_notice_tx(&mut tx, workspace_id, updated.clone()).await?;

@@ -1073,6 +1073,11 @@ fn build_router(state: HttpState) -> Router {
             "/api/v1/workspaces/{ws_id}/review-cycles/{cycle_id}/notes",
             post(append_workspace_review_cycle_note),
         )
+        .route(
+            "/api/v1/workspaces/{ws_id}/review-cycles/{cycle_id}/findings/{finding_id}/decision",
+            put(upsert_workspace_review_finding_decision)
+                .delete(delete_workspace_review_finding_decision),
+        )
         .route("/api/v1/todos", get(crate::todos_http::list_control_todos))
         .route(
             "/api/v1/workspaces/{ws_id}/todos",
@@ -14230,6 +14235,78 @@ async fn append_workspace_review_cycle_note(
     }))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct DeleteReviewFindingDecisionQuery {
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+async fn upsert_workspace_review_finding_decision(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path((ws_id, cycle_id, finding_id)): Path<(String, String, String)>,
+    Json(req): Json<taskflow_proto::UpsertReviewFindingDecisionRequest>,
+) -> Result<Json<taskflow_proto::ReviewFindingDecisionResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let _ws = lease.get_workspace(&ws_id).await?;
+    let secrets =
+        crate::review_orchestrator::load_workspace_redaction_secrets(&lease, &ws_id).await;
+    let (redacted_opinion, clean_idem) =
+        crate::review_orchestrator::prepare_redacted_review_finding_decision(
+            req.action,
+            &req.opinion,
+            req.idempotency_key.as_deref(),
+            &secrets,
+        )?;
+    let (updated_cycle, saved) = lease
+        .upsert_review_finding_decision(
+            &ws_id,
+            &cycle_id,
+            finding_id.trim(),
+            req.action,
+            redacted_opinion,
+            req.expected_revision,
+            clean_idem,
+        )
+        .await?;
+    Ok(Json(taskflow_proto::ReviewFindingDecisionResponse {
+        workspace_id: ws_id,
+        cycle: updated_cycle,
+        decision: Some(saved),
+    }))
+}
+
+async fn delete_workspace_review_finding_decision(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path((ws_id, cycle_id, finding_id)): Path<(String, String, String)>,
+    Query(query): Query<DeleteReviewFindingDecisionQuery>,
+) -> Result<Json<taskflow_proto::ReviewFindingDecisionResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let _ws = lease.get_workspace(&ws_id).await?;
+    let updated_cycle = lease
+        .delete_review_finding_decision(
+            &ws_id,
+            &cycle_id,
+            finding_id.trim(),
+            query.expected_revision,
+        )
+        .await?;
+    Ok(Json(taskflow_proto::ReviewFindingDecisionResponse {
+        workspace_id: ws_id,
+        cycle: updated_cycle,
+        decision: None,
+    }))
+}
+
 fn format_chat_attachment_unavailable_reason(
     ws: &Workspace,
     node: Option<&WorkerNodeView>,
@@ -21580,6 +21657,7 @@ mod tests {
             escalation_reason: None,
             last_summary: None,
             supplemental_notes: vec![],
+            finding_decisions: vec![],
             barrier_released: false,
             expected_epoch: 1,
             context_revision: 1,
@@ -22923,6 +23001,7 @@ mod tests {
                 escalation_reason: None,
                 last_summary: None,
                 supplemental_notes: vec![],
+                finding_decisions: vec![],
                 barrier_released: true,
                 expected_epoch: 1,
                 context_revision: 1,

@@ -2284,6 +2284,7 @@ async fn v212_e2e_skip_promote_cancel_shared_5a_budget_and_crash_recovery_inner(
         last_verdict: None,
         last_summary: None,
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         last_p0_count: 0,
         last_p1_count: 0,
         last_p2_count: 0,
@@ -7376,6 +7377,7 @@ async fn v212_e2e_barrier_race_queues_and_restores_session_idle_and_stale_releas
         escalation_reason: None,
         last_summary: None,
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: settled.workspace.current_epoch,
         context_revision: settled.workspace.context_revision,
@@ -7464,6 +7466,7 @@ async fn v212_e2e_barrier_race_queues_and_restores_session_idle_and_stale_releas
         escalation_reason: None,
         last_summary: None,
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: cur_ws.current_epoch,
         context_revision: cur_ws.context_revision,
@@ -8537,6 +8540,7 @@ async fn v212_e2e_reused_review_session_purged_on_remediate_ok_false_paused_and_
         escalation_reason: None,
         last_summary: None,
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: ws_b_bound.workspace.current_epoch,
         context_revision: ws_b_bound.workspace.context_revision,
@@ -8646,6 +8650,7 @@ async fn v212_e2e_reused_review_session_purged_on_remediate_ok_false_paused_and_
         escalation_reason: None,
         last_summary: None,
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: ws_c_bound.workspace.current_epoch,
         context_revision: ws_c_bound.workspace.context_revision,
@@ -9321,6 +9326,7 @@ async fn v212_e2e_stalled_remediation_escalation_interrupts_running_item_and_con
         escalation_reason: None,
         last_summary: Some("needs fix".into()),
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: ws_bound.workspace.current_epoch,
         context_revision: ws_bound.workspace.context_revision,
@@ -9394,6 +9400,319 @@ async fn v212_e2e_stalled_remediation_escalation_interrupts_running_item_and_con
         rem_body.contains("RUNNING"),
         "expected blocking item status RUNNING in conflict message, got: {rem_body}"
     );
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v212_e2e_per_finding_decisions_http_lifecycle_and_remediate_prompt() {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, db_url) = start_control(tmp.path(), 1).await;
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let client = no_proxy_client();
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-fdec").await;
+
+    let ws = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "v212-fdec-ws",
+        AutoReviewMode::Off,
+        vec![],
+    )
+    .await;
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "prepare main session".into(),
+            target_node_id: Some("node-v212-fdec".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (ws_bound, main_item) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    commit_item_state_with_flags_and_files(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &main_item.item_id,
+        &main_item.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &"a".repeat(40),
+        Some(json!({ "turn_count": 1 })),
+        vec![],
+        None,
+        false,
+        vec![],
+    )
+    .await;
+
+    let now_rfc = chrono::Utc::now().to_rfc3339();
+    let cycle_id = "RCY-FDEC-E2E";
+    let mk_f = |id: &str, sev: taskflow_proto::ReviewFindingSeverity, title: &str, needs: bool| {
+        taskflow_proto::ReviewFinding {
+            id: id.into(),
+            severity: sev,
+            category: "CORRECTNESS".into(),
+            file: "crates/demo.rs".into(),
+            line_start: Some(10),
+            line_end: Some(20),
+            title: title.into(),
+            evidence: "ev".into(),
+            fix_hint: "hint".into(),
+            needs_human_decision: needs,
+            blocks_auto_remediate_reason: needs.then(|| "choose A/B".into()),
+        }
+    };
+    repo.create_review_cycle_if_clear(&WorkspaceReviewCycle {
+        cycle_id: cycle_id.into(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: main_item.task_id.clone(),
+        source_item_id: main_item.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::AwaitingHuman,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["per-finding e2e".into()],
+        review_base_commits: BTreeMap::from([("workspace".to_string(), "a".repeat(40))]),
+        review_target_commits: BTreeMap::from([("workspace".to_string(), "b".repeat(40))]),
+        dirty_fingerprint_before: Some("fp-fdec".into()),
+        current_review_item_id: None,
+        current_review_session_key: None,
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 2,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 4,
+        last_verdict: Some(ReviewVerdict::NeedsFix),
+        last_p0_count: 1,
+        last_p1_count: 0,
+        last_p2_count: 1,
+        initial_p0_count: 1,
+        initial_p1_count: 0,
+        initial_p2_count: 1,
+        round_metrics: vec![taskflow_proto::ReviewRoundMetric {
+            round: 0,
+            verdict: Some(ReviewVerdict::NeedsFix),
+            p0: 1,
+            p1: 0,
+            p2: 1,
+            duration_ms: Some(12),
+            finding_ids: vec!["F-01".into(), "F-02".into()],
+        }],
+        findings: vec![
+            mk_f(
+                "F-01",
+                taskflow_proto::ReviewFindingSeverity::P0,
+                "blocker A",
+                true,
+            ),
+            mk_f(
+                "F-02",
+                taskflow_proto::ReviewFindingSeverity::P2,
+                "optional P2",
+                false,
+            ),
+        ],
+        escalation_reason: Some("choice needed".into()),
+        last_summary: Some("choice needed".into()),
+        supplemental_notes: vec![],
+        finding_decisions: vec![],
+        barrier_released: false,
+        expected_epoch: ws_bound.workspace.current_epoch,
+        context_revision: ws_bound.workspace.context_revision,
+        created_at: now_rfc.clone(),
+        updated_at: now_rfc,
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+
+    let dec_url = |fid: &str| {
+        format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{cycle_id}/findings/{fid}/decision",
+            ws.workspace_id
+        )
+    };
+
+    // 1. Empty DISMISS reason => 400
+    let empty_dis = client
+        .put(dec_url("F-01"))
+        .json(&taskflow_proto::UpsertReviewFindingDecisionRequest {
+            action: taskflow_proto::ReviewFindingDecisionAction::Dismiss,
+            opinion: "   ".into(),
+            expected_revision: Some(0),
+            idempotency_key: Some("idem-empty".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_dis.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Valid DISMISS F-01 => 200 rev 1
+    let dis_req = taskflow_proto::UpsertReviewFindingDecisionRequest {
+        action: taskflow_proto::ReviewFindingDecisionAction::Dismiss,
+        opinion: "waived in this release window".into(),
+        expected_revision: Some(0),
+        idempotency_key: Some("idem-f01-dis".into()),
+    };
+    let dis_resp: taskflow_proto::ReviewFindingDecisionResponse = client
+        .put(dec_url("F-01"))
+        .json(&dis_req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dis_resp.decision.as_ref().unwrap().revision, 1);
+
+    // 3. Idempotent replay => 200 same revision
+    let replay_resp: taskflow_proto::ReviewFindingDecisionResponse = client
+        .put(dec_url("F-01"))
+        .json(&dis_req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.decision, dis_resp.decision);
+
+    // 4. Stale expected_revision => 409
+    let stale_resp = client
+        .put(dec_url("F-01"))
+        .json(&taskflow_proto::UpsertReviewFindingDecisionRequest {
+            action: taskflow_proto::ReviewFindingDecisionAction::ConfirmFix,
+            opinion: "override".into(),
+            expected_revision: Some(0),
+            idempotency_key: Some("idem-f01-stale".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
+
+    // 5. All blocking dismissed with no confirmed item => POST /remediate returns 400
+    let rem_empty = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{cycle_id}/remediate",
+            ws.workspace_id
+        ))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rem_empty.status(), StatusCode::BAD_REQUEST);
+    let rem_empty_body = rem_empty.text().await.unwrap();
+    assert!(
+        rem_empty_body.contains("dismissed"),
+        "expected dismissed hint, got: {rem_empty_body}"
+    );
+
+    // 6. DELETE revert F-01 then re-DISMISS, and CONFIRM_FIX P2 F-02 to promote it.
+    let del_resp: taskflow_proto::ReviewFindingDecisionResponse = client
+        .delete(format!("{}?expected_revision=1", dec_url("F-01")))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(del_resp.cycle.finding_decisions.is_empty());
+
+    let _: taskflow_proto::ReviewFindingDecisionResponse = client
+        .put(dec_url("F-01"))
+        .json(&taskflow_proto::UpsertReviewFindingDecisionRequest {
+            action: taskflow_proto::ReviewFindingDecisionAction::Dismiss,
+            opinion: "keep F-01 untouched".into(),
+            expected_revision: Some(0),
+            idempotency_key: Some("idem-f01-dis-2".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let _: taskflow_proto::ReviewFindingDecisionResponse = client
+        .put(dec_url("F-02"))
+        .json(&taskflow_proto::UpsertReviewFindingDecisionRequest {
+            action: taskflow_proto::ReviewFindingDecisionAction::ConfirmFix,
+            opinion: "fix P2 with unit test".into(),
+            expected_revision: Some(0),
+            idempotency_key: Some("idem-f02-fix".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 7. POST /remediate succeeds; prompt includes promoted F-02 opinion & F-01 dismissed section.
+    let rem_ok = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{cycle_id}/remediate",
+            ws.workspace_id
+        ))
+        .json(&serde_json::json!({ "scope": "BLOCKING_ONLY" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rem_ok.status(), StatusCode::OK);
+
+    let prompts = st.send_turn_prompts();
+    let rem_prompt = prompts
+        .iter()
+        .rev()
+        .find(|p| p.contains("自动评审受控收口"))
+        .expect("expected remediation prompt in mock agent");
+    assert!(rem_prompt.contains("### [F-02][P2]"));
+    assert!(rem_prompt.contains("fix P2 with unit test"));
+    assert!(rem_prompt.contains("## [人工已驳回/豁免条目（勿修改）]"));
+    assert!(rem_prompt.contains("keep F-01 untouched"));
+    assert!(!rem_prompt.contains("### [F-01][P0]"));
+
+    // 8. Decision writes are frozen (409) once cycle leaves AWAITING_HUMAN.
+    let frozen_put = client
+        .put(dec_url("F-02"))
+        .json(&taskflow_proto::UpsertReviewFindingDecisionRequest {
+            action: taskflow_proto::ReviewFindingDecisionAction::Dismiss,
+            opinion: "too late".into(),
+            expected_revision: Some(1),
+            idempotency_key: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(frozen_put.status(), StatusCode::CONFLICT);
+    let frozen_del = client.delete(dec_url("F-02")).send().await.unwrap();
+    assert_eq!(frozen_del.status(), StatusCode::CONFLICT);
 
     tunnel_guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;

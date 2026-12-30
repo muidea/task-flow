@@ -21040,6 +21040,7 @@ async fn v212_review_cycle_barrier_unique_index_transitions_commits_and_override
         escalation_reason: None,
         last_summary: None,
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 0,
@@ -21277,6 +21278,7 @@ async fn v212_review_cycle_retry_from_awaiting_human_resets_barrier_and_guards_c
         escalation_reason: None,
         last_summary: None,
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 0,
@@ -21696,6 +21698,7 @@ async fn v212_remediation_invariants_cascade_eval_gate_and_events() {
             escalation_reason: None,
             last_summary: None,
             supplemental_notes: vec![],
+            finding_decisions: vec![],
             barrier_released: true,
             expected_epoch: ws_cur.current_epoch,
             context_revision: ws_cur.context_revision,
@@ -22183,6 +22186,7 @@ async fn v212_atomic_eval_gate_fail_from_and_reactivate_revert_preserve_invarian
         escalation_reason: None,
         last_summary: None,
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 2,
@@ -23259,6 +23263,7 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
         escalation_reason: None,
         last_summary: None,
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 0,
@@ -23344,6 +23349,7 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
         escalation_reason: None,
         last_summary: None,
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 0,
@@ -23422,6 +23428,7 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
         escalation_reason: None,
         last_summary: Some("初评发现 P0 并发问题".into()),
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 0,
@@ -23480,6 +23487,7 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
         escalation_reason: None,
         last_summary: Some("保留旧摘要供兼容包装使用".into()),
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 0,
@@ -23541,6 +23549,7 @@ async fn v212_summary_skip_baseline_advance_and_stale_item_applied_flag() {
         escalation_reason: Some("escalation".into()),
         last_summary: None,
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 0,
@@ -23817,6 +23826,7 @@ async fn v212_skip_stale_released_cycle_never_regresses_baseline() {
         escalation_reason: None,
         last_summary: None,
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released,
         expected_epoch: 1,
         context_revision: 0,
@@ -24223,6 +24233,7 @@ async fn governance_layer3_override_and_non_pds_parity_and_awaiting_human_clear_
         escalation_reason: None,
         last_summary: None,
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released,
         expected_epoch: 1,
         context_revision: 0,
@@ -25013,6 +25024,7 @@ async fn review_cycle_supplemental_notes_persist_mark_delivered_cap_and_reject_t
             escalation_reason: None,
             last_summary: None,
             supplemental_notes: vec![],
+            finding_decisions: vec![],
             barrier_released: false,
             expected_epoch: 1,
             context_revision: 1,
@@ -25117,6 +25129,336 @@ async fn review_cycle_supplemental_notes_persist_mark_delivered_cap_and_reject_t
         .await
         .unwrap_err();
     assert!(matches!(term_err, TaskFlowError::Conflict(_)));
+}
+
+#[tokio::test]
+async fn review_finding_decisions_crud_idempotency_revision_and_round_scoping() {
+    use taskflow_proto::{
+        ReviewFinding, ReviewFindingDecisionAction, ReviewFindingSeverity, ReviewTriggerTier,
+        ReviewVerdict, WorkspaceReviewCycle, WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind,
+    };
+    use taskflow_storage::ReviewCycleTransitionPatch;
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("ws-fdec".into()),
+                name: "Review Finding Decisions Test".into(),
+                owner_group: "default".into(),
+                common_goal: "Verify per-finding decisions storage".into(),
+                retention_policy: WorkspaceRetentionPolicy::default(),
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let mut rx = repo.subscribe_review_cycle_changes();
+    let now = "2026-12-30T06:00:00Z".to_string();
+    let mk_finding = |id: &str, title: &str| ReviewFinding {
+        id: id.to_string(),
+        severity: ReviewFindingSeverity::P0,
+        category: "CORRECTNESS".to_string(),
+        file: "src/lib.rs".to_string(),
+        line_start: Some(10),
+        line_end: Some(20),
+        title: title.to_string(),
+        evidence: "ev".to_string(),
+        fix_hint: "hint".to_string(),
+        needs_human_decision: true,
+        blocks_auto_remediate_reason: Some("choice A/B".to_string()),
+    };
+
+    repo.create_review_cycle_if_clear(&WorkspaceReviewCycle {
+        cycle_id: "RCY-FDEC-1".into(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: "T-1".into(),
+        source_item_id: "I-1".into(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::Reviewing,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["sensitive".into()],
+        review_base_commits: std::collections::BTreeMap::new(),
+        review_target_commits: std::collections::BTreeMap::new(),
+        dirty_fingerprint_before: None,
+        current_review_item_id: None,
+        current_review_session_key: None,
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 2,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 4,
+        last_verdict: None,
+        last_p0_count: 0,
+        last_p1_count: 0,
+        last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 0,
+        initial_p2_count: 0,
+        round_metrics: vec![],
+        findings: vec![mk_finding("F-01", "first bug")],
+        escalation_reason: None,
+        last_summary: None,
+        supplemental_notes: vec![],
+        finding_decisions: vec![],
+        barrier_released: false,
+        expected_epoch: 1,
+        context_revision: 0,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+
+    // Non-AWAITING_HUMAN rejects upsert/delete with Conflict.
+    let err_reviewing = repo
+        .upsert_review_finding_decision(
+            &ws.workspace_id,
+            "RCY-FDEC-1",
+            "F-01",
+            ReviewFindingDecisionAction::ConfirmFix,
+            "ok".into(),
+            Some(0),
+            Some("idem-1".into()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_reviewing, TaskFlowError::Conflict(_)));
+
+    // Transition to AWAITING_HUMAN (records round_metrics len = 1).
+    repo.mark_review_cycle_awaiting_human_with_summary_from(
+        &ws.workspace_id,
+        "RCY-FDEC-1",
+        &[WorkspaceReviewCycleStatus::Reviewing],
+        "need choice",
+        Some(ReviewVerdict::NeedsFix),
+        1,
+        0,
+        0,
+        vec![
+            mk_finding("F-01", "first bug"),
+            mk_finding("F-02", "second bug"),
+        ],
+        Some("summary"),
+    )
+    .await
+    .unwrap();
+    while rx.try_recv().is_ok() {}
+
+    // Unknown finding_id => NotFound.
+    let nf = repo
+        .upsert_review_finding_decision(
+            &ws.workspace_id,
+            "RCY-FDEC-1",
+            "F-999",
+            ReviewFindingDecisionAction::ConfirmFix,
+            "ok".into(),
+            Some(0),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(nf, TaskFlowError::NotFound(_)));
+
+    // First upsert => revision 1, round = 1, emits SSE notice.
+    let (cyc1, d1) = repo
+        .upsert_review_finding_decision(
+            &ws.workspace_id,
+            "RCY-FDEC-1",
+            "F-01",
+            ReviewFindingDecisionAction::ConfirmFix,
+            "option A".into(),
+            Some(0),
+            Some("idem-f01-a".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d1.revision, 1);
+    assert_eq!(d1.round, 1);
+    assert_eq!(d1.finding_title, "first bug");
+    assert_eq!(cyc1.finding_decisions.len(), 1);
+    let notice = rx.try_recv().expect("expected SSE notice on upsert");
+    assert_eq!(notice.cycle.finding_decisions.len(), 1);
+
+    // Idempotent replay with original expected_revision=0 and same key/payload succeeds without bump.
+    let (_, d1_replay) = repo
+        .upsert_review_finding_decision(
+            &ws.workspace_id,
+            "RCY-FDEC-1",
+            "F-01",
+            ReviewFindingDecisionAction::ConfirmFix,
+            "option A".into(),
+            Some(0),
+            Some("idem-f01-a".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d1_replay, d1);
+
+    // Reusing same idempotency_key with different payload => Conflict.
+    let idem_conflict = repo
+        .upsert_review_finding_decision(
+            &ws.workspace_id,
+            "RCY-FDEC-1",
+            "F-01",
+            ReviewFindingDecisionAction::Dismiss,
+            "changed".into(),
+            Some(0),
+            Some("idem-f01-a".into()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(idem_conflict, TaskFlowError::Conflict(_)));
+
+    // Stale expected_revision => Conflict.
+    let stale = repo
+        .upsert_review_finding_decision(
+            &ws.workspace_id,
+            "RCY-FDEC-1",
+            "F-01",
+            ReviewFindingDecisionAction::Dismiss,
+            "waive".into(),
+            Some(0),
+            Some("idem-f01-b".into()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(stale, TaskFlowError::Conflict(_)));
+
+    // Valid update bumps revision to 2.
+    let (_, d2) = repo
+        .upsert_review_finding_decision(
+            &ws.workspace_id,
+            "RCY-FDEC-1",
+            "F-01",
+            ReviewFindingDecisionAction::Dismiss,
+            "waived reason".into(),
+            Some(1),
+            Some("idem-f01-b".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d2.revision, 2);
+    assert_eq!(d2.action, ReviewFindingDecisionAction::Dismiss);
+
+    // Delete with stale revision => Conflict.
+    let del_stale = repo
+        .delete_review_finding_decision(&ws.workspace_id, "RCY-FDEC-1", "F-01", Some(1))
+        .await
+        .unwrap_err();
+    assert!(matches!(del_stale, TaskFlowError::Conflict(_)));
+
+    // Delete with matching revision succeeds and emits SSE notice; repeat delete is idempotent.
+    while rx.try_recv().is_ok() {}
+    let after_del = repo
+        .delete_review_finding_decision(&ws.workspace_id, "RCY-FDEC-1", "F-01", Some(2))
+        .await
+        .unwrap();
+    assert!(after_del.finding_decisions.is_empty());
+    assert!(rx.try_recv().is_ok(), "expected SSE notice on delete");
+
+    let after_del_repeat = repo
+        .delete_review_finding_decision(&ws.workspace_id, "RCY-FDEC-1", "F-01", None)
+        .await
+        .unwrap();
+    assert!(after_del_repeat.finding_decisions.is_empty());
+
+    // Round scoping: prior-round decision persists separately and new round starts fresh at rev 1.
+    repo.upsert_review_finding_decision(
+        &ws.workspace_id,
+        "RCY-FDEC-1",
+        "F-02",
+        ReviewFindingDecisionAction::Dismiss,
+        "round 1 waive".into(),
+        Some(0),
+        None,
+    )
+    .await
+    .unwrap();
+    repo.transition_review_cycle_status_checked(
+        &ws.workspace_id,
+        "RCY-FDEC-1",
+        &[WorkspaceReviewCycleStatus::AwaitingHuman],
+        ReviewCycleTransitionPatch {
+            next_status: Some(WorkspaceReviewCycleStatus::Reverifying),
+            remediate_round: Some(1),
+            barrier_released: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    repo.mark_review_cycle_awaiting_human_with_summary_from(
+        &ws.workspace_id,
+        "RCY-FDEC-1",
+        &[WorkspaceReviewCycleStatus::Reverifying],
+        "round 2 awaiting",
+        Some(ReviewVerdict::NeedsFix),
+        1,
+        0,
+        0,
+        vec![mk_finding("F-02", "second bug")],
+        Some("summary r2"),
+    )
+    .await
+    .unwrap();
+    let (r2_cyc, r2_dec) = repo
+        .upsert_review_finding_decision(
+            &ws.workspace_id,
+            "RCY-FDEC-1",
+            "F-02",
+            ReviewFindingDecisionAction::ConfirmFix,
+            "fix in round 2".into(),
+            Some(0),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2_dec.round, 2);
+    assert_eq!(r2_dec.revision, 1);
+    assert_eq!(r2_cyc.finding_decisions.len(), 2);
+
+    // Terminal cycle rejects writes with Conflict.
+    repo.cancel_review_cycle_by_user(&ws.workspace_id, "RCY-FDEC-1", Some("skip"))
+        .await
+        .unwrap();
+    let err_term = repo
+        .upsert_review_finding_decision(
+            &ws.workspace_id,
+            "RCY-FDEC-1",
+            "F-02",
+            ReviewFindingDecisionAction::ConfirmFix,
+            "too late".into(),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_term, TaskFlowError::Conflict(_)));
 }
 
 #[tokio::test]
@@ -25233,6 +25575,7 @@ async fn review_cycle_non_blocking_note_notice_does_not_shadow_active_blocking_c
             escalation_reason: None,
             last_summary: None,
             supplemental_notes: vec![],
+            finding_decisions: vec![],
             barrier_released: released,
             expected_epoch: 1,
             context_revision: 1,
@@ -28710,6 +29053,7 @@ async fn v216_review_cycle_preserves_round0_initial_metrics_across_reverify_pass
         escalation_reason: None,
         last_summary: None,
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 0,
@@ -28951,6 +29295,7 @@ async fn review_cycle_populates_round_metrics_duration_ms_from_task_items() {
         escalation_reason: None,
         last_summary: None,
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: 1,
         context_revision: 0,
@@ -30345,6 +30690,7 @@ async fn workspace_pending_transition_hydrates_for_eval_review_queue_and_auto_di
         escalation_reason: None,
         last_summary: None,
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: ws_idle.current_epoch,
         context_revision: ws_idle.context_revision,
@@ -30755,6 +31101,7 @@ async fn rcy_09298b726302_f04_f05_settling_item_and_review_notice_preserve_trans
         escalation_reason: None,
         last_summary: None,
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: ws_idle.current_epoch,
         context_revision: ws_idle.context_revision,

@@ -1351,6 +1351,29 @@ export class TaskFlowApiClient {
     );
   }
 
+  upsertWorkspaceReviewFindingDecision(wsId, cycleId, findingId, payload = {}) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/review-cycles/${encodeURIComponent(cycleId)}/findings/${encodeURIComponent(findingId)}/decision`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  }
+
+  deleteWorkspaceReviewFindingDecision(wsId, cycleId, findingId, expectedRevision = null) {
+    const qs =
+      expectedRevision != null && Number.isFinite(Number(expectedRevision))
+        ? `?expected_revision=${encodeURIComponent(String(Number(expectedRevision)))}`
+        : '';
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/review-cycles/${encodeURIComponent(cycleId)}/findings/${encodeURIComponent(findingId)}/decision${qs}`,
+      {
+        method: 'DELETE',
+      }
+    );
+  }
+
   // ============================================================
   // v2.13 Cross-Workspace Information Sharing
   // ============================================================

@@ -6749,6 +6749,7 @@ async fn rcy_8f73b9539a5c_f01_f02_f03_fencing_review_settlement_and_off_mode() {
         escalation_reason: Some("awaiting human".into()),
         last_summary: Some("needs fix".into()),
         supplemental_notes: vec![],
+        finding_decisions: vec![],
         barrier_released: false,
         expected_epoch: det2.workspace.current_epoch,
         context_revision: det2.workspace.context_revision,

@@ -1044,6 +1044,54 @@ pub struct ReviewFinding {
 
 pub const MAX_REVIEW_SUPPLEMENTAL_NOTES_PER_CYCLE: usize = 32;
 pub const MAX_REVIEW_SUPPLEMENTAL_NOTE_BYTES: usize = 8 * 1024;
+pub const MAX_REVIEW_FINDING_DECISIONS_PER_CYCLE: usize = 64;
+pub const MAX_REVIEW_FINDING_DECISION_OPINION_BYTES: usize = 4 * 1024;
+pub const MAX_REVIEW_FINDING_DECISION_IDEMPOTENCY_KEY_BYTES: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReviewFindingDecisionAction {
+    ConfirmFix,
+    Dismiss,
+}
+
+impl ReviewFindingDecisionAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ConfirmFix => "CONFIRM_FIX",
+            Self::Dismiss => "DISMISS",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "CONFIRM_FIX" => Some(Self::ConfirmFix),
+            "DISMISS" => Some(Self::Dismiss),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewFindingDecision {
+    pub finding_id: String,
+    pub action: ReviewFindingDecisionAction,
+    #[serde(default)]
+    pub opinion: String,
+    #[serde(default)]
+    pub finding_title: String,
+    #[serde(default)]
+    pub round: u8,
+    pub decided_at: String,
+    #[serde(default = "default_review_finding_decision_revision")]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+fn default_review_finding_decision_revision() -> u64 {
+    1
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewSupplementalNote {
@@ -1134,6 +1182,8 @@ pub struct WorkspaceReviewCycle {
     pub last_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supplemental_notes: Vec<ReviewSupplementalNote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finding_decisions: Vec<ReviewFindingDecision>,
     #[serde(default)]
     pub barrier_released: bool,
     #[serde(default = "default_expected_epoch")]
@@ -3483,6 +3533,52 @@ mod tests {
         assert!(note_json.get("attachments").is_none());
         let note_rt: ReviewSupplementalNote = serde_json::from_value(note_json).unwrap();
         assert_eq!(note_rt, note);
+
+        let dec = ReviewFindingDecision {
+            finding_id: "F-01".to_string(),
+            action: ReviewFindingDecisionAction::ConfirmFix,
+            opinion: "follow option A".to_string(),
+            finding_title: "lock ordering bug".to_string(),
+            round: 1,
+            decided_at: "2026-12-30T06:00:00Z".to_string(),
+            revision: 2,
+            idempotency_key: Some("idem-f01".to_string()),
+        };
+        let dec_json = serde_json::to_value(&dec).unwrap();
+        assert_eq!(dec_json["action"], "CONFIRM_FIX");
+        let dec_rt: ReviewFindingDecision = serde_json::from_value(dec_json).unwrap();
+        assert_eq!(dec_rt, dec);
+        assert_eq!(
+            ReviewFindingDecisionAction::parse("dismiss"),
+            Some(ReviewFindingDecisionAction::Dismiss)
+        );
+        assert_eq!(ReviewFindingDecisionAction::parse("defer"), None);
+        // Legacy JSON missing optional fields must deserialize with defaults.
+        let legacy_dec: ReviewFindingDecision = serde_json::from_value(serde_json::json!({
+            "finding_id": "F-02",
+            "action": "DISMISS",
+            "decided_at": "2026-12-30T06:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(legacy_dec.revision, 1);
+        assert_eq!(legacy_dec.opinion, "");
+        assert_eq!(legacy_dec.round, 0);
+        assert!(legacy_dec.idempotency_key.is_none());
+
+        let legacy_cycle: WorkspaceReviewCycle = serde_json::from_value(serde_json::json!({
+            "cycle_id": "RCY-LEGACY",
+            "workspace_id": "WS-1",
+            "source_kind": "CONSOLE_MULTITURN",
+            "source_task_id": "T-1",
+            "source_item_id": "I-1",
+            "source_session_key": "main",
+            "status": "AWAITING_HUMAN",
+            "trigger_tier": "TIER1",
+            "created_at": "2026-12-30T06:00:00Z",
+            "updated_at": "2026-12-30T06:00:00Z"
+        }))
+        .unwrap();
+        assert!(legacy_cycle.finding_decisions.is_empty());
     }
 
     #[test]
