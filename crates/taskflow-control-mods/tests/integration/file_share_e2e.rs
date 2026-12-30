@@ -16,8 +16,9 @@ use taskflow_control_mods::{
 use taskflow_proto::{
     CreateWorkspaceFileShareResponse, CreateWorkspaceRequest, GitRepoSource,
     InteractionTimeoutPolicy, ListWorkspaceFileSharesResponse, NodeAdminStatus, NodeHealthStatus,
-    ProcessDataStoreConfig, TaskPriority, WorkerNodeView, Workspace, WorkspaceFileContentResponse,
-    WorkspaceFileScope, WorkspaceFileShareSummary, WorkspaceRetentionPolicy,
+    ProcessDataStoreConfig, TaskPriority, WorkerNodeView, Workspace, WorkspaceDetailResponse,
+    WorkspaceFileContentResponse, WorkspaceFileScope, WorkspaceFileShareSummary,
+    WorkspaceRetentionPolicy, WorkspaceStatus,
 };
 use taskflow_storage::{StorageFactory, TaskFlowRepo};
 use tempfile::TempDir;
@@ -444,6 +445,48 @@ async fn e2e_single_file_temporary_share_raw_delivery_security_and_lifecycle() {
         .await
         .unwrap();
 
+    let data_file_path = agent_ws_root
+        .join(".workdata")
+        .join(&ws_a.work_dir)
+        .join("alpha/sub/data.txt");
+
+    // Wait for initial create-time migration (ws_a -> node-share-1) to settle before mutating files.
+    let mut ready = false;
+    let mut last_status = None;
+    let mut last_activating = None;
+    let mut last_active_data_dir = None;
+    for _ in 0..120 {
+        let resp = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}",
+                ws_a.workspace_id
+            ))
+            .bearer_auth(admin)
+            .send()
+            .await
+            .unwrap();
+        if resp.status().is_success() {
+            let detail: WorkspaceDetailResponse = resp.json().await.unwrap();
+            last_status = Some(detail.workspace.status);
+            last_activating = Some(detail.workspace.activating);
+            last_active_data_dir = detail.workspace.active_data_dir.clone();
+            if detail.workspace.status == WorkspaceStatus::Idle
+                && !detail.workspace.activating
+                && data_file_path.exists()
+            {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        ready,
+        "ws_a did not finish initial migration in time: status={last_status:?}, activating={last_activating:?}, active_data_dir={last_active_data_dir:?}, data_file_exists={}, path={}",
+        data_file_path.exists(),
+        data_file_path.display()
+    );
+
     let raw_md = "# Raw Share\n\nDirect content only.";
     let raw_html =
         "<!doctype html><html><body><script>alert('xss')</script><h1>Hi</h1></body></html>";
@@ -478,7 +521,7 @@ async fn e2e_single_file_temporary_share_raw_delivery_security_and_lifecycle() {
         "batch seed failed: {batch_status}: {batch_text}"
     );
 
-    // Wait briefly until agent directory syncs files & data repos.
+    // Wait until agent directory syncs the committed workspace files.
     let ws_a_dir = agent_ws_root.join("workspaces").join(&ws_a.work_dir);
     for _ in 0..40 {
         if ws_a_dir.join("docs/guide.md").exists() {
@@ -486,6 +529,11 @@ async fn e2e_single_file_temporary_share_raw_delivery_security_and_lifecycle() {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    assert!(
+        ws_a_dir.join("docs/guide.md").exists(),
+        "expected synced workspace file at {}",
+        ws_a_dir.join("docs/guide.md").display()
+    );
     std::fs::create_dir_all(ws_a_dir.join("assets")).unwrap();
     std::fs::write(ws_a_dir.join("assets/pixel.png"), &png_bytes).unwrap();
     // Overwrite live copy of docs/guide.md without committing to verify live-first auto mode.
@@ -495,26 +543,6 @@ async fn e2e_single_file_temporary_share_raw_delivery_security_and_lifecycle() {
     )
     .unwrap();
     assert!(!png_b64.is_empty());
-
-    // Wait for data repo clone on node (if auto-checkout triggers on demand or create).
-    let data_file_path = agent_ws_root
-        .join(".workdata")
-        .join(&ws_a.work_dir)
-        .join("alpha/sub/data.txt");
-    for _ in 0..30 {
-        if data_file_path.exists() {
-            break;
-        }
-        let _ = client
-            .get(format!(
-                "{ctrl_url}/api/v1/workspaces/{}/files/tree?scope=data",
-                ws_a.workspace_id
-            ))
-            .bearer_auth(admin)
-            .send()
-            .await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
 
     // 1. Admin auth required on management endpoints.
     assert_eq!(
@@ -883,30 +911,33 @@ async fn e2e_single_file_temporary_share_raw_delivery_security_and_lifecycle() {
         "attachment; filename=\"guide.md\""
     );
 
-    // 7. Data multi-repo live share (if data clone completed on node).
-    if data_file_path.exists() {
-        let data_share: CreateWorkspaceFileShareResponse = client
-            .post(format!(
-                "{ctrl_url}/api/v1/workspaces/{}/files/shares",
-                ws_a.workspace_id
-            ))
-            .bearer_auth(admin)
-            .json(&json!({
-                "path": "sub/data.txt",
-                "scope": "data",
-                "repo_id": "alpha"
-            }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(data_share.share.scope, WorkspaceFileScope::Data);
-        let data_resp = client.get(&data_share.share_url).send().await.unwrap();
-        assert_eq!(data_resp.status(), reqwest::StatusCode::OK);
-        assert_eq!(data_resp.text().await.unwrap(), "data-repo-raw-v1");
-    }
+    // 7. Data multi-repo live share (must execute deterministically).
+    assert!(
+        data_file_path.exists(),
+        "expected multi-repo data file at {} before testing scope=data share",
+        data_file_path.display()
+    );
+    let data_share: CreateWorkspaceFileShareResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/shares",
+            ws_a.workspace_id
+        ))
+        .bearer_auth(admin)
+        .json(&json!({
+            "path": "sub/data.txt",
+            "scope": "data",
+            "repo_id": "alpha"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(data_share.share.scope, WorkspaceFileScope::Data);
+    let data_resp = client.get(&data_share.share_url).send().await.unwrap();
+    assert_eq!(data_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(data_resp.text().await.unwrap(), "data-repo-raw-v1");
 
     // 8. Invalid, revoked, expired tokens.
     assert_eq!(

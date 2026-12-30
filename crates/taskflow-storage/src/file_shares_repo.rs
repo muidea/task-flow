@@ -328,8 +328,8 @@ impl TaskFlowRepo {
         let res = sqlx::query(
             r#"
             DELETE FROM workspace_file_shares
-            WHERE (revoked_at IS NOT NULL AND revoked_at < ?)
-               OR expires_at < ?
+            WHERE (revoked_at IS NOT NULL AND revoked_at <= ?)
+               OR expires_at <= ?
             "#,
         )
         .bind(&cutoff)
@@ -511,7 +511,33 @@ mod tests {
             1
         );
 
-        // Sweep deletes old revoked/expired shares only when past retention.
+        // Sweep deletes old revoked/expired shares only when past retention (inclusive <= cutoff).
+        assert_eq!(
+            repo.sweep_expired_or_revoked_file_shares(3600)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            repo.sweep_expired_or_revoked_file_shares(0).await.unwrap(),
+            1
+        );
+
+        // Same-millisecond / immediate expiry cutoff is also swept when retention_secs = 0.
+        let (expiring_summary, _) = repo
+            .create_workspace_file_share(CreateWorkspaceFileShareInput {
+                workspace_id: "WS-SHARE-A".into(),
+                scope: WorkspaceFileScope::Workspace,
+                repo_id: None,
+                file_path: "docs/expiring.md".into(),
+                source_mode: "auto".into(),
+                ttl_secs: 3600,
+            })
+            .await
+            .unwrap();
+        repo.set_file_share_expires_at_for_test(&expiring_summary.share_id, Utc::now())
+            .await
+            .unwrap();
         assert_eq!(
             repo.sweep_expired_or_revoked_file_shares(3600)
                 .await
