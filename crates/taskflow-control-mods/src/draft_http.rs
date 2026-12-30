@@ -2020,6 +2020,31 @@ fn apply_workspace_acp_defaults_to_driver_cfg(
     }
 }
 
+const DRAFT_ACP_DISPATCH_CLOSURE_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn wait_post_turn_closure_and_refresh_workspace_for_acp_draft(
+    lease: &taskflow_storage::TaskFlowRepo,
+    ws: taskflow_proto::Workspace,
+    wait_timeout: Duration,
+    action_label: &str,
+) -> Result<taskflow_proto::Workspace, AppHttpError> {
+    if !lease.is_workspace_post_turn_closure_in_flight(&ws.workspace_id) {
+        return Ok(ws);
+    }
+    let _ = lease
+        .wait_workspace_post_turn_closure_clear(&ws.workspace_id, wait_timeout)
+        .await;
+    let refreshed = lease.get_workspace(&ws.workspace_id).await?;
+    if refreshed.status == WorkspaceStatus::Migrating {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{}' is currently migrating; {action_label} rejected",
+            refreshed.workspace_id
+        ))
+        .into());
+    }
+    Ok(refreshed)
+}
+
 async fn dispatch_draft_inner(
     s: &HttpState,
     draft_id: &str,
@@ -2080,13 +2105,22 @@ async fn dispatch_draft_inner(
             TaskFlowError::InvalidRequest("workspace_id is required for dispatch".into()).into(),
         );
     }
-    let ws = lease.get_workspace(ws_id).await?;
+    let mut ws = lease.get_workspace(ws_id).await?;
     if ws.status == WorkspaceStatus::Migrating {
         return Err(TaskFlowError::Conflict(format!(
             "workspace '{}' is currently migrating; dispatch rejected",
             ws.workspace_id
         ))
         .into());
+    }
+    if req.mode == DraftDispatchMode::AcpTurn {
+        ws = wait_post_turn_closure_and_refresh_workspace_for_acp_draft(
+            &lease,
+            ws,
+            DRAFT_ACP_DISPATCH_CLOSURE_WAIT_TIMEOUT,
+            "dispatch",
+        )
+        .await?;
     }
 
     // Validate optional `existing_task_id` BEFORE performing any Git commit or file handover.
@@ -2746,13 +2780,22 @@ async fn reroute_draft(
             TaskFlowError::InvalidRequest("target_workspace_id cannot be empty".into()).into(),
         );
     }
-    let target_ws = lease.get_workspace(&target_ws_id).await?;
+    let mut target_ws = lease.get_workspace(&target_ws_id).await?;
     if target_ws.status == WorkspaceStatus::Migrating {
         return Err(TaskFlowError::Conflict(format!(
             "target workspace '{}' is currently migrating; reroute rejected",
             target_ws.workspace_id
         ))
         .into());
+    }
+    if req.mode == DraftDispatchMode::AcpTurn {
+        target_ws = wait_post_turn_closure_and_refresh_workspace_for_acp_draft(
+            &lease,
+            target_ws,
+            DRAFT_ACP_DISPATCH_CLOSURE_WAIT_TIMEOUT,
+            "reroute",
+        )
+        .await?;
     }
     if req.mode == DraftDispatchMode::WorkTask
         && let Some(existing_tid) = req
@@ -5126,5 +5169,96 @@ mod tests {
         );
         assert_eq!(lines[2], "标题：第一行标题 第二行标题 尾巴");
         assert_eq!(lines[3], "整理摘要：摘要内容");
+    }
+
+    #[tokio::test]
+    async fn wait_post_turn_closure_for_acp_draft_wakes_on_release_and_respects_timeout() {
+        let repo = taskflow_storage::TaskFlowRepo::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let (ws, _) = repo
+            .create_workspace(
+                taskflow_proto::CreateWorkspaceRequest {
+                    workspace_id: None,
+                    name: "Draft Closure Wait Test".into(),
+                    owner_group: "dev".into(),
+                    common_goal: "verify ACP_TURN draft closure wait".into(),
+                    retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "main".into(),
+                    },
+                    default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 256,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    governance_bindings: vec![],
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Idle workspace returns immediately.
+        let t0 = tokio::time::Instant::now();
+        let idle_ws = wait_post_turn_closure_and_refresh_workspace_for_acp_draft(
+            &repo,
+            ws.clone(),
+            Duration::from_secs(5),
+            "dispatch",
+        )
+        .await
+        .map_err(|e| e.0)
+        .unwrap();
+        assert_eq!(idle_ws.workspace_id, ws.workspace_id);
+        assert!(t0.elapsed() < Duration::from_millis(100));
+
+        // Held closure guard released after 80ms wakes waiter cleanly.
+        let guard = repo.acquire_post_commit_closure_gate(&ws.workspace_id);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            drop(guard);
+        });
+        let t1 = tokio::time::Instant::now();
+        let _ = wait_post_turn_closure_and_refresh_workspace_for_acp_draft(
+            &repo,
+            ws.clone(),
+            Duration::from_secs(5),
+            "dispatch",
+        )
+        .await
+        .map_err(|e| e.0)
+        .unwrap();
+        assert!(!repo.is_workspace_post_turn_closure_in_flight(&ws.workspace_id));
+        assert!(t1.elapsed() < Duration::from_secs(2));
+
+        // Stuck closure guard honors timeout promptly while staying in-flight (fail-closed).
+        let _held = repo.acquire_post_commit_closure_gate(&ws.workspace_id);
+        let t2 = tokio::time::Instant::now();
+        let _ = wait_post_turn_closure_and_refresh_workspace_for_acp_draft(
+            &repo,
+            ws.clone(),
+            Duration::from_millis(60),
+            "reroute",
+        )
+        .await
+        .map_err(|e| e.0)
+        .unwrap();
+        assert!(t2.elapsed() < Duration::from_secs(1));
+        assert!(repo.is_workspace_post_turn_closure_in_flight(&ws.workspace_id));
     }
 }

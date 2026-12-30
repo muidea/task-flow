@@ -4815,7 +4815,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json()
         .await
         .unwrap();
-    let _: DispatchDraftResponse = client
+    let disp_acp_resp = client
         .post(format!(
             "{ctrl_url}/api/v1/drafts/{}/dispatch",
             draft_acp.draft_id
@@ -4833,12 +4833,14 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         })
         .send()
         .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    let disp_acp_status = disp_acp_resp.status();
+    let disp_acp_body = disp_acp_resp.text().await.unwrap();
+    assert!(
+        disp_acp_status.is_success(),
+        "expected ACP_TURN draft dispatch success, got {disp_acp_status}: {disp_acp_body}"
+    );
+    let _: DispatchDraftResponse = serde_json::from_str(&disp_acp_body).unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         let d_cur: DraftEntry = client
