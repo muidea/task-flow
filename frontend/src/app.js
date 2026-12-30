@@ -554,6 +554,7 @@ const state = {
   wsDetailCtx: null,
   feFileShare: {
     open: false,
+    origin: 'explorer',
     wsId: null,
     scope: 'workspace',
     repoId: '',
@@ -1120,6 +1121,16 @@ function closeModal(id) {
     (state.feFileShare?.creating ||
       state.feFileShare?.revokingAll ||
       (state.feFileShare?.revokingIds?.size || 0) > 0)
+  ) {
+    return;
+  }
+  if (
+    id === 'ws-file-preview-modal' &&
+    state.feFileShare?.open &&
+    state.feFileShare.origin === 'preview' &&
+    (state.feFileShare.creating ||
+      state.feFileShare.revokingAll ||
+      (state.feFileShare.revokingIds?.size || 0) > 0)
   ) {
     return;
   }
@@ -34219,6 +34230,7 @@ function resetFeFileShareModalState() {
   if (!fs) return;
   fs.reqSeq = (fs.reqSeq || 0) + 1;
   fs.open = false;
+  fs.origin = 'explorer';
   fs.wsId = null;
   fs.scope = 'workspace';
   fs.repoId = '';
@@ -34255,7 +34267,11 @@ function renderFeFileShareModal() {
         : fs.scope === 'tmp'
           ? '临时目录'
           : '工作目录';
-    subEl.textContent = fs.path ? `${scopeLabel} · ${fs.path}` : '--';
+    const subText = fs.path
+      ? `${fs.wsId ? `${fs.wsId} · ` : ''}${scopeLabel} · ${fs.path}`
+      : '--';
+    subEl.textContent = subText;
+    subEl.title = fs.path ? subText : '';
   }
   const bannerEl = document.getElementById('fe-share-status-banner');
   if (bannerEl) {
@@ -34419,20 +34435,51 @@ async function createAndDisplayFileShare({ autoCopy = true } = {}) {
   }
 }
 
-async function openWorkspaceFileShareModal(filePath) {
-  const cleanPath = String(filePath || '').trim();
-  if (!feState.wsId || !cleanPath) return;
-  if (feIsBlockedSharePath(feState.scope, cleanPath)) {
+async function openWorkspaceFileShareModal(filePath, opts = {}) {
+  const prevFs = state.feFileShare;
+  if (
+    prevFs?.open &&
+    (prevFs.creating || prevFs.revokingAll || (prevFs.revokingIds?.size || 0) > 0)
+  ) {
+    return;
+  }
+  const hasOpts = Boolean(opts && typeof opts === 'object');
+  const targetWsId = hasOpts && 'wsId' in opts ? opts.wsId : feState.wsId;
+  const rawScope = hasOpts && 'scope' in opts && opts.scope != null ? opts.scope : feState.scope;
+  const targetScope = rawScope === 'data' ? 'data' : rawScope === 'tmp' ? 'tmp' : 'workspace';
+  const rawRepoId =
+    targetScope === 'data'
+      ? hasOpts && 'repoId' in opts
+        ? opts.repoId
+        : feEffectiveRepoId(targetScope)
+      : '';
+  const cleanRepoId = String(rawRepoId || '').trim();
+  const targetRepoId =
+    targetScope === 'data' && cleanRepoId && cleanRepoId.toUpperCase() !== 'ALL' ? cleanRepoId : '';
+  let targetSource;
+  if (targetScope === 'data' || targetScope === 'tmp') {
+    targetSource = 'live';
+  } else if (hasOpts && 'source' in opts && opts.source != null) {
+    const s = String(opts.source).trim().toLowerCase();
+    targetSource = s === 'git' ? 'git' : s === 'live' ? 'live' : 'auto';
+  } else {
+    targetSource = feEffectiveShareSource();
+  }
+  const targetOrigin = hasOpts && opts.origin === 'preview' ? 'preview' : 'explorer';
+  const cleanPath = String(filePath || '').trim().replace(/^\/+|\/+$/g, '');
+  if (!targetWsId || !cleanPath) return;
+  if (feIsBlockedSharePath(targetScope, cleanPath)) {
     toast('运行态配置或密钥文件禁止创建临时分享链接', true);
     return;
   }
   resetFeFileShareModalState();
   const fs = state.feFileShare;
   fs.open = true;
-  fs.wsId = feState.wsId;
-  fs.scope = feState.scope;
-  fs.repoId = feState.scope === 'data' ? feEffectiveRepoId(feState.scope) : '';
-  fs.source = feEffectiveShareSource();
+  fs.origin = targetOrigin;
+  fs.wsId = targetWsId;
+  fs.scope = targetScope;
+  fs.repoId = targetRepoId;
+  fs.source = targetSource;
   fs.path = cleanPath;
   fs.ttlSecs = 86400;
   openModal('fe-file-share-modal');
@@ -37077,6 +37124,27 @@ document.addEventListener('click', async e => {
     await revokeAllFileShares();
     return;
   }
+  const qfpShareBtn = e.target.closest?.('#qfp-share-btn');
+  if (qfpShareBtn) {
+    if (
+      qfpState.open &&
+      qfpState.wsId &&
+      qfpState.path &&
+      !qfpState.loading &&
+      !qfpState.error &&
+      qfpState.contentData &&
+      !feIsBlockedSharePath(qfpState.scope, qfpState.path)
+    ) {
+      await openWorkspaceFileShareModal(qfpState.path, {
+        wsId: qfpState.wsId,
+        scope: qfpState.scope,
+        repoId: qfpState.repoId || '',
+        source: qfpEffectiveShareSource(),
+        origin: 'preview',
+      });
+    }
+    return;
+  }
   const gitPopEl = document.getElementById('wc-git-popover');
   const toggleGitPopoverBtn = e.target.closest?.('[data-wc-git-popover-toggle]');
   if (toggleGitPopoverBtn) {
@@ -37767,6 +37835,7 @@ document.addEventListener('keydown', e => {
     { id: 'fed-asset-sync-modal', fn: () => closeModal('fed-asset-sync-modal') },
     { id: 'fed-token-modal', fn: () => closeModal('fed-token-modal') },
     { id: 'fed-member-modal', fn: () => closeModal('fed-member-modal') },
+    { id: 'fe-file-share-modal', fn: () => closeModal('fe-file-share-modal') },
     { id: 'draft-cleanup-modal', fn: () => closeModal('draft-cleanup-modal') },
     { id: 'draft-followup-modal', fn: () => closeModal('draft-followup-modal') },
     { id: 'draft-complete-modal', fn: () => closeModal('draft-complete-modal') },
@@ -37801,7 +37870,6 @@ document.addEventListener('keydown', e => {
     { id: 'quick-capture-modal', fn: () => closeModal('quick-capture-modal') },
     { id: 'ws-resource-bind-modal', fn: () => closeModal('ws-resource-bind-modal') },
     { id: 'resource-refs-drawer', fn: closeResourceRefsDrawer },
-    { id: 'fe-file-share-modal', fn: () => closeModal('fe-file-share-modal') },
     { id: 'fe-conflict-modal', fn: () => closeModal('fe-conflict-modal') },
     { isOpen: () => Boolean(state.openRowMenuWsId), fn: closeWsRowMenu },
     { id: 'draft-webhook-drawer', fn: () => closeModal('draft-webhook-drawer') },
@@ -40801,6 +40869,7 @@ const qfpState = {
   open: false,
   wsId: null,
   scope: 'workspace',
+  repoId: '',
   path: '',
   requestedSource: 'auto',
   largeMode: 'head',
@@ -40870,8 +40939,13 @@ function qfpRevokeUrls() {
 }
 
 function closeQuickFilePreview() {
+  if (state.feFileShare?.open && state.feFileShare.origin === 'preview') {
+    resetFeFileShareModalState();
+    closeModal('fe-file-share-modal');
+  }
   qfpState.open = false;
   qfpState.fullscreen = false;
+  qfpState.repoId = '';
   qfpState.seq++;
   qfpSyncAutoRefreshTimer();
   qfpRevokeUrls();
@@ -40881,6 +40955,11 @@ function closeQuickFilePreview() {
   qfpState.mediaNaturalSize = null;
   qfpState._lastMediaSig = '';
   qfpState._lastRenderSig = '';
+  const shareBtn = document.getElementById('qfp-share-btn');
+  if (shareBtn) {
+    shareBtn.classList.add('hidden');
+    shareBtn.disabled = true;
+  }
   document.getElementById('ws-file-preview-modal')?.classList.remove('qfp-fullscreen-backdrop');
   document.getElementById('qfp-dialog')?.classList.remove('qfp-fullscreen');
   syncFullscreenBodyLock();
@@ -40891,6 +40970,13 @@ function closeQuickFilePreview() {
 function qfpEffectiveSource() {
   if (qfpState.scope === 'data' || qfpState.scope === 'tmp') return 'live';
   return qfpState.requestedSource || 'auto';
+}
+
+function qfpEffectiveShareSource() {
+  if (qfpState.scope === 'data' || qfpState.scope === 'tmp') return 'live';
+  if (qfpState.requestedSource === 'git') return 'git';
+  if (qfpState.requestedSource === 'live') return 'live';
+  return 'auto';
 }
 
 function renderQuickFilePreview() {
@@ -40935,6 +41021,20 @@ function renderQuickFilePreview() {
       qfpEffectiveSource() !== 'git' &&
       fData?.source !== 'CONTROL_GIT_SNAPSHOT';
     qfpDiffBtn.classList.toggle('hidden', !canDiff);
+  }
+  const qfpShareBtn = document.getElementById('qfp-share-btn');
+  if (qfpShareBtn) {
+    const canShare = Boolean(
+      qfpState.open &&
+        qfpState.wsId &&
+        qfpState.path &&
+        !qfpState.loading &&
+        !qfpState.error &&
+        fData &&
+        !feIsBlockedSharePath(qfpState.scope, qfpState.path)
+    );
+    qfpShareBtn.classList.toggle('hidden', !canShare);
+    qfpShareBtn.disabled = !canShare;
   }
   syncQuickFilePreviewSub();
 
@@ -41195,6 +41295,10 @@ async function loadQuickFilePreview({ silent = false } = {}) {
 async function openQuickFilePreview(wsId, { path, scope = 'workspace', source = 'auto', repoId = '' } = {}) {
   const cleanPath = String(path || '').replace(/^\/+|\/+$/g, '');
   if (!wsId || !cleanPath) return;
+  if (state.feFileShare?.open && state.feFileShare.origin === 'preview') {
+    resetFeFileShareModalState();
+    closeModal('fe-file-share-modal');
+  }
   qfpRevokeUrls();
   qfpState.open = true;
   qfpState.wsId = wsId;

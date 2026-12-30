@@ -107,7 +107,8 @@ function createHarness() {
       querySelectorAll() {
         return [];
       },
-      closest() {
+      closest(sel) {
+        if (sel === '#qfp-share-btn' && this.id === 'qfp-share-btn') return this;
         return null;
       },
       classList: null,
@@ -157,14 +158,28 @@ function createHarness() {
     'fe-share-list',
     'md-preview-modal',
     'ws-file-preview-modal',
+    'qfp-dialog',
+    'qfp-kind-badge',
+    'qfp-title',
+    'qfp-sub',
+    'qfp-autorefresh-chk',
+    'qfp-refresh-btn',
+    'qfp-open-diff-btn',
+    'qfp-open-explorer-btn',
+    'qfp-share-btn',
+    'qfp-download-btn',
+    'qfp-fullscreen-btn',
+    'qfp-body',
     'ws-git-diff-modal',
+    'fed-member-modal',
+    'draft-cleanup-modal',
     'confirm-modal',
     'ws-detail-backdrop',
     'context-drawer-backdrop',
     'host-drawer-backdrop',
     'update-jobs-drawer-backdrop',
     'tab-workspace-files',
-  ].forEach(id => ensureEl(id, 'div', id.includes('modal') ? 'hidden' : ''));
+  ].forEach(id => ensureEl(id, 'div', id.includes('modal') || id === 'qfp-share-btn' ? 'hidden' : ''));
   for (const m of indexHtmlRaw.matchAll(/\bid="(fe-[a-z0-9-]+)"/gi)) {
     const id = m[1];
     ensureEl(id, id.includes('select') ? 'select' : 'div', id.includes('modal') ? 'hidden' : '');
@@ -226,7 +241,10 @@ function createHarness() {
     history: { replaceState() {} },
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-    URL,
+    URL: Object.assign(URL, {
+      createObjectURL: () => 'blob:mock-preview',
+      revokeObjectURL: () => {},
+    }),
     URLSearchParams,
     Blob,
     Event: class { constructor(type) { this.type = type; } },
@@ -260,7 +278,7 @@ function createHarness() {
       .replace(/\bexport\s+(?=(?:async\s+)?(?:function|class|const|let|var)\b)/g, '');
   vm.runInContext(
     `${stripModules(apiCodeRaw)}\n${stripModules(draftsCodeRaw)}\n${stripModules(appCodeRaw)}\n` +
-      `globalThis.__hooks = { TaskFlowApiClient, state, feState, api, openModal, closeModal, renderWorkspaceFilesView, teardownWorkspaceFilesView, openWorkspaceFileShareModal, createAndDisplayFileShare, revokeSingleFileShare, revokeAllFileShares, feIsBlockedSharePath, resolveFileShareFullUrl, resetFeFileShareModalState, renderFeFileShareModal };`,
+      `globalThis.__hooks = { TaskFlowApiClient, state, feState, qfpState, api, openModal, closeModal, renderWorkspaceFilesView, teardownWorkspaceFilesView, openWorkspaceFileShareModal, createAndDisplayFileShare, revokeSingleFileShare, revokeAllFileShares, feIsBlockedSharePath, resolveFileShareFullUrl, resetFeFileShareModalState, renderFeFileShareModal, openQuickFilePreview, renderQuickFilePreview, closeQuickFilePreview, qfpEffectiveShareSource };`,
     ctx
   );
 
@@ -271,7 +289,13 @@ function createHarness() {
     }
   }
 
-  return { hooks: sandbox.__hooks, domById, copiedTexts, dispatchDocEvent, sandbox };
+  function dispatchDocClick(target) {
+    const list = docListeners.get('click') || [];
+    const ev = { type: 'click', target, preventDefault() {}, stopPropagation() {} };
+    return Promise.all(list.map(fn => fn(ev)));
+  }
+
+  return { hooks: sandbox.__hooks, domById, copiedTexts, dispatchDocEvent, dispatchDocClick, sandbox };
 }
 
 test('file share modal HTML anchors, initial hidden state, CSP zero-inline, and dismissLayers order', () => {
@@ -282,6 +306,25 @@ test('file share modal HTML anchors, initial hidden state, CSP zero-inline, and 
   const classes = classMatch[1].split(/\s+/);
   assert.ok(classes.includes('hidden'), '#fe-file-share-modal must start hidden');
   assert.equal(classes.includes('flex'), false, '#fe-file-share-modal must not start with flex');
+  assert.ok(classes.includes('z-[57]'), '#fe-file-share-modal must use z-[57] above #ws-file-preview-modal');
+
+  const qfpModalMatch = indexHtmlRaw.match(/<div\s+id="ws-file-preview-modal"[^>]*>/);
+  assert.ok(qfpModalMatch, 'index.html must contain #ws-file-preview-modal');
+  const shareZ = Number((classMatch[1].match(/z-\[(\d+)\]/) || [])[1] || 0);
+  const qfpZ = Number((qfpModalMatch[0].match(/z-\[(\d+)\]/) || [])[1] || 0);
+  assert.equal(qfpZ, 56, '#ws-file-preview-modal must use z-[56]');
+  assert.ok(shareZ > qfpZ, `share modal z-index (${shareZ}) must exceed preview modal (${qfpZ})`);
+
+  const qfpStart = indexHtmlRaw.indexOf('id="ws-file-preview-modal"');
+  const qfpEnd = indexHtmlRaw.indexOf('id="ws-git-diff-modal"', qfpStart);
+  assert.ok(qfpStart > 0 && qfpEnd > qfpStart);
+  const qfpSection = indexHtmlRaw.slice(qfpStart, qfpEnd);
+  const qfpShareBtnMatch = qfpSection.match(/<button[^>]*id="qfp-share-btn"[^>]*>/);
+  assert.ok(qfpShareBtnMatch, '#ws-file-preview-modal must contain #qfp-share-btn');
+  assert.ok(
+    qfpShareBtnMatch[0].includes('hidden'),
+    '#qfp-share-btn must start hidden'
+  );
 
   for (const id of [
     'fe-share-file-sub',
@@ -315,12 +358,20 @@ test('file share modal HTML anchors, initial hidden state, CSP zero-inline, and 
   const dlStart = appCodeRaw.indexOf('const dismissLayers = [');
   const dlEnd = appCodeRaw.indexOf('];', dlStart);
   const dlBlock = appCodeRaw.slice(dlStart, dlEnd);
-  const idxBind = dlBlock.indexOf("id: 'resource-refs-drawer'");
+  const idxFedMember = dlBlock.indexOf("id: 'fed-member-modal'");
   const idxShare = dlBlock.indexOf("id: 'fe-file-share-modal'");
+  const idxCleanup = dlBlock.indexOf("id: 'draft-cleanup-modal'");
+  const idxPreview = dlBlock.indexOf("id: 'ws-file-preview-modal'");
+  const idxBind = dlBlock.indexOf("id: 'resource-refs-drawer'");
   const idxConflict = dlBlock.indexOf("id: 'fe-conflict-modal'");
   assert.ok(
-    idxBind > 0 && idxShare > idxBind && idxConflict > idxShare,
-    `dismissLayers order invalid: bind=${idxBind}, share=${idxShare}, conflict=${idxConflict}`
+    idxFedMember > 0 &&
+      idxShare > idxFedMember &&
+      idxCleanup > idxShare &&
+      idxPreview > idxCleanup &&
+      idxBind > 0 &&
+      idxConflict > idxBind,
+    `dismissLayers order invalid: fed=${idxFedMember}, share=${idxShare}, cleanup=${idxCleanup}, preview=${idxPreview}, bind=${idxBind}, conflict=${idxConflict}`
   );
 });
 
@@ -566,4 +617,259 @@ test('one-click share modal creates, copies, lists, revokes, resets scrollTop, g
   state.feFileShare.open = true;
   dispatchDocEvent({ type: 'keydown', key: 'Escape' });
   assert.equal(domById.get('fe-file-share-modal').classList.contains('hidden'), true);
+});
+
+test('quick file preview share isolates workspace/scope/repo/source, respects busy lock & Escape order, and cleans up', async () => {
+  const { hooks, domById, copiedTexts, dispatchDocEvent, dispatchDocClick } = createHarness();
+  const { state, feState, qfpState, api } = hooks;
+
+  // Simulate stale File Explorer pointing at another workspace while closed.
+  feState.open = false;
+  feState.wsId = 'WS-OTHER';
+  feState.scope = 'data';
+  feState.selectedRepoId = 'repo-stale';
+  feState.requestedSource = 'live';
+
+  const createCalls = [];
+  let holdSlowCreate = false;
+  let resolveSlowCreate = null;
+  let shareSeq = 0;
+
+  api.getWorkspaceFileContent = async (wsId, filePath, opts = {}) => ({
+    path: filePath,
+    workspace_id: wsId,
+    scope: opts.scope || 'workspace',
+    size_bytes: 128,
+    mime_type: filePath.endsWith('.md') ? 'text/markdown; charset=utf-8' : 'text/plain; charset=utf-8',
+    is_binary: false,
+    truncated: false,
+    content: `# ${filePath}`,
+    mtime: '2026-12-30T10:00:00Z',
+  });
+  api.fetchWorkspaceFileBlob = async () => ({
+    blob: new Blob(['png-bytes'], { type: 'image/png' }),
+    contentType: 'image/png',
+  });
+  api.createWorkspaceFileShare = async (wsId, payload) => {
+    createCalls.push({ wsId, payload });
+    if (holdSlowCreate) {
+      return new Promise(resolve => {
+        resolveSlowCreate = resolve;
+      });
+    }
+    const id = `FSH-QFP-${++shareSeq}`;
+    return {
+      share: {
+        share_id: id,
+        workspace_id: wsId,
+        scope: payload.scope,
+        repo_id: payload.repoId || null,
+        path: payload.path,
+        source: payload.source,
+        created_at: '2026-12-30T10:00:00Z',
+        expires_at: '2026-12-31T10:00:00Z',
+        access_count: 0,
+        active: true,
+      },
+      token: `tok_${id}`,
+      share_path: `/share/files/tok_${id}`,
+    };
+  };
+  api.listWorkspaceFileShares = async () => ({ shares: [] });
+
+  const shareBtn = domById.get('qfp-share-btn');
+  const previewModal = domById.get('ws-file-preview-modal');
+  const shareModal = domById.get('fe-file-share-modal');
+
+  // 1. workspace scope (source: 'auto')
+  await hooks.openQuickFilePreview('WS-CONSOLE', {
+    path: 'docs/spec.md',
+    scope: 'workspace',
+    source: 'auto',
+  });
+  assert.equal(shareBtn.classList.contains('hidden'), false);
+  assert.equal(shareBtn.disabled, false);
+  await dispatchDocClick(shareBtn);
+  assert.equal(shareModal.classList.contains('hidden'), false);
+  assert.equal(state.feFileShare.origin, 'preview');
+  assert.equal(
+    domById.get('fe-share-file-sub').textContent,
+    'WS-CONSOLE · 工作目录 · docs/spec.md'
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(createCalls.at(-1))), {
+    wsId: 'WS-CONSOLE',
+    payload: {
+      path: 'docs/spec.md',
+      scope: 'workspace',
+      repoId: '',
+      source: 'auto',
+      ttlSecs: 86400,
+    },
+  });
+  assert.equal(copiedTexts.at(-1), 'http://127.0.0.1:19080/share/files/tok_FSH-QFP-1');
+
+  // 2. Switching preview file closes & resets prior preview share modal
+  await hooks.openQuickFilePreview('WS-CONSOLE', {
+    path: 'src/main.rs',
+    scope: 'data',
+    repoId: 'repo-alpha',
+  });
+  assert.equal(shareModal.classList.contains('hidden'), true);
+  assert.equal(state.feFileShare.open, false);
+  assert.equal(shareBtn.classList.contains('hidden'), false);
+  await dispatchDocClick(shareBtn);
+  assert.equal(
+    domById.get('fe-share-file-sub').textContent,
+    'WS-CONSOLE · 数据目录 (repo-alpha) · src/main.rs'
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(createCalls.at(-1))), {
+    wsId: 'WS-CONSOLE',
+    payload: {
+      path: 'src/main.rs',
+      scope: 'data',
+      repoId: 'repo-alpha',
+      source: 'live',
+      ttlSecs: 86400,
+    },
+  });
+
+  // 3. tmp scope image
+  await hooks.openQuickFilePreview('WS-CONSOLE', {
+    path: 'uploads/att.png',
+    scope: 'tmp',
+  });
+  assert.equal(shareBtn.classList.contains('hidden'), false);
+  await dispatchDocClick(shareBtn);
+  assert.equal(
+    domById.get('fe-share-file-sub').textContent,
+    'WS-CONSOLE · 临时目录 · uploads/att.png'
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(createCalls.at(-1))), {
+    wsId: 'WS-CONSOLE',
+    payload: {
+      path: 'uploads/att.png',
+      scope: 'tmp',
+      repoId: '',
+      source: 'live',
+      ttlSecs: 86400,
+    },
+  });
+
+  // 4. workspace scope with source: 'git'
+  await hooks.openQuickFilePreview('WS-CONSOLE', {
+    path: 'docs/ctx.md',
+    scope: 'workspace',
+    source: 'git',
+  });
+  await dispatchDocClick(shareBtn);
+  assert.deepEqual(JSON.parse(JSON.stringify(createCalls.at(-1))), {
+    wsId: 'WS-CONSOLE',
+    payload: {
+      path: 'docs/ctx.md',
+      scope: 'workspace',
+      repoId: '',
+      source: 'git',
+      ttlSecs: 86400,
+    },
+  });
+
+  // 5. Stacked Escape + fullscreen + busy close lock
+  hooks.closeModal('fe-file-share-modal');
+  qfpState.fullscreen = true;
+  hooks.renderQuickFilePreview();
+  holdSlowCreate = true;
+  const slowSharePromise = dispatchDocClick(shareBtn);
+  assert.equal(state.feFileShare.creating, true);
+  assert.equal(shareModal.classList.contains('hidden'), false);
+
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  hooks.closeModal('fe-file-share-modal');
+  hooks.closeModal('ws-file-preview-modal');
+  assert.equal(shareModal.classList.contains('hidden'), false, 'busy share modal must block Escape/close');
+  assert.equal(previewModal.classList.contains('hidden'), false, 'busy preview share must block closing parent preview');
+  assert.equal(qfpState.fullscreen, true, 'busy share modal must keep underlying fullscreen intact');
+
+  holdSlowCreate = false;
+  resolveSlowCreate({
+    share: {
+      share_id: 'FSH-QFP-SLOW',
+      workspace_id: 'WS-CONSOLE',
+      scope: 'workspace',
+      path: 'docs/ctx.md',
+      source: 'git',
+      created_at: '2026-12-30T10:00:00Z',
+      expires_at: '2026-12-31T10:00:00Z',
+      access_count: 0,
+      active: true,
+    },
+    token: 'tok_FSH-QFP-SLOW',
+    share_path: '/share/files/tok_FSH-QFP-SLOW',
+  });
+  await slowSharePromise;
+  assert.equal(state.feFileShare.creating, false);
+
+  // Idle Escape unwind order: share modal -> exit fullscreen -> close preview
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(shareModal.classList.contains('hidden'), true);
+  assert.equal(previewModal.classList.contains('hidden'), false);
+  assert.equal(qfpState.fullscreen, true);
+
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(qfpState.fullscreen, false);
+  assert.equal(previewModal.classList.contains('hidden'), false);
+
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(previewModal.classList.contains('hidden'), true);
+  assert.equal(shareBtn.classList.contains('hidden'), true);
+  assert.equal(shareBtn.disabled, true);
+
+  // 6. Loading & error & blocked path gating
+  await hooks.openQuickFilePreview('WS-CONSOLE', {
+    path: 'docs/loading.md',
+    scope: 'workspace',
+  });
+  qfpState.loading = true;
+  qfpState.contentData = null;
+  qfpState.error = null;
+  hooks.renderQuickFilePreview();
+  assert.equal(shareBtn.classList.contains('hidden'), true);
+  assert.equal(shareBtn.disabled, true);
+
+  qfpState.loading = false;
+  qfpState.error = '404 not found';
+  hooks.renderQuickFilePreview();
+  assert.equal(shareBtn.classList.contains('hidden'), true);
+  assert.equal(shareBtn.disabled, true);
+
+  const callsBeforeBlocked = createCalls.length;
+  for (const [scope, blockedPath] of [
+    ['workspace', '.taskflow/runtime/resources.json'],
+    ['workspace', '.git/config'],
+    ['tmp', 'runtime/ssh/config'],
+  ]) {
+    await hooks.openQuickFilePreview('WS-CONSOLE', { path: blockedPath, scope });
+    assert.equal(shareBtn.classList.contains('hidden'), true, `blocked ${scope}:${blockedPath} must hide share btn`);
+    assert.equal(shareBtn.disabled, true, `blocked ${scope}:${blockedPath} must disable share btn`);
+    await hooks.openWorkspaceFileShareModal(blockedPath, {
+      wsId: 'WS-CONSOLE',
+      scope,
+      origin: 'preview',
+    });
+    assert.equal(shareModal.classList.contains('hidden'), true);
+    assert.equal(createCalls.length, callsBeforeBlocked);
+  }
+
+  // 7. Closing preview modal while idle preview share modal is open cleans up child share modal
+  await hooks.openQuickFilePreview('WS-CONSOLE', {
+    path: 'docs/cleanup.md',
+    scope: 'workspace',
+  });
+  await dispatchDocClick(shareBtn);
+  assert.equal(shareModal.classList.contains('hidden'), false);
+  hooks.closeModal('ws-file-preview-modal');
+  assert.equal(previewModal.classList.contains('hidden'), true);
+  assert.equal(shareModal.classList.contains('hidden'), true);
+  assert.equal(state.feFileShare.open, false);
+  assert.equal(shareBtn.classList.contains('hidden'), true);
+  assert.equal(shareBtn.disabled, true);
 });
