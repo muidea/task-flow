@@ -6054,9 +6054,10 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .await
         .unwrap();
     let sk_acp = disp_acp.draft.dispatched_session_key.clone().unwrap();
+    let item_acp_id = disp_acp.created_item_id.clone().unwrap();
     assert!(sk_acp.starts_with("draft-"));
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let d_cur: DraftEntry = client
             .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_acp.draft_id))
@@ -6069,7 +6070,22 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .unwrap();
         if d_cur.execution.as_ref().and_then(|e| e.item_status) == Some(TaskItemStatus::SessionIdle)
         {
-            break;
+            let det: WorkspaceDetailResponse = client
+                .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+                .bearer_auth(adm)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if det
+                .states
+                .iter()
+                .any(|s| s.trigger_item_id.as_deref() == Some(item_acp_id.as_str()))
+            {
+                break;
+            }
         }
         assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -6153,9 +6169,10 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .await
         .unwrap();
     let sk_guard = disp_guard.draft.dispatched_session_key.clone().unwrap();
+    let item_guard_id = disp_guard.created_item_id.clone().unwrap();
     assert!(sk_guard.starts_with("draft-"));
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let d_cur: DraftEntry = client
             .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_guard.draft_id))
@@ -6171,7 +6188,22 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                 .join(format!("{sk_guard}.meta.json"))
                 .exists()
         {
-            break;
+            let det: WorkspaceDetailResponse = client
+                .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+                .bearer_auth(adm)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if det
+                .states
+                .iter()
+                .any(|s| s.trigger_item_id.as_deref() == Some(item_guard_id.as_str()))
+            {
+                break;
+            }
         }
         assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -6225,7 +6257,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .unwrap();
     assert_eq!(
         trigger_guard_reclaim.triggered_main_reclaim_draft_ids,
-        vec![draft_guard.draft_id.clone()]
+        vec![draft_guard.draft_id.clone()],
+        "unexpected manual reclaim response: {trigger_guard_reclaim:?}"
     );
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -6324,7 +6357,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .await
         .unwrap();
     let sk_reopen = disp_reopen.draft.dispatched_session_key.clone().unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let item_reopen_id = disp_reopen.created_item_id.clone().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let d_cur: DraftEntry = client
             .get(format!(
@@ -6343,7 +6377,22 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                 .join(format!("{sk_reopen}.meta.json"))
                 .exists()
         {
-            break;
+            let det: WorkspaceDetailResponse = client
+                .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+                .bearer_auth(adm)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if det
+                .states
+                .iter()
+                .any(|s| s.trigger_item_id.as_deref() == Some(item_reopen_id.as_str()))
+            {
+                break;
+            }
         }
         assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -6424,7 +6473,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json()
         .await
         .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let head_before_sweep = loop {
         let det: WorkspaceDetailResponse = client
             .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
@@ -6440,7 +6489,11 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .iter()
             .find(|i| i.item_id == orphan_turn.item_id)
             .is_some_and(|i| i.status == TaskItemStatus::SessionIdle);
-        if done && agent_sess_dir.join("draft-orphan-sweep.meta.json").exists() {
+        let committed = det
+            .states
+            .iter()
+            .any(|s| s.trigger_item_id.as_deref() == Some(orphan_turn.item_id.as_str()));
+        if done && committed && agent_sess_dir.join("draft-orphan-sweep.meta.json").exists() {
             break det.workspace.head_commit_sha;
         }
         assert!(tokio::time::Instant::now() < deadline);

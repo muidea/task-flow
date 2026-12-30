@@ -872,6 +872,17 @@ async fn collect_orphan_git_subsession_keys_with_git(
 }
 
 /// Core sub-session reclamation, `"main"` verification/reclaim trigger, and physical purge loop.
+const RECLAIM_CLOSURE_WAIT_INTERACTIVE: std::time::Duration = std::time::Duration::from_secs(15);
+const RECLAIM_CLOSURE_WAIT_BACKGROUND: std::time::Duration = std::time::Duration::from_millis(3000);
+
+fn reclaim_closure_wait_timeout(wait_if_inflight: bool) -> std::time::Duration {
+    if wait_if_inflight {
+        RECLAIM_CLOSURE_WAIT_INTERACTIVE
+    } else {
+        RECLAIM_CLOSURE_WAIT_BACKGROUND
+    }
+}
+
 /// Safe to call from `state-ledger` directly (never calls back onto `state-ledger`'s own EventHub lane).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn reclaim_workspace_subsessions_inner(
@@ -900,11 +911,9 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
 
+    let closure_wait = reclaim_closure_wait_timeout(msg.wait_if_inflight);
     let _ = lease
-        .wait_workspace_post_turn_closure_clear(
-            &msg.workspace_id,
-            std::time::Duration::from_millis(3000),
-        )
+        .wait_workspace_post_turn_closure_clear(&msg.workspace_id, closure_wait)
         .await;
     if lease.is_workspace_post_turn_closure_in_flight(&msg.workspace_id)
         || lease
@@ -1237,10 +1246,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
 
     let review_turn_id = format!("trv_{}", Uuid::new_v4().simple());
     let (_dispatch_guard, eval_in_flight) = lease
-        .acquire_workspace_dispatch_lock_after_post_turn_closure(
-            &msg.workspace_id,
-            std::time::Duration::from_millis(3000),
-        )
+        .acquire_workspace_dispatch_lock_after_post_turn_closure(&msg.workspace_id, closure_wait)
         .await;
 
     if eval_in_flight
@@ -4869,5 +4875,43 @@ mod tests {
         assert!(remaining.contains(".taskflow/sessions/draft-live.jsonl"));
         assert!(remaining.contains(".taskflow/sessions/draft-live.archive-0001.jsonl"));
         assert!(remaining.contains(".taskflow/sessions/main.meta.json"));
+    }
+
+    #[tokio::test]
+    async fn reclaim_closure_wait_timeout_scales_for_interactive_wait_and_wakes_promptly() {
+        assert_eq!(
+            super::reclaim_closure_wait_timeout(true),
+            std::time::Duration::from_secs(15)
+        );
+        assert_eq!(
+            super::reclaim_closure_wait_timeout(false),
+            std::time::Duration::from_millis(3000)
+        );
+
+        let repo = taskflow_storage::TaskFlowRepo::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let ws_id = "WS-RECLAIM-WAIT";
+        assert!(repo.mark_pre_checkpoint_settlement(
+            ws_id,
+            Some("item-1"),
+            1,
+            1,
+            std::time::Duration::from_secs(45),
+        ));
+        let repo_clear = repo.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            repo_clear.clear_pre_checkpoint_settlement_if_matching(ws_id, Some("item-1"), Some(1));
+        });
+        let started = std::time::Instant::now();
+        let cleared = repo
+            .wait_workspace_post_turn_closure_clear(
+                ws_id,
+                super::reclaim_closure_wait_timeout(true),
+            )
+            .await;
+        assert!(cleared);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }
