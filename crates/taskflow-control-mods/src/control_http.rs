@@ -14252,6 +14252,15 @@ async fn upsert_workspace_review_finding_decision(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let (_dispatch_guard, eval_timed_out) = lease
+        .acquire_workspace_dispatch_lock_after_review_eval(&ws_id, Duration::from_secs(3))
+        .await;
+    if eval_timed_out || lease.is_review_eval_in_flight(&ws_id) {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{ws_id}' has a review lifecycle transition in progress; retry shortly"
+        ))
+        .into());
+    }
     let _ws = lease.get_workspace(&ws_id).await?;
     let secrets =
         crate::review_orchestrator::load_workspace_redaction_secrets(&lease, &ws_id).await;
@@ -14291,6 +14300,15 @@ async fn delete_workspace_review_finding_decision(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let (_dispatch_guard, eval_timed_out) = lease
+        .acquire_workspace_dispatch_lock_after_review_eval(&ws_id, Duration::from_secs(3))
+        .await;
+    if eval_timed_out || lease.is_review_eval_in_flight(&ws_id) {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{ws_id}' has a review lifecycle transition in progress; retry shortly"
+        ))
+        .into());
+    }
     let _ws = lease.get_workspace(&ws_id).await?;
     let updated_cycle = lease
         .delete_review_finding_decision(

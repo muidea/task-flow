@@ -25442,6 +25442,96 @@ async fn review_finding_decisions_crud_idempotency_revision_and_round_scoping() 
     assert_eq!(r2_dec.revision, 1);
     assert_eq!(r2_cyc.finding_decisions.len(), 2);
 
+    // Retry-review staying at same remediate_round (round_metrics.len() unchanged):
+    // 1) Aborted retry (mark_review_cycle_awaiting_human_from) preserves active decisions (superseded == false).
+    repo.transition_review_cycle_status_checked(
+        &ws.workspace_id,
+        "RCY-FDEC-1",
+        &[WorkspaceReviewCycleStatus::AwaitingHuman],
+        ReviewCycleTransitionPatch {
+            next_status: Some(WorkspaceReviewCycleStatus::Reverifying),
+            remediate_round: Some(1),
+            barrier_released: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let after_aborted = repo
+        .mark_review_cycle_awaiting_human_from(
+            &ws.workspace_id,
+            "RCY-FDEC-1",
+            &[WorkspaceReviewCycleStatus::Reverifying],
+            "parse failure",
+            Some(ReviewVerdict::NeedsFix),
+            1,
+            0,
+            0,
+            vec![mk_finding("F-02", "second bug")],
+        )
+        .await
+        .unwrap();
+    assert!(
+        after_aborted
+            .finding_decisions
+            .iter()
+            .all(|d| !d.superseded)
+    );
+
+    // 2) Real new verdict at same round overwrites round_metrics (len stays 2) and marks prior decisions superseded=true.
+    repo.transition_review_cycle_status_checked(
+        &ws.workspace_id,
+        "RCY-FDEC-1",
+        &[WorkspaceReviewCycleStatus::AwaitingHuman],
+        ReviewCycleTransitionPatch {
+            next_status: Some(WorkspaceReviewCycleStatus::Reverifying),
+            remediate_round: Some(1),
+            barrier_released: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let after_new_verdict = repo
+        .mark_review_cycle_awaiting_human_with_new_verdict_from(
+            &ws.workspace_id,
+            "RCY-FDEC-1",
+            &[WorkspaceReviewCycleStatus::Reverifying],
+            "new verdict same round",
+            Some(ReviewVerdict::NeedsFix),
+            1,
+            0,
+            0,
+            vec![mk_finding("F-02", "new F-02 meaning")],
+            Some("new verdict summary"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_new_verdict.round_metrics.len(), 2);
+    assert!(
+        after_new_verdict
+            .finding_decisions
+            .iter()
+            .all(|d| d.superseded),
+        "all prior decisions must be marked superseded on real new verdict"
+    );
+    let (fresh_cyc, fresh_dec) = repo
+        .upsert_review_finding_decision(
+            &ws.workspace_id,
+            "RCY-FDEC-1",
+            "F-02",
+            ReviewFindingDecisionAction::Dismiss,
+            "fresh decision after retry".into(),
+            Some(0),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh_dec.round, 2);
+    assert_eq!(fresh_dec.revision, 1);
+    assert!(!fresh_dec.superseded);
+    assert_eq!(fresh_cyc.finding_decisions.len(), 3);
+
     // Terminal cycle rejects writes with Conflict.
     repo.cancel_review_cycle_by_user(&ws.workspace_id, "RCY-FDEC-1", Some("skip"))
         .await

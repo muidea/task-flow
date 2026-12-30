@@ -19284,6 +19284,8 @@ function renderReviewFindingsListHtml(
       const needsDecision = Boolean(f?.needs_human_decision || blocksReason);
       const dec = hasCycle ? activeDecMap.get(fid) || null : null;
       const inFlight = Boolean(isInteractive && isReviewFindingDecisionInFlight(wsId, cid, fid));
+      const cycleActionBusy = Boolean(isInteractive && isReviewCycleActionInFlight(wsId, cid));
+      const controlsDisabled = inFlight || cycleActionBusy;
 
       const cardToneCls = dec
         ? dec.action === 'CONFIRM_FIX'
@@ -19320,18 +19322,18 @@ function renderReviewFindingsListHtml(
             <div data-finding-editor="${esc(fid)}" class="mt-1.5 rounded-lg border ${needsDecision && !dec ? 'border-rose-200 bg-rose-50/40' : 'border-indigo-200 bg-indigo-50/40'} p-2 space-y-1.5">
               <div class="flex flex-wrap items-center justify-between gap-1.5">
                 <div class="inline-flex rounded-md border border-slate-200 bg-white p-0.5 gap-0.5">
-                  <button type="button" data-action="wc-finding-set-action" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" data-decision-action="CONFIRM_FIX" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded text-[10px] font-semibold ${isConfirmDraft ? 'bg-emerald-600 text-white' : 'text-slate-600 hover:bg-slate-100'}">✓ 确认修复</button>
-                  <button type="button" data-action="wc-finding-set-action" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" data-decision-action="DISMISS" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded text-[10px] font-semibold ${!isConfirmDraft ? 'bg-slate-700 text-white' : 'text-slate-600 hover:bg-slate-100'}">✕ 驳回豁免</button>
+                  <button type="button" data-action="wc-finding-set-action" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" data-decision-action="CONFIRM_FIX" ${controlsDisabled ? 'disabled' : ''} class="px-2 py-0.5 rounded text-[10px] font-semibold ${isConfirmDraft ? 'bg-emerald-600 text-white' : 'text-slate-600 hover:bg-slate-100'}">✓ 确认修复</button>
+                  <button type="button" data-action="wc-finding-set-action" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" data-decision-action="DISMISS" ${controlsDisabled ? 'disabled' : ''} class="px-2 py-0.5 rounded text-[10px] font-semibold ${!isConfirmDraft ? 'bg-slate-700 text-white' : 'text-slate-600 hover:bg-slate-100'}">✕ 驳回豁免</button>
                 </div>
                 <span class="text-[10px] text-slate-500">${isConfirmDraft ? (sev === 'P2' ? '显式确认后将提升纳入本轮收口' : '可填意见或留空确认') : '驳回豁免需填写理由'}</span>
               </div>
-              <textarea data-finding-opinion-for="${esc(cid)}" data-finding-id="${esc(fid)}" rows="2" ${inFlight ? 'disabled' : ''} placeholder="${esc(placeholder)}" class="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-800 focus:border-indigo-500 focus:outline-none">${esc(String(draft.opinion || ''))}</textarea>
-              ${draft.error ? `<div data-finding-error="${esc(fid)}" class="flex flex-wrap items-center justify-between gap-1.5 rounded border border-rose-200 bg-rose-50 px-2 py-1 text-[10.5px] text-rose-800"><span>⚠ ${esc(draft.error)}</span><button type="button" data-action="wc-finding-submit" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" ${inFlight ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-rose-300 bg-white text-rose-700 font-semibold hover:bg-rose-100">重试提交</button></div>` : ''}
+              <textarea data-finding-opinion-for="${esc(cid)}" data-finding-id="${esc(fid)}" rows="2" ${controlsDisabled ? 'disabled' : ''} placeholder="${esc(placeholder)}" class="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-800 focus:border-indigo-500 focus:outline-none">${esc(String(draft.opinion || ''))}</textarea>
+              ${draft.error ? `<div data-finding-error="${esc(fid)}" class="flex flex-wrap items-center justify-between gap-1.5 rounded border border-rose-200 bg-rose-50 px-2 py-1 text-[10.5px] text-rose-800"><span>⚠ ${esc(draft.error)}</span><button type="button" data-action="wc-finding-submit" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" ${controlsDisabled ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-rose-300 bg-white text-rose-700 font-semibold hover:bg-rose-100">重试提交</button></div>` : ''}
               <div class="flex flex-wrap items-center justify-between gap-1.5">
                 <span class="text-[10px] text-slate-500">仅保存 ${esc(fid)}，确认完成后由顶部统一触发收口</span>
                 <div class="flex items-center gap-1.5">
-                  <button type="button" data-action="wc-finding-collapse" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-slate-300 bg-white text-slate-600 text-[10px] font-semibold hover:bg-slate-100 disabled:opacity-50">${dec ? '取消修改' : '收起'}</button>
-                  <button type="button" data-action="wc-finding-submit" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" ${inFlight ? 'disabled' : ''} class="px-2.5 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-[10px] font-semibold">${inFlight ? '提交中...' : '单独提交'}</button>
+                  <button type="button" data-action="wc-finding-collapse" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" ${controlsDisabled ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-slate-300 bg-white text-slate-600 text-[10px] font-semibold hover:bg-slate-100 disabled:opacity-50">${dec ? '取消修改' : '收起'}</button>
+                  <button type="button" data-action="wc-finding-submit" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" ${controlsDisabled ? 'disabled' : ''} class="px-2.5 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-[10px] font-semibold">${inFlight ? '提交中...' : '单独提交'}</button>
                 </div>
               </div>
             </div>`;
@@ -19345,17 +19347,17 @@ function renderReviewFindingsListHtml(
                 ${dec.decided_at ? `<div class="badge-mono text-[9.5px] opacity-75">rev ${esc(String(dec.revision || 1))} · ${esc(String(dec.decided_at))}</div>` : ''}
               </div>
               <div class="flex items-center gap-1 shrink-0">
-                <button type="button" data-action="wc-finding-edit" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" ${inFlight ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-300 bg-white text-slate-700 text-[10px] font-semibold hover:bg-slate-50 disabled:opacity-50">✎ 修改</button>
-                <button type="button" data-action="wc-finding-revert" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" ${inFlight ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-rose-200 bg-white text-rose-700 text-[10px] font-semibold hover:bg-rose-50 disabled:opacity-50">↩ 撤回</button>
+                <button type="button" data-action="wc-finding-edit" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" ${controlsDisabled ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-300 bg-white text-slate-700 text-[10px] font-semibold hover:bg-slate-50 disabled:opacity-50">✎ 修改</button>
+                <button type="button" data-action="wc-finding-revert" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" ${controlsDisabled ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-rose-200 bg-white text-rose-700 text-[10px] font-semibold hover:bg-rose-50 disabled:opacity-50">↩ 撤回</button>
               </div>
             </div>`;
         } else {
           decisionControlHtml = `
             <div class="mt-1 pt-1.5 border-t border-dashed border-slate-200 flex flex-wrap items-center justify-between gap-1.5">
               <div class="flex flex-wrap items-center gap-1">
-                <button type="button" data-action="wc-finding-quick-confirm" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 text-[10px] font-semibold">✓ 快速确认修复</button>
-                <button type="button" data-action="wc-finding-expand" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" data-decision-action="CONFIRM_FIX" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-[10px] font-semibold">✎ 填意见</button>
-                <button type="button" data-action="wc-finding-expand" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" data-decision-action="DISMISS" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-rose-200 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 text-[10px] font-semibold">✕ 驳回豁免</button>
+                <button type="button" data-action="wc-finding-quick-confirm" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" ${controlsDisabled ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 text-[10px] font-semibold">✓ 快速确认修复</button>
+                <button type="button" data-action="wc-finding-expand" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" data-decision-action="CONFIRM_FIX" ${controlsDisabled ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-[10px] font-semibold">✎ 填意见</button>
+                <button type="button" data-action="wc-finding-expand" data-cycle-id="${esc(cid)}" data-finding-id="${esc(fid)}" data-decision-action="DISMISS" ${controlsDisabled ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-rose-200 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 text-[10px] font-semibold">✕ 驳回豁免</button>
               </div>
               <span class="text-[10px] text-slate-500">${sev === 'P2' ? 'INFO 项 · 显式确认后纳入收口' : '未单填时随顶部一键收口默认纳入'}</span>
             </div>`;
@@ -28225,6 +28227,10 @@ document.addEventListener('click', async e => {
       const fid = String(btn.dataset.findingId || '').trim();
       const lc = state.liveConsole;
       if (!cycleId || !fid || !lc) return;
+      if (lc.wsId && isReviewCycleActionInFlight(lc.wsId, cycleId)) {
+        toast('当前评审周期操作正在执行中，请稍候', true);
+        return;
+      }
       const cycle = findReviewCycleById(lc.detail, cycleId);
       const finding = (Array.isArray(cycle?.findings) ? cycle.findings : []).find(
         f => String(f?.id || '') === fid
@@ -28234,7 +28240,12 @@ document.addEventListener('click', async e => {
       const draft = getOrInitFindingDecisionDraft(lc, cycle, finding, activeDec);
       if (action === 'wc-finding-expand') {
         const nextAct = String(btn.dataset.decisionAction || 'CONFIRM_FIX').toUpperCase();
-        draft.action = nextAct === 'DISMISS' ? 'DISMISS' : 'CONFIRM_FIX';
+        const normalized = nextAct === 'DISMISS' ? 'DISMISS' : 'CONFIRM_FIX';
+        if (draft.action !== normalized) {
+          draft.action = normalized;
+          draft.idemKey = '';
+          draft.idemPayloadSig = '';
+        }
         draft.expanded = true;
         draft.error = '';
       } else if (action === 'wc-finding-set-action') {
@@ -28243,6 +28254,7 @@ document.addEventListener('click', async e => {
         if (draft.action !== normalized) {
           draft.action = normalized;
           draft.idemKey = '';
+          draft.idemPayloadSig = '';
         }
         draft.error = '';
       } else if (action === 'wc-finding-collapse') {
@@ -28252,6 +28264,7 @@ document.addEventListener('click', async e => {
         draft.action = activeDec?.action === 'DISMISS' ? 'DISMISS' : 'CONFIRM_FIX';
         draft.opinion = String(activeDec?.opinion || '');
         draft.idemKey = '';
+        draft.idemPayloadSig = '';
         draft.expanded = true;
         draft.error = '';
       }
@@ -45432,18 +45445,36 @@ function getActiveReviewFindingDecisionsMap(cycle, { fallbackLatest = false } = 
   if (!list.length) return map;
   const curRound = getCurrentReviewDecisionRound(cycle);
   for (const d of list) {
-    if (!d || !d.finding_id) continue;
+    if (!d || !d.finding_id || d.superseded) continue;
     if (Number(d.round ?? 0) === curRound) {
       map.set(String(d.finding_id), d);
     }
   }
   if (fallbackLatest && map.size === 0) {
-    const maxRound = list.reduce((mx, d) => Math.max(mx, Number(d?.round ?? 0)), 0);
-    for (const d of list) {
-      if (!d || !d.finding_id) continue;
-      if (Number(d.round ?? 0) === maxRound) {
-        map.set(String(d.finding_id), d);
+    const bestById = new Map();
+    list.forEach((d, idx) => {
+      if (!d || !d.finding_id) return;
+      const fid = String(d.finding_id);
+      const rank = [
+        Number(d.round ?? 0),
+        d.superseded ? 0 : 1,
+        Number(d.revision ?? 0),
+        idx,
+      ];
+      const prev = bestById.get(fid);
+      if (!prev) {
+        bestById.set(fid, { d, rank });
+        return;
       }
+      for (let i = 0; i < rank.length; i += 1) {
+        if (rank[i] !== prev.rank[i]) {
+          if (rank[i] > prev.rank[i]) bestById.set(fid, { d, rank });
+          break;
+        }
+      }
+    });
+    for (const [fid, entry] of bestById.entries()) {
+      map.set(fid, entry.d);
     }
   }
   return map;
@@ -45511,8 +45542,12 @@ function findReviewCycleById(detail, cycleId) {
 function getOrInitFindingDecisionDraft(lc, cycle, finding, existingDecision = null) {
   const cycleId = typeof cycle === 'object' && cycle ? String(cycle.cycle_id || '') : String(cycle || '');
   const curRound = typeof cycle === 'object' && cycle ? getCurrentReviewDecisionRound(cycle) : 0;
+  const supersededCount =
+    typeof cycle === 'object' && Array.isArray(cycle?.finding_decisions)
+      ? cycle.finding_decisions.filter(d => Boolean(d?.superseded)).length
+      : 0;
   const fid = String(finding?.id || '');
-  const key = `${cycleId}:r${curRound}:${fid}`;
+  const key = `${cycleId}:r${curRound}:s${supersededCount}:${fid}`;
   if (!lc._findingDecisionDrafts || typeof lc._findingDecisionDrafts !== 'object') {
     lc._findingDecisionDrafts = {};
   }
@@ -45525,6 +45560,7 @@ function getOrInitFindingDecisionDraft(lc, cycle, finding, existingDecision = nu
         Boolean(finding?.needs_human_decision || finding?.blocks_auto_remediate_reason),
       error: '',
       idemKey: '',
+      idemPayloadSig: '',
     };
   }
   return lc._findingDecisionDrafts[key];
@@ -45546,6 +45582,10 @@ async function submitSingleFindingDecision(
 ) {
   const lc = state.liveConsole;
   if (!lc || lc.wsId !== wsId) return;
+  if (isReviewCycleActionInFlight(wsId, cycleId)) {
+    toast('当前评审周期操作正在执行中，请稍候', true);
+    return;
+  }
   const cycle = findReviewCycleById(lc.detail, cycleId);
   const finding = (Array.isArray(cycle?.findings) ? cycle.findings : []).find(
     f => String(f?.id || '') === findingId
@@ -45576,8 +45616,10 @@ async function submitSingleFindingDecision(
   }
 
   draft.error = '';
-  if (!draft.idemKey) {
+  const payloadSig = `${action}\0${opinionTrimmed}`;
+  if (!draft.idemKey || draft.idemPayloadSig !== payloadSig) {
     draft.idemKey = genFindingDecisionIdemKey(cycleId, findingId);
+    draft.idemPayloadSig = payloadSig;
   }
   const expectedRevision = activeDec ? Number(activeDec.revision || 1) : 0;
   const payload = {
@@ -45599,6 +45641,7 @@ async function submitSingleFindingDecision(
     draft.expanded = false;
     draft.error = '';
     draft.idemKey = '';
+    draft.idemPayloadSig = '';
     draft.opinion = String(res?.decision?.opinion ?? opinionTrimmed);
     toastForConsoleWorkspace(
       wsId,
@@ -45622,6 +45665,10 @@ async function submitSingleFindingDecision(
 async function revertSingleFindingDecision(wsId, cycleId, findingId) {
   const lc = state.liveConsole;
   if (!lc || lc.wsId !== wsId) return;
+  if (isReviewCycleActionInFlight(wsId, cycleId)) {
+    toast('当前评审周期操作正在执行中，请稍候', true);
+    return;
+  }
   const cycle = findReviewCycleById(lc.detail, cycleId);
   const finding = (Array.isArray(cycle?.findings) ? cycle.findings : []).find(
     f => String(f?.id || '') === findingId
@@ -45653,6 +45700,7 @@ async function revertSingleFindingDecision(wsId, cycleId, findingId) {
     draft.expanded = Boolean(finding?.needs_human_decision || finding?.blocks_auto_remediate_reason);
     draft.error = '';
     draft.idemKey = '';
+    draft.idemPayloadSig = '';
     toastForConsoleWorkspace(wsId, lc, `${findingId} 已撤回至待确认状态`);
   } catch (err) {
     if (state.liveConsole !== lc || lc.wsId !== wsId) return;
@@ -45934,6 +45982,7 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
     const draft = getOrInitFindingDecisionDraft(lc, cycle, finding, activeDec);
     draft.opinion = String(el.value || '');
     draft.idemKey = '';
+    draft.idemPayloadSig = '';
     if (draft.error && draft.opinion.trim()) {
       draft.error = '';
       renderConsoleOutput();
@@ -45948,6 +45997,10 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
     if (!cid || !fid) return;
     const lc = state.liveConsole;
     if (!lc?.open || !lc.wsId) return;
+    if (isReviewCycleActionInFlight(lc.wsId, cid)) {
+      toast('当前评审周期操作正在执行中，请稍候', true);
+      return;
+    }
     if (typeof ev.preventDefault === 'function') ev.preventDefault();
     void submitSingleFindingDecision(lc.wsId, cid, fid);
   });

@@ -589,6 +589,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
 
   return {
     hooks: sandbox.__v212Hooks,
+    document: sandbox.document,
     domById,
     toasts,
     calls,
@@ -1937,7 +1938,7 @@ test('v2.12 review UI regression fixes: P0-01/P1-11..P1-15/P2-01..P2-04', async 
   let delayedEvents = [];
   const skipPayloads = [];
   const nowMs = Date.now();
-  const { hooks, domById, toasts, dispatchDocEvent, createEl } = createV212Harness({
+  const { hooks, document: sandboxDoc, domById, toasts, dispatchDocEvent, createEl } = createV212Harness({
     apiOverrides: {
       getWorkspaceSessionHistory: async (wsId, sk) => {
         emptyPollCount += 1;
@@ -6046,7 +6047,7 @@ test('v2.12 per-finding decisions (1A+2A+3A): inline lifecycle, concurrency, rol
 
   let serverCycle = JSON.parse(JSON.stringify(baseCycle));
 
-  const { hooks, domById, toasts, dispatchDocEvent, createEl } = createV212Harness({
+  const { hooks, document: sandboxDoc, domById, toasts, dispatchDocEvent, createEl } = createV212Harness({
     apiOverrides: {
       upsertWorkspaceReviewFindingDecision: async (w, c, fid, payload) => {
         putCalls.push({ w, c, fid, payload: JSON.parse(JSON.stringify(payload)) });
@@ -6170,9 +6171,9 @@ test('v2.12 per-finding decisions (1A+2A+3A): inline lifecycle, concurrency, rol
   const firstIdem = putCalls[0].payload.idempotency_key;
   assert.ok(firstIdem);
   assert.ok(slot.innerHTML.includes('503 Service Unavailable'));
-  assert.equal(state.liveConsole._findingDecisionDrafts[`${cycleId}:r1:F-01`].opinion, 'waived with reason');
-  assert.equal(state.liveConsole._findingDecisionDrafts[`${cycleId}:r1:F-01`].action, 'DISMISS');
-  assert.equal(state.liveConsole._findingDecisionDrafts[`${cycleId}:r1:F-01`].expanded, true);
+  assert.equal(state.liveConsole._findingDecisionDrafts[`${cycleId}:r1:s0:F-01`].opinion, 'waived with reason');
+  assert.equal(state.liveConsole._findingDecisionDrafts[`${cycleId}:r1:s0:F-01`].action, 'DISMISS');
+  assert.equal(state.liveConsole._findingDecisionDrafts[`${cycleId}:r1:s0:F-01`].expanded, true);
 
   // 4. Retry succeeds reusing exact same idempotency_key; while in flight, top remediate/retry are disabled.
   let releasePut = null;
@@ -6295,34 +6296,109 @@ test('v2.12 per-finding decisions (1A+2A+3A): inline lifecycle, concurrency, rol
   hooks.renderConsoleReviewBarrierBar();
   assert.equal(bar.innerHTML.includes('全部阻断项已驳回豁免'), false);
 
-  // 11. Focus & selection preservation across renderConsoleOutput() re-render.
+  // 11. [F-05] Real sandbox document focus & selection preservation across renderConsoleOutput() re-render.
   const focusCycle = JSON.parse(JSON.stringify(baseCycle));
   state.liveConsole.detail.active_review_cycle = focusCycle;
   state.liveConsole.detail.review_cycles = [focusCycle];
   state.liveConsole._findingDecisionDrafts = {};
   hooks.renderConsoleOutput();
   const focusTa = slot.querySelector('textarea[data-finding-opinion-for]');
-  if (focusTa) {
-    let focused = false;
-    let restoredRange = null;
-    focusTa.selectionStart = 3;
-    focusTa.selectionEnd = 7;
-    focusTa.focus = () => { focused = true; };
-    focusTa.setSelectionRange = (s, e) => { restoredRange = [s, e]; };
-    const origActive = Object.getOwnPropertyDescriptor(globalThis.document || {}, 'activeElement');
-    if (globalThis.document) {
-      Object.defineProperty(globalThis.document, 'activeElement', { configurable: true, get: () => focusTa });
-    }
-    focusCycle.last_summary = 'heartbeat changed summary';
-    hooks.renderConsoleOutput();
-    if (globalThis.document) {
-      if (origActive) Object.defineProperty(globalThis.document, 'activeElement', origActive);
-      else delete globalThis.document.activeElement;
-    }
-    const afterTa = slot.querySelector('textarea[data-finding-opinion-for]');
-    assert.ok(afterTa);
-    assert.equal(typeof focused, 'boolean');
-    void restoredRange;
-  }
+  assert.ok(focusTa, 'expected F-01 textarea to be rendered');
+  focusTa.focus();
+  focusTa.setSelectionRange(3, 7);
+  assert.equal(sandboxDoc.activeElement, focusTa);
+  focusCycle.last_summary = 'heartbeat changed summary';
+  hooks.renderConsoleOutput();
+  const afterTa = slot.querySelector('textarea[data-finding-opinion-for]');
+  assert.ok(afterTa && afterTa !== focusTa, 'expected re-rendered textarea node');
+  assert.equal(sandboxDoc.activeElement, afterTa);
+  assert.equal(afterTa.selectionStart, 3);
+  assert.equal(afterTa.selectionEnd, 7);
+
+  // 12. [F-04] Switching action via wc-finding-expand or quick-confirm after failure MUST rotate idempotency_key.
+  const f04Cycle = JSON.parse(JSON.stringify(baseCycle));
+  serverCycle = JSON.parse(JSON.stringify(f04Cycle));
+  state.liveConsole.detail.active_review_cycle = JSON.parse(JSON.stringify(f04Cycle));
+  state.liveConsole.detail.review_cycles = [JSON.parse(JSON.stringify(f04Cycle))];
+  state.liveConsole._findingDecisionDrafts = {};
+  hooks.renderConsoleOutput();
+  const putCountBeforeF04 = putCalls.length;
+  const f04Ta = createEl('textarea');
+  f04Ta.setAttribute('data-finding-opinion-for', cycleId);
+  f04Ta.setAttribute('data-finding-id', 'F-01');
+  f04Ta.value = 'initial f04 reason';
+  await dispatchDocEvent({ type: 'input', target: f04Ta });
+  failNextPut = true;
+  await dispatchDocEvent({ type: 'click', target: subF1 });
+  assert.equal(putCalls.length, putCountBeforeF04 + 1);
+  const f04Key1 = putCalls.at(-1).payload.idempotency_key;
+  // Switch action via wc-finding-expand -> must rotate idempotency_key.
+  const expF1Dis = createEl('button');
+  expF1Dis.setAttribute('data-action', 'wc-finding-expand');
+  expF1Dis.setAttribute('data-cycle-id', cycleId);
+  expF1Dis.setAttribute('data-finding-id', 'F-01');
+  expF1Dis.setAttribute('data-decision-action', 'DISMISS');
+  await dispatchDocEvent({ type: 'click', target: expF1Dis });
+  await dispatchDocEvent({ type: 'click', target: subF1 });
+  assert.equal(putCalls.length, putCountBeforeF04 + 2);
+  const f04Key2 = putCalls.at(-1).payload.idempotency_key;
+  assert.notEqual(f04Key2, f04Key1, 'wc-finding-expand action change must rotate idempotency_key');
+  // Quick-confirm overrides action+opinion -> must rotate idempotency_key again.
+  const quickConfirmF1 = createEl('button');
+  quickConfirmF1.setAttribute('data-action', 'wc-finding-quick-confirm');
+  quickConfirmF1.setAttribute('data-cycle-id', cycleId);
+  quickConfirmF1.setAttribute('data-finding-id', 'F-01');
+  failNextPut = true;
+  await dispatchDocEvent({ type: 'click', target: quickConfirmF1 });
+  assert.equal(putCalls.length, putCountBeforeF04 + 3);
+  const f04Key3 = putCalls.at(-1).payload.idempotency_key;
+  assert.notEqual(f04Key3, f04Key2, 'wc-finding-quick-confirm payload change must rotate idempotency_key');
+  // Retry exact same quick-confirm payload -> reuses f04Key3.
+  await dispatchDocEvent({ type: 'click', target: quickConfirmF1 });
+  assert.equal(putCalls.length, putCountBeforeF04 + 4);
+  assert.equal(putCalls.at(-1).payload.idempotency_key, f04Key3);
+
+  // 13. [F-01] Superseded decision at same round_metrics.len() is hidden & creates fresh draft key :s1:.
+  const supCycle = JSON.parse(JSON.stringify(baseCycle));
+  supCycle.finding_decisions = [
+    {
+      finding_id: 'F-01',
+      action: 'DISMISS',
+      opinion: 'superseded old decision',
+      finding_title: 'old title',
+      round: 1,
+      decided_at: '2026-12-30T06:00:00Z',
+      revision: 1,
+      superseded: true,
+    },
+  ];
+  state.liveConsole.detail.active_review_cycle = supCycle;
+  state.liveConsole.detail.review_cycles = [supCycle];
+  state.liveConsole._findingDecisionDrafts = {};
+  hooks.renderConsoleOutput();
+  hooks.renderConsoleReviewBarrierBar();
+  assert.ok(bar.innerHTML.includes('待裁决 0/1 · 已确认 0 · 已驳回 0 · 待处理 3'));
+  assert.ok(slot.innerHTML.includes('data-finding-editor="F-01"'));
+  assert.ok(
+    Object.prototype.hasOwnProperty.call(
+      state.liveConsole._findingDecisionDrafts,
+      `${cycleId}:r1:s1:F-01`
+    )
+  );
+
+  // 14. [F-02] Reverse lock: while reviewCycleActionInFlight holds wsId:cycleId, finding controls are disabled & clicks blocked.
+  state._reviewCycleActionInFlight.add(`${wsId}:${cycleId}`);
+  const putCountBeforeLock = putCalls.length;
+  const delCountBeforeLock = delCalls.length;
+  hooks.renderConsoleOutput();
+  const lockedTa = slot.querySelector('textarea[data-finding-opinion-for]');
+  assert.ok(lockedTa && lockedTa.disabled === true, 'textarea must be disabled during cycle action');
+  assert.ok(slot.innerHTML.includes(`data-action="wc-finding-submit" data-cycle-id="${cycleId}" data-finding-id="F-01" disabled`));
+  await dispatchDocEvent({ type: 'click', target: subF1 });
+  await dispatchDocEvent({ type: 'click', target: revF1 });
+  assert.equal(putCalls.length, putCountBeforeLock);
+  assert.equal(delCalls.length, delCountBeforeLock);
+  state._reviewCycleActionInFlight.delete(`${wsId}:${cycleId}`);
+
   assert.ok(toasts.length > 0);
 });

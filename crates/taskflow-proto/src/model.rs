@@ -1087,6 +1087,8 @@ pub struct ReviewFindingDecision {
     pub revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub superseded: bool,
 }
 
 fn default_review_finding_decision_revision() -> u64 {
@@ -3543,9 +3545,11 @@ mod tests {
             decided_at: "2026-12-30T06:00:00Z".to_string(),
             revision: 2,
             idempotency_key: Some("idem-f01".to_string()),
+            superseded: true,
         };
         let dec_json = serde_json::to_value(&dec).unwrap();
         assert_eq!(dec_json["action"], "CONFIRM_FIX");
+        assert_eq!(dec_json["superseded"], true);
         let dec_rt: ReviewFindingDecision = serde_json::from_value(dec_json).unwrap();
         assert_eq!(dec_rt, dec);
         assert_eq!(
@@ -3564,6 +3568,7 @@ mod tests {
         assert_eq!(legacy_dec.opinion, "");
         assert_eq!(legacy_dec.round, 0);
         assert!(legacy_dec.idempotency_key.is_none());
+        assert!(!legacy_dec.superseded);
 
         let legacy_cycle: WorkspaceReviewCycle = serde_json::from_value(serde_json::json!({
             "cycle_id": "RCY-LEGACY",

@@ -9562,6 +9562,56 @@ async fn v212_e2e_per_finding_decisions_http_lifecycle_and_remediate_prompt() {
         .unwrap();
     assert_eq!(empty_dis.status(), StatusCode::BAD_REQUEST);
 
+    // 1b. [F-02] While Control's real review_eval_gate is held by an in-flight retry-review,
+    // PUT and DELETE return 409 Conflict instead of racing the transition.
+    {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *st.git_status_gate.lock().unwrap() = Some((started.clone(), release.clone()));
+        let retry_url = format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{cycle_id}/retry-review",
+            ws.workspace_id
+        );
+        let retry_client = client.clone();
+        let retry_task = tokio::spawn(async move {
+            retry_client
+                .post(retry_url)
+                .json(&RetryReviewCycleRequest { user_note: None })
+                .send()
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("timed out waiting for git_status_gate");
+
+        let (eval_put, eval_del) = tokio::join!(
+            client
+                .put(dec_url("F-01"))
+                .json(&taskflow_proto::UpsertReviewFindingDecisionRequest {
+                    action: taskflow_proto::ReviewFindingDecisionAction::ConfirmFix,
+                    opinion: "raced write".into(),
+                    expected_revision: Some(0),
+                    idempotency_key: Some("idem-raced-put".into()),
+                })
+                .send(),
+            client.delete(dec_url("F-01")).send(),
+        );
+        assert_eq!(eval_put.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(eval_del.unwrap().status(), StatusCode::CONFLICT);
+
+        *st.git_status_error_once.lock().unwrap() = Some(StatusCode::INTERNAL_SERVER_ERROR);
+        release.notify_one();
+        let retry_resp = retry_task.await.unwrap();
+        assert!(!retry_resp.status().is_success());
+        let c_after_1b = repo
+            .get_review_cycle(&ws.workspace_id, cycle_id)
+            .await
+            .unwrap();
+        assert_eq!(c_after_1b.status, WorkspaceReviewCycleStatus::AwaitingHuman);
+        assert!(c_after_1b.finding_decisions.is_empty());
+    }
+
     // 2. Valid DISMISS F-01 => 200 rev 1
     let dis_req = taskflow_proto::UpsertReviewFindingDecisionRequest {
         action: taskflow_proto::ReviewFindingDecisionAction::Dismiss,

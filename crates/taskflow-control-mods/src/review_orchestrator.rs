@@ -1929,7 +1929,7 @@ pub fn select_findings_for_remediation<'a>(
         let dec = cycle
             .finding_decisions
             .iter()
-            .find(|d| d.finding_id == f.id && d.round == cur_round);
+            .find(|d| d.finding_id == f.id && d.round == cur_round && !d.superseded);
         match dec.map(|d| d.action) {
             Some(ReviewFindingDecisionAction::Dismiss) => {
                 if let Some(d) = dec {
@@ -1962,38 +1962,57 @@ pub fn select_findings_for_remediation<'a>(
 pub fn append_finding_decisions_section(
     out: &mut String,
     decisions: &[ReviewFindingDecision],
+    current_round: u8,
     extra_secrets: &[String],
 ) {
     if decisions.is_empty() {
         return;
     }
-    let mut seen_dismissed = HashSet::new();
-    let mut dismissed_lines = Vec::new();
-    let max_round = decisions.iter().map(|d| d.round).max().unwrap_or(0);
-    let mut confirmed_lines = Vec::new();
-
-    for d in decisions {
-        match d.action {
-            ReviewFindingDecisionAction::Dismiss => {
-                let dedup_key = (
-                    d.finding_id.to_ascii_lowercase(),
-                    normalize_review_finding_title(&d.finding_title),
-                );
-                if seen_dismissed.insert(dedup_key) {
-                    let title = if d.finding_title.trim().is_empty() {
-                        String::new()
-                    } else {
-                        format!(" {}", redact_field(&d.finding_title, 200, extra_secrets))
-                    };
-                    let opinion = redact_field(&d.opinion, 800, extra_secrets);
-                    dismissed_lines.push(format!(
-                        "- [{}]{title} — **DISMISS** (round {}, rev {}): {opinion}（已人工豁免，请勿将原问题反复重报为 P0/P1 阻断项，除非本次新改动引入新的实质缺陷）",
-                        d.finding_id, d.round, d.revision
-                    ));
+    let mut key_order: Vec<(String, String)> = Vec::new();
+    let mut latest_by_key: HashMap<(String, String), (usize, &ReviewFindingDecision)> =
+        HashMap::new();
+    for (idx, d) in decisions.iter().enumerate() {
+        let key = (
+            d.finding_id.to_ascii_lowercase(),
+            normalize_review_finding_title(&d.finding_title),
+        );
+        let rank = (d.round, !d.superseded, d.revision, idx);
+        match latest_by_key.get(&key) {
+            Some(&(prev_idx, prev)) => {
+                let prev_rank = (prev.round, !prev.superseded, prev.revision, prev_idx);
+                if rank > prev_rank {
+                    latest_by_key.insert(key, (idx, d));
                 }
             }
+            None => {
+                key_order.push(key.clone());
+                latest_by_key.insert(key, (idx, d));
+            }
+        }
+    }
+
+    let mut dismissed_lines = Vec::new();
+    let mut confirmed_lines = Vec::new();
+
+    for key in key_order {
+        let Some(&(_, d)) = latest_by_key.get(&key) else {
+            continue;
+        };
+        match d.action {
+            ReviewFindingDecisionAction::Dismiss => {
+                let title = if d.finding_title.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", redact_field(&d.finding_title, 200, extra_secrets))
+                };
+                let opinion = redact_field(&d.opinion, 800, extra_secrets);
+                dismissed_lines.push(format!(
+                    "- [{}]{title} — **DISMISS** (round {}, rev {}): {opinion}（已人工豁免，请勿将原问题反复重报为 P0/P1 阻断项，除非本次新改动引入新的实质缺陷）",
+                    d.finding_id, d.round, d.revision
+                ));
+            }
             ReviewFindingDecisionAction::ConfirmFix => {
-                if d.round == max_round {
+                if d.round == current_round && !d.superseded {
                     let opinion = if d.opinion.trim().is_empty() {
                         "按评审建议修复".to_string()
                     } else {
@@ -2041,6 +2060,7 @@ pub fn build_readonly_review_prompt(
     reverify_scope_frozen: bool,
     supplemental_notes: &[ReviewSupplementalNote],
     finding_decisions: &[ReviewFindingDecision],
+    current_decision_round: u8,
     extra_secrets: &[String],
 ) -> String {
     let mut out = String::new();
@@ -2180,7 +2200,12 @@ pub fn build_readonly_review_prompt(
         }
     }
 
-    append_finding_decisions_section(&mut out, finding_decisions, extra_secrets);
+    append_finding_decisions_section(
+        &mut out,
+        finding_decisions,
+        current_decision_round,
+        extra_secrets,
+    );
     append_supplemental_notes_section(&mut out, supplemental_notes, extra_secrets);
 
     out.push_str("\n## [M1 三维度核查清单]\n");
@@ -3111,7 +3136,7 @@ async fn prepare_review_item_for_dispatch(
     allowed_from: &[WorkspaceReviewCycleStatus],
     target_cycle_status: WorkspaceReviewCycleStatus,
     round: u8,
-    prompt: String,
+    build_prompt: impl FnOnce(&WorkspaceReviewCycle) -> String,
     review_session_key: &str,
     dirty_fp: Option<String>,
     target_commits: BTreeMap<String, String>,
@@ -3234,7 +3259,7 @@ async fn prepare_review_item_for_dispatch(
     let (agent_profile, model, thought_level) =
         resolve_review_profile_model_and_thought(&policy, &ws, src_cfg.as_ref(), fallback_profile);
 
-    let mut final_prompt = prompt;
+    let mut final_prompt = build_prompt(&cycle);
     let missing_notes: Vec<ReviewSupplementalNote> = cycle
         .supplemental_notes
         .iter()
@@ -3348,7 +3373,7 @@ async fn create_and_dispatch_review_item(
     allowed_from: &[WorkspaceReviewCycleStatus],
     target_cycle_status: WorkspaceReviewCycleStatus,
     round: u8,
-    prompt: String,
+    build_prompt: impl FnOnce(&WorkspaceReviewCycle) -> String,
     snapshots: &[WritableRepoSnapshot],
     pending_note: Option<ReviewSupplementalNote>,
 ) -> TaskFlowResult<bool> {
@@ -3364,7 +3389,7 @@ async fn create_and_dispatch_review_item(
         allowed_from,
         target_cycle_status,
         round,
-        prompt,
+        build_prompt,
         &review_session_key,
         dirty_fp,
         target_commits,
@@ -3464,6 +3489,7 @@ fn review_cycles_repo_patch(
         dirty_fingerprint_before,
         review_target_commits,
         barrier_released,
+        supersede_prior_finding_decisions: false,
     }
 }
 
@@ -5301,7 +5327,7 @@ async fn handle_review_finished_lifecycle(
                 acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
             if let Ok(lease) = repo_handle.acquire() {
                 lease
-                    .mark_review_cycle_awaiting_human_with_summary_from(
+                    .mark_review_cycle_awaiting_human_with_new_verdict_from(
                         ctx.workspace_id,
                         &cycle.cycle_id,
                         &[cycle.status],
@@ -5334,6 +5360,25 @@ async fn handle_review_finished_lifecycle(
         let _dispatch_guard =
             acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
         if let Ok(lease) = repo_handle.acquire() {
+            let mut patch = review_cycles_repo_patch(
+                Some(WorkspaceReviewCycleStatus::PendingRemediate),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some(report.verdict)),
+                Some(report.p0_count),
+                Some(report.p1_count),
+                Some(report.p2_count),
+                Some(report.findings),
+                None,
+                Some(report_summary_opt),
+                None,
+                None,
+                Some(false),
+            );
+            patch.supersede_prior_finding_decisions = true;
             lease
                 .transition_review_cycle_status_checked(
                     ctx.workspace_id,
@@ -5342,24 +5387,7 @@ async fn handle_review_finished_lifecycle(
                         WorkspaceReviewCycleStatus::Reviewing,
                         WorkspaceReviewCycleStatus::Reverifying,
                     ],
-                    review_cycles_repo_patch(
-                        Some(WorkspaceReviewCycleStatus::PendingRemediate),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        Some(Some(report.verdict)),
-                        Some(report.p0_count),
-                        Some(report.p1_count),
-                        Some(report.p2_count),
-                        Some(report.findings),
-                        None,
-                        Some(report_summary_opt),
-                        None,
-                        None,
-                        Some(false),
-                    ),
+                    patch,
                 )
                 .await
                 .is_ok()
@@ -5711,23 +5739,6 @@ async fn handle_remediate_finished_lifecycle(
         };
         load_source_scope_summary(&lease, (&source_item, cycle.source_draft_id.as_deref())).await
     };
-    let prompt = build_readonly_review_prompt(
-        &ws,
-        &policy,
-        cycle.source_kind,
-        &scope_summary,
-        cycle.trigger_tier,
-        &cycle.trigger_reasons,
-        reverify_base_commits,
-        &target_commits,
-        &snapshots,
-        &metrics,
-        Some(&cycle.findings),
-        reverify_scope_frozen,
-        &cycle.supplemental_notes,
-        &cycle.finding_decisions,
-        &secrets,
-    );
     let reverify_round = cycle.remediate_round.saturating_add(1);
     if let Err(err) = Box::pin(create_and_dispatch_review_item(
         repo_handle,
@@ -5740,7 +5751,26 @@ async fn handle_remediate_finished_lifecycle(
         &[WorkspaceReviewCycleStatus::Remediating],
         WorkspaceReviewCycleStatus::Reverifying,
         reverify_round,
-        prompt,
+        |latest_cycle| {
+            build_readonly_review_prompt(
+                &ws,
+                &policy,
+                latest_cycle.source_kind,
+                &scope_summary,
+                latest_cycle.trigger_tier,
+                &latest_cycle.trigger_reasons,
+                reverify_base_commits,
+                &target_commits,
+                &snapshots,
+                &metrics,
+                Some(&latest_cycle.findings),
+                reverify_scope_frozen,
+                &latest_cycle.supplemental_notes,
+                &latest_cycle.finding_decisions,
+                current_review_decision_round(latest_cycle),
+                &secrets,
+            )
+        },
         &snapshots,
         None,
     ))
@@ -6303,24 +6333,6 @@ async fn handle_evaluate_new_review_trigger(
         return ReviewCommitDisposition::BarrierHolding;
     }
 
-    let prompt = build_readonly_review_prompt(
-        &ws,
-        &policy,
-        source_kind,
-        &source_scope_summary,
-        tier,
-        &reasons,
-        &base_commits,
-        &target_commits,
-        &snapshots,
-        &metrics,
-        None,
-        false,
-        &[],
-        &[],
-        &secrets,
-    );
-
     if let Err(err) = Box::pin(create_and_dispatch_review_item(
         repo_handle,
         git_handle,
@@ -6332,7 +6344,26 @@ async fn handle_evaluate_new_review_trigger(
         &[WorkspaceReviewCycleStatus::PendingReview],
         WorkspaceReviewCycleStatus::Reviewing,
         1,
-        prompt,
+        |latest_cycle| {
+            build_readonly_review_prompt(
+                &ws,
+                &policy,
+                source_kind,
+                &source_scope_summary,
+                tier,
+                &reasons,
+                &base_commits,
+                &target_commits,
+                &snapshots,
+                &metrics,
+                None,
+                false,
+                &latest_cycle.supplemental_notes,
+                &latest_cycle.finding_decisions,
+                current_review_decision_round(latest_cycle),
+                &secrets,
+            )
+        },
         &snapshots,
         None,
     ))
@@ -7024,26 +7055,7 @@ pub async fn manual_retry_review_cycle(
         WorkspaceReviewCycleStatus::Reviewing
     };
     let round = cycle.remediate_round.saturating_add(1).max(1);
-    let prior_findings = (!cycle.findings.is_empty()).then_some(cycle.findings.as_slice());
     let reverify_scope_frozen = false;
-    let prompt = build_readonly_review_prompt(
-        &ws,
-        &policy,
-        cycle.source_kind,
-        &scope_summary,
-        cycle.trigger_tier,
-        &cycle.trigger_reasons,
-        &cycle.review_base_commits,
-        &target_commits,
-        &snapshots,
-        &metrics,
-        prior_findings,
-        reverify_scope_frozen,
-        &cycle.supplemental_notes,
-        &cycle.finding_decisions,
-        &secrets,
-    );
-
     let started = Box::pin(create_and_dispatch_review_item(
         repo_handle,
         git_handle,
@@ -7055,7 +7067,28 @@ pub async fn manual_retry_review_cycle(
         &[WorkspaceReviewCycleStatus::AwaitingHuman],
         target_status,
         round,
-        prompt,
+        |latest_cycle| {
+            let prior_findings =
+                (!latest_cycle.findings.is_empty()).then_some(latest_cycle.findings.as_slice());
+            build_readonly_review_prompt(
+                &ws,
+                &policy,
+                latest_cycle.source_kind,
+                &scope_summary,
+                latest_cycle.trigger_tier,
+                &latest_cycle.trigger_reasons,
+                &latest_cycle.review_base_commits,
+                &target_commits,
+                &snapshots,
+                &metrics,
+                prior_findings,
+                reverify_scope_frozen,
+                &latest_cycle.supplemental_notes,
+                &latest_cycle.finding_decisions,
+                current_review_decision_round(latest_cycle),
+                &secrets,
+            )
+        },
         &snapshots,
         pending_note_opt,
     ))
@@ -8396,6 +8429,7 @@ mod tests {
             false,
             &[],
             &[],
+            0,
             &secrets,
         );
         assert!(prompt.contains("https://github.com/muidea/task-flow"));
@@ -9796,6 +9830,7 @@ mod tests {
             true,
             &[],
             &[],
+            0,
             &[],
         );
         assert!(frozen_prompt.contains("[SCOPE_FREEZE=true]"));
@@ -9966,6 +10001,7 @@ mod tests {
             false,
             &[],
             &[],
+            0,
             &[],
         );
         assert!(!unfrozen_prompt.contains("[SCOPE_FREEZE=true]"));
@@ -10097,6 +10133,7 @@ mod tests {
             false,
             &[],
             &[],
+            0,
             &secrets,
         );
         assert!(r1.contains("### 预内联变更 Diff 预览（repo `default`: aaa111..bbb222）"));
@@ -10133,6 +10170,7 @@ mod tests {
             true,
             &[],
             &[],
+            0,
             &secrets,
         );
         assert!(
@@ -11032,6 +11070,7 @@ mod tests {
             false,
             &[],
             &[],
+            0,
             &secrets,
         );
         assert!(prompt.contains("https://github.com/muidea/task-flow"));
@@ -11219,6 +11258,7 @@ mod tests {
             false,
             &[],
             &[],
+            0,
             &[],
         );
         assert!(prompt.contains("z/entry_00.md"));
@@ -11317,6 +11357,7 @@ mod tests {
                 false,
                 &[],
                 &[],
+                0,
                 &[],
             )
         };
@@ -11550,6 +11591,7 @@ mod tests {
                     decided_at: "2026-12-30T06:00:00Z".into(),
                     revision: 1,
                     idempotency_key: None,
+                    superseded: false,
                 },
                 ReviewFindingDecision {
                     finding_id: "F-01-3".into(),
@@ -11560,6 +11602,7 @@ mod tests {
                     decided_at: "2026-12-30T06:01:00Z".into(),
                     revision: 2,
                     idempotency_key: None,
+                    superseded: false,
                 },
                 // Stale round 0 decision must not override round 1.
                 ReviewFindingDecision {
@@ -11571,6 +11614,7 @@ mod tests {
                     decided_at: "2026-12-30T05:00:00Z".into(),
                     revision: 1,
                     idempotency_key: None,
+                    superseded: false,
                 },
             ],
             barrier_released: false,
@@ -11624,11 +11668,98 @@ mod tests {
             false,
             &[],
             &cycle.finding_decisions,
+            current_review_decision_round(&cycle),
             &secrets,
         );
         assert!(rev_prompt.contains("## [人工逐项裁决记录]"));
         assert!(rev_prompt.contains("[F-01] first — **DISMISS**"));
         assert!(rev_prompt.contains("[F-01-3] — **CONFIRM_FIX**"));
         assert!(!rev_prompt.contains("my-secret-123"));
+
+        // [F-03] Authoritative latest decision resolution:
+        // 1) R1 DISMISS overturned by R2 CONFIRM_FIX emits ONLY CONFIRM_FIX (no contradiction).
+        // 2) R1 DISMISS ("old reason") updated by R2 DISMISS ("new reason") emits ONLY "new reason".
+        // 3) current_round=2 ignores stale R1 CONFIRM_FIX while preserving R1 DISMISS on untouched finding.
+        let mut f03_buf = String::new();
+        let f03_decisions = vec![
+            ReviewFindingDecision {
+                finding_id: "F-FLIP".into(),
+                action: ReviewFindingDecisionAction::Dismiss,
+                opinion: "r1 waived".into(),
+                finding_title: "flip bug".into(),
+                round: 1,
+                decided_at: "2026-12-30T05:00:00Z".into(),
+                revision: 1,
+                idempotency_key: None,
+                superseded: true,
+            },
+            ReviewFindingDecision {
+                finding_id: "F-FLIP".into(),
+                action: ReviewFindingDecisionAction::ConfirmFix,
+                opinion: "r2 must fix".into(),
+                finding_title: "flip bug".into(),
+                round: 2,
+                decided_at: "2026-12-30T06:00:00Z".into(),
+                revision: 1,
+                idempotency_key: None,
+                superseded: false,
+            },
+            ReviewFindingDecision {
+                finding_id: "F-UPD".into(),
+                action: ReviewFindingDecisionAction::Dismiss,
+                opinion: "old dismiss reason".into(),
+                finding_title: "upd bug".into(),
+                round: 1,
+                decided_at: "2026-12-30T05:00:00Z".into(),
+                revision: 1,
+                idempotency_key: None,
+                superseded: true,
+            },
+            ReviewFindingDecision {
+                finding_id: "F-UPD".into(),
+                action: ReviewFindingDecisionAction::Dismiss,
+                opinion: "latest dismiss reason".into(),
+                finding_title: "upd bug".into(),
+                round: 2,
+                decided_at: "2026-12-30T06:00:00Z".into(),
+                revision: 1,
+                idempotency_key: None,
+                superseded: false,
+            },
+            ReviewFindingDecision {
+                finding_id: "F-OLD-FIX".into(),
+                action: ReviewFindingDecisionAction::ConfirmFix,
+                opinion: "stale confirm from r1".into(),
+                finding_title: "old fix".into(),
+                round: 1,
+                decided_at: "2026-12-30T05:00:00Z".into(),
+                revision: 1,
+                idempotency_key: None,
+                superseded: false,
+            },
+            ReviewFindingDecision {
+                finding_id: "F-KEEP-DIS".into(),
+                action: ReviewFindingDecisionAction::Dismiss,
+                opinion: "still waived".into(),
+                finding_title: "keep dis".into(),
+                round: 1,
+                decided_at: "2026-12-30T05:00:00Z".into(),
+                revision: 1,
+                idempotency_key: None,
+                superseded: false,
+            },
+        ];
+        append_finding_decisions_section(&mut f03_buf, &f03_decisions, 2, &[]);
+        assert!(f03_buf.contains("[F-FLIP] — **CONFIRM_FIX** (round 2, rev 1): r2 must fix"));
+        assert!(!f03_buf.contains("r1 waived"));
+        assert!(
+            f03_buf
+                .contains("[F-UPD] upd bug — **DISMISS** (round 2, rev 1): latest dismiss reason")
+        );
+        assert!(!f03_buf.contains("old dismiss reason"));
+        assert!(!f03_buf.contains("F-OLD-FIX"));
+        assert!(
+            f03_buf.contains("[F-KEEP-DIS] keep dis — **DISMISS** (round 1, rev 1): still waived")
+        );
     }
 }

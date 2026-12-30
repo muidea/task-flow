@@ -179,6 +179,7 @@ pub struct ReviewCycleTransitionPatch {
     pub dirty_fingerprint_before: Option<Option<String>>,
     pub review_target_commits: Option<BTreeMap<String, String>>,
     pub barrier_released: Option<bool>,
+    pub supersede_prior_finding_decisions: bool,
 }
 
 fn is_allowed_review_cycle_transition(
@@ -648,7 +649,7 @@ impl TaskFlowRepo {
         let pos = current
             .finding_decisions
             .iter()
-            .position(|d| d.finding_id == finding_id && d.round == cur_round);
+            .position(|d| d.finding_id == finding_id && d.round == cur_round && !d.superseded);
 
         // Check idempotency key BEFORE optimistic revision check so retries with the original
         // expected_revision replay safely after the first write already bumped revision.
@@ -685,13 +686,15 @@ impl TaskFlowRepo {
             decided_at: now_utc_str(),
             revision: current_rev.saturating_add(1),
             idempotency_key,
+            superseded: false,
         };
         if let Some(idx) = pos {
             current.finding_decisions[idx] = saved.clone();
         } else {
             if current.finding_decisions.len() >= MAX_REVIEW_FINDING_DECISIONS_PER_CYCLE {
                 if let Some(prune_idx) = current.finding_decisions.iter().position(|d| {
-                    d.round < cur_round && d.action != ReviewFindingDecisionAction::Dismiss
+                    (d.superseded || d.round < cur_round)
+                        && d.action != ReviewFindingDecisionAction::Dismiss
                 }) {
                     current.finding_decisions.remove(prune_idx);
                 } else {
@@ -755,7 +758,7 @@ impl TaskFlowRepo {
         let pos = current
             .finding_decisions
             .iter()
-            .position(|d| d.finding_id == finding_id && d.round == cur_round);
+            .position(|d| d.finding_id == finding_id && d.round == cur_round && !d.superseded);
         let current_rev = pos
             .map(|i| current.finding_decisions[i].revision)
             .unwrap_or(0);
@@ -964,6 +967,7 @@ impl TaskFlowRepo {
         let last_p1_count = patch.last_p1_count.unwrap_or(current.last_p1_count);
         let last_p2_count = patch.last_p2_count.unwrap_or(current.last_p2_count);
         let findings = patch.findings.unwrap_or(current.findings);
+        let mut finding_decisions = current.finding_decisions;
         let is_new_verdict = patch.last_verdict.is_some()
             && last_verdict.is_some()
             && matches!(
@@ -974,6 +978,11 @@ impl TaskFlowRepo {
                 target_status,
                 WorkspaceReviewCycleStatus::Reviewing | WorkspaceReviewCycleStatus::Reverifying
             );
+        if is_new_verdict && patch.supersede_prior_finding_decisions {
+            for d in &mut finding_decisions {
+                d.superseded = true;
+            }
+        }
         let now = now_utc_str();
         let mut initial_p0_count = current.initial_p0_count;
         let mut initial_p1_count = current.initial_p1_count;
@@ -1036,6 +1045,8 @@ impl TaskFlowRepo {
         };
 
         let findings_json = serde_json::to_string(&findings).unwrap_or_else(|_| "[]".into());
+        let finding_decisions_json =
+            serde_json::to_string(&finding_decisions).unwrap_or_else(|_| "[]".into());
         let target_commits_json =
             serde_json::to_string(&review_target_commits).unwrap_or_else(|_| "{}".into());
 
@@ -1057,6 +1068,7 @@ impl TaskFlowRepo {
                 initial_p2_count = ?,
                 round_metrics_json = ?,
                 findings_json = ?,
+                finding_decisions_json = ?,
                 escalation_reason = ?,
                 last_summary = ?,
                 dirty_fingerprint_before = ?,
@@ -1084,6 +1096,7 @@ impl TaskFlowRepo {
         .bind(initial_p2_count as i64)
         .bind(round_metrics_json)
         .bind(findings_json)
+        .bind(finding_decisions_json)
         .bind(escalation_reason)
         .bind(last_summary)
         .bind(dirty_fingerprint_before)
@@ -1436,6 +1449,45 @@ impl TaskFlowRepo {
                 escalation_reason: Some(Some(reason.trim().to_string())),
                 last_summary: patch_summary,
                 barrier_released: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mark_review_cycle_awaiting_human_with_new_verdict_from(
+        &self,
+        workspace_id: &str,
+        cycle_id: &str,
+        allowed_from: &[WorkspaceReviewCycleStatus],
+        reason: &str,
+        verdict: Option<ReviewVerdict>,
+        p0_count: u32,
+        p1_count: u32,
+        p2_count: u32,
+        findings: Vec<ReviewFinding>,
+        last_summary: Option<&str>,
+    ) -> TaskFlowResult<WorkspaceReviewCycle> {
+        let patch_summary = last_summary.map(|raw| {
+            let clean = raw.trim();
+            (!clean.is_empty()).then(|| clean.to_string())
+        });
+        self.transition_review_cycle_status_checked(
+            workspace_id,
+            cycle_id,
+            allowed_from,
+            ReviewCycleTransitionPatch {
+                next_status: Some(WorkspaceReviewCycleStatus::AwaitingHuman),
+                last_verdict: Some(verdict),
+                last_p0_count: Some(p0_count),
+                last_p1_count: Some(p1_count),
+                last_p2_count: Some(p2_count),
+                findings: Some(findings),
+                escalation_reason: Some(Some(reason.trim().to_string())),
+                last_summary: patch_summary,
+                barrier_released: Some(false),
+                supersede_prior_finding_decisions: true,
                 ..Default::default()
             },
         )
