@@ -6459,6 +6459,11 @@ impl BuiltinGitService {
         let guard = ws_lock.read_owned().await;
         let repo = self.repo_path(&clean)?;
         if !Self::bare_repo_initialized(&repo) {
+            if let Some(ref sha) = pref_sha {
+                return Err(TaskFlowError::GitSyncFailed(format!(
+                    "workspace '{clean}' BuiltinGit repo is not initialized on disk for authoritative head commit '{sha}'"
+                )));
+            }
             let pack = Self::build_packfile_from_objects(&[])?;
             return Ok((
                 pack,
@@ -10444,5 +10449,39 @@ mod tests {
             )
             .await;
         assert!(matches!(missing, Err(TaskFlowError::GitSyncFailed(_))));
+
+        // [F-03] Uninitialized bare repo with an authoritative head SHA fails explicitly
+        // in both FullHistory and HeadSnapshot modes, while None still yields an empty pack.
+        let uninit_full = svc
+            .export_portability_pack_with_head(
+                "WS-UNINIT-REPO",
+                "master",
+                Some("ws/WS-UNINIT-REPO/epoch-1"),
+                Some(&"f".repeat(40)),
+                WorkspaceGitHistoryMode::FullHistory,
+            )
+            .await;
+        assert!(matches!(uninit_full, Err(TaskFlowError::GitSyncFailed(_))));
+        let uninit_snap = svc
+            .export_portability_pack_with_head(
+                "WS-UNINIT-REPO",
+                "master",
+                Some("ws/WS-UNINIT-REPO/epoch-1"),
+                Some(&"f".repeat(40)),
+                WorkspaceGitHistoryMode::HeadSnapshot,
+            )
+            .await;
+        assert!(matches!(uninit_snap, Err(TaskFlowError::GitSyncFailed(_))));
+        let (_empty_pack, empty_refs) = svc
+            .export_portability_pack_with_head(
+                "WS-UNINIT-REPO",
+                "master",
+                None,
+                None,
+                WorkspaceGitHistoryMode::FullHistory,
+            )
+            .await
+            .unwrap();
+        assert!(empty_refs.branches.is_empty());
     }
 }

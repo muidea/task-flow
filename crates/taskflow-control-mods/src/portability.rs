@@ -138,27 +138,6 @@ impl PortabilityCoordinator {
         format!("{prefix}-{}", raw[..10].to_ascii_uppercase())
     }
 
-    fn ws_default_branch(ws: &Workspace) -> String {
-        let base_ref = match &ws.git_source {
-            GitRepoSource::BuiltinManaged { base_ref }
-            | GitRepoSource::External { base_ref, .. } => base_ref.as_str(),
-        };
-        let trimmed = base_ref.trim();
-        if trimmed.is_empty() {
-            "master".to_string()
-        } else {
-            trimmed.to_string()
-        }
-    }
-
-    fn ws_git_source_kind(ws: &Workspace) -> String {
-        match ws.git_source {
-            GitRepoSource::BuiltinManaged { .. } => "BUILTIN",
-            GitRepoSource::External { .. } => "EXTERNAL",
-        }
-        .to_string()
-    }
-
     fn ws_pds_layout_mode(ws: &Workspace) -> Option<String> {
         ws.process_data_store.as_ref().map(|pds| {
             if pds.is_multi_repo() {
@@ -823,67 +802,45 @@ impl PortabilityCoordinator {
             .await;
         let redaction_hits = scrub_snapshot_secrets(&mut snapshot, &mut dep_manifest, &secrets);
 
-        let default_branch = Self::ws_default_branch(&ws);
-        let head_commit_sha = ws
-            .head_commit_sha
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let head_branch: Option<String> = snapshot
-            .authoritative_workspace_states
-            .iter()
-            .find(|row| {
-                ws.head_state_id.as_deref().is_some_and(|hid| {
-                    row.get("state_id")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|sid| sid == hid)
-                })
-            })
-            .or_else(|| {
-                head_commit_sha.and_then(|sha| {
-                    snapshot.authoritative_workspace_states.iter().find(|row| {
-                        row.get("git_commit_sha")
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|cs| cs.trim().eq_ignore_ascii_case(sha))
-                    })
-                })
-            })
-            .or_else(|| {
-                snapshot
-                    .authoritative_workspace_states
-                    .iter()
-                    .max_by_key(|row| {
-                        let ep = row
-                            .get("epoch")
-                            .and_then(serde_json::Value::as_i64)
-                            .unwrap_or(0);
-                        let rev = row
-                            .get("context_revision")
-                            .and_then(serde_json::Value::as_i64)
-                            .unwrap_or(0);
-                        (ep, rev)
-                    })
-            })
-            .and_then(|row| {
-                row.get("git_branch")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            })
-            .or_else(|| {
-                (ws.current_epoch > 0)
-                    .then(|| format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch))
-            });
-        let (pack_bytes, git_refs) = git
-            .export_portability_pack_with_head(
-                ws_id,
-                &default_branch,
-                head_branch.as_deref(),
-                head_commit_sha,
-                git_history_mode,
-            )
-            .await?;
+        let effective_git_source: GitRepoSource = snapshot
+            .workspace
+            .get("git_source_json")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|raw| serde_json::from_str::<GitRepoSource>(raw).ok())
+            .unwrap_or_else(|| ws.git_source.clone());
+        let default_branch = {
+            let base_ref = match &effective_git_source {
+                GitRepoSource::BuiltinManaged { base_ref }
+                | GitRepoSource::External { base_ref, .. } => base_ref.as_str(),
+            };
+            let trimmed = base_ref.trim();
+            if trimmed.is_empty() {
+                "master".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let (head_branch, head_commit_sha) =
+            extract_export_head_anchor_from_snapshot(&snapshot, ws_id, ws.current_epoch);
+        let (pack_bytes, git_refs) =
+            if matches!(effective_git_source, GitRepoSource::BuiltinManaged { .. }) {
+                git.export_portability_pack_with_head(
+                    ws_id,
+                    &default_branch,
+                    head_branch.as_deref(),
+                    head_commit_sha.as_deref(),
+                    git_history_mode,
+                )
+                .await?
+            } else {
+                (
+                    Vec::new(),
+                    ExportGitRefs {
+                        default_branch: default_branch.clone(),
+                        ..Default::default()
+                    },
+                )
+            };
 
         let now_str = Utc::now().to_rfc3339();
         let origin_ws_name = snapshot
@@ -898,6 +855,11 @@ impl PortabilityCoordinator {
             .and_then(|v| v.as_str())
             .unwrap_or(&ws.owner_group)
             .to_string();
+        let git_source_kind = match effective_git_source {
+            GitRepoSource::BuiltinManaged { .. } => "BUILTIN",
+            GitRepoSource::External { .. } => "EXTERNAL",
+        }
+        .to_string();
         let manifest = ExportBundleManifest {
             bundle_schema_version: PORTABILITY_BUNDLE_SCHEMA_VERSION,
             min_taskflow_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -908,7 +870,7 @@ impl PortabilityCoordinator {
             origin_workspace_id: ws.workspace_id.clone(),
             origin_workspace_name: origin_ws_name,
             origin_owner_group,
-            git_source_kind: Self::ws_git_source_kind(&ws),
+            git_source_kind,
             pds_layout_mode: Self::ws_pds_layout_mode(&ws),
             counts: snapshot.counts(),
             redaction_hits,
@@ -1512,26 +1474,33 @@ impl PortabilityCoordinator {
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let has_git_payload = !pack_bytes.is_empty() || !git_refs.branches.is_empty();
+            let pkg_sha_opt = effective_git_refs
+                .packaged_head_commit_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let orig_sha_opt = git_refs
+                .original_head_commit_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let head_verify_err: Option<TaskFlowError> = match manifest.git_history_mode {
                 WorkspaceGitHistoryMode::FullHistory => {
-                    if let Some(snap_sha) = snapshot_head_sha
-                        && has_git_payload
-                    {
+                    if let Some(snap_sha) = snapshot_head_sha {
                         match git
                             .staged_repo_contains_commit(&staged_repo_dir, snap_sha)
                             .await
                         {
                             Ok(true) => {
-                                if effective_git_refs
-                                    .packaged_head_commit_sha
+                                if pkg_sha_opt
                                     .as_deref()
                                     .is_some_and(|p| !p.eq_ignore_ascii_case(snap_sha))
                                 {
                                     tracing::warn!(
                                         workspace_id = %plan.target_ws_id,
                                         snapshot_head = %snap_sha,
-                                        packaged_head = ?effective_git_refs.packaged_head_commit_sha,
+                                        packaged_head = ?pkg_sha_opt,
                                         "preserving snapshot authoritative head_commit_sha over legacy FULL_HISTORY git/refs.json"
                                     );
                                 }
@@ -1544,9 +1513,7 @@ impl PortabilityCoordinator {
                             ))),
                             Err(err) => Some(err),
                         }
-                    } else if let Some(ref pkg_sha) = effective_git_refs.packaged_head_commit_sha
-                        && has_git_payload
-                    {
+                    } else if let Some(ref pkg_sha) = pkg_sha_opt {
                         match git
                             .staged_repo_contains_commit(&staged_repo_dir, pkg_sha)
                             .await
@@ -1562,20 +1529,33 @@ impl PortabilityCoordinator {
                     }
                 }
                 WorkspaceGitHistoryMode::HeadSnapshot => {
-                    let orig_sha = git_refs
-                        .original_head_commit_sha
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let (Some(snap_sha), Some(orig_sha)) = (snapshot_head_sha, orig_sha)
-                        && !orig_sha.eq_ignore_ascii_case(snap_sha)
-                    {
-                        Some(TaskFlowError::InvalidRequest(format!(
-                            "HEAD_SNAPSHOT bundle snapshotted commit '{orig_sha}' instead of workspace authoritative head '{snap_sha}'; upgrade source node or re-export with FULL_HISTORY"
-                        )))
-                    } else if let Some(ref pkg_sha) = effective_git_refs.packaged_head_commit_sha
-                        && has_git_payload
-                    {
+                    if let Some(snap_sha) = snapshot_head_sha {
+                        match orig_sha_opt {
+                            None => Some(TaskFlowError::InvalidRequest(format!(
+                                "HEAD_SNAPSHOT bundle is missing original_head_commit_sha for workspace authoritative head '{snap_sha}'; upgrade source node or re-export with FULL_HISTORY"
+                            ))),
+                            Some(orig_sha) if !orig_sha.eq_ignore_ascii_case(snap_sha) => {
+                                Some(TaskFlowError::InvalidRequest(format!(
+                                    "HEAD_SNAPSHOT bundle snapshotted commit '{orig_sha}' instead of workspace authoritative head '{snap_sha}'; upgrade source node or re-export with FULL_HISTORY"
+                                )))
+                            }
+                            Some(_) => match pkg_sha_opt {
+                                None => Some(TaskFlowError::InvalidRequest(format!(
+                                    "HEAD_SNAPSHOT bundle is missing packaged_head_commit_sha for workspace authoritative head '{snap_sha}'"
+                                ))),
+                                Some(ref pkg_sha) => match git
+                                    .staged_repo_contains_commit(&staged_repo_dir, pkg_sha)
+                                    .await
+                                {
+                                    Ok(true) => None,
+                                    Ok(false) => Some(TaskFlowError::InvalidRequest(format!(
+                                        "HEAD_SNAPSHOT bundle is missing packaged head commit '{pkg_sha}' in git/repo.pack"
+                                    ))),
+                                    Err(err) => Some(err),
+                                },
+                            },
+                        }
+                    } else if let Some(ref pkg_sha) = pkg_sha_opt {
                         match git
                             .staged_repo_contains_commit(&staged_repo_dir, pkg_sha)
                             .await
@@ -2148,4 +2128,120 @@ pub(crate) async fn get_workspace_portability_audits(
 fn _assert_send_sync() {
     fn assert_ss<T: Send + Sync>() {}
     assert_ss::<Arc<PortabilityCoordinator>>();
+}
+
+fn extract_export_head_anchor_from_snapshot(
+    snapshot: &taskflow_storage::WorkspacePortabilitySnapshot,
+    fallback_ws_id: &str,
+    fallback_current_epoch: i64,
+) -> (Option<String>, Option<String>) {
+    let head_commit_sha = snapshot
+        .workspace
+        .get("head_commit_sha")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let head_state_id = snapshot
+        .workspace
+        .get("head_state_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let head_branch = snapshot
+        .authoritative_workspace_states
+        .iter()
+        .find(|row| {
+            head_state_id.is_some_and(|hid| {
+                row.get("state_id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|sid| sid.trim() == hid)
+            })
+        })
+        .or_else(|| {
+            head_commit_sha.as_deref().and_then(|sha| {
+                snapshot.authoritative_workspace_states.iter().find(|row| {
+                    row.get("git_commit_sha")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|cs| cs.trim().eq_ignore_ascii_case(sha))
+                })
+            })
+        })
+        .or_else(|| {
+            snapshot
+                .authoritative_workspace_states
+                .iter()
+                .max_by_key(|row| {
+                    let ep = row
+                        .get("epoch")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0);
+                    let rev = row
+                        .get("context_revision")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0);
+                    (ep, rev)
+                })
+        })
+        .and_then(|row| {
+            row.get("git_branch")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            (fallback_current_epoch > 0)
+                .then(|| format!("ws/{fallback_ws_id}/epoch-{fallback_current_epoch}"))
+        });
+    (head_branch, head_commit_sha)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn f01_extract_export_head_anchor_uses_snapshot_over_stale_ws() {
+        let c_old = "1111111111111111111111111111111111111111";
+        let c_new = "2222222222222222222222222222222222222222";
+        let mut ws_row = BTreeMap::new();
+        ws_row.insert("head_commit_sha".to_string(), json!(c_new));
+        ws_row.insert("head_state_id".to_string(), json!("st-new"));
+        ws_row.insert("current_epoch".to_string(), json!(0));
+
+        let mut st_old = BTreeMap::new();
+        st_old.insert("state_id".to_string(), json!("st-old"));
+        st_old.insert("epoch".to_string(), json!(1));
+        st_old.insert("context_revision".to_string(), json!(1));
+        st_old.insert("git_branch".to_string(), json!("ws/WS-CONC/epoch-1"));
+        st_old.insert("git_commit_sha".to_string(), json!(c_old));
+
+        let mut st_new = BTreeMap::new();
+        st_new.insert("state_id".to_string(), json!("st-new"));
+        st_new.insert("epoch".to_string(), json!(2));
+        st_new.insert("context_revision".to_string(), json!(2));
+        st_new.insert("git_branch".to_string(), json!("ws/WS-CONC/epoch-2"));
+        st_new.insert("git_commit_sha".to_string(), json!(c_new));
+
+        let snap = taskflow_storage::WorkspacePortabilitySnapshot {
+            workspace: ws_row.clone(),
+            authoritative_workspace_states: vec![st_old, st_new],
+            ..Default::default()
+        };
+        let (branch, sha) = extract_export_head_anchor_from_snapshot(&snap, "WS-CONC", 1);
+        assert_eq!(branch.as_deref(), Some("ws/WS-CONC/epoch-2"));
+        assert_eq!(sha.as_deref(), Some(c_new));
+
+        // When authoritative_workspace_states is empty, fall back to ws.current_epoch.
+        let empty_snap = taskflow_storage::WorkspacePortabilitySnapshot {
+            workspace: ws_row,
+            ..Default::default()
+        };
+        let (fallback_br, fallback_sha) =
+            extract_export_head_anchor_from_snapshot(&empty_snap, "WS-CONC", 1);
+        assert_eq!(fallback_br.as_deref(), Some("ws/WS-CONC/epoch-1"));
+        assert_eq!(fallback_sha.as_deref(), Some(c_new));
+    }
 }

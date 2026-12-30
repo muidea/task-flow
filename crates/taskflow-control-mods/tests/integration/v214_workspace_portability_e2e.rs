@@ -4312,6 +4312,174 @@ async fn v214_epoch_branch_ahead_of_master_roundtrip_full_history_head_snapshot_
     assert!(b.repo.get_workspace("WS-EPOCH-LEG-SNAP").await.is_err());
     assert!(!b.repos_dir.join("WS-EPOCH-LEG-SNAP.git").exists());
 
+    // Subcase E ([F-02]): Fail-closed when Git payload is empty or HeadSnapshot lacks
+    // original_head_commit_sha / packaged_head_commit_sha while snapshot has head_commit_sha = c3.
+    let empty_refs_bytes = serde_json::to_vec_pretty(&ExportGitRefs {
+        default_branch: "master".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let e1_bundle = repack_bundle_with_overrides(
+        &full_bundle,
+        BTreeMap::from([
+            ("git/repo.pack".to_string(), Vec::new()),
+            ("git/refs.json".to_string(), empty_refs_bytes.clone()),
+        ]),
+    );
+    let e1_ins = b.inspect_ok(e1_bundle).await;
+    let e1_resp = b
+        .apply_raw(
+            &e1_ins.staging_id,
+            &WorkspaceImportApplyRequest {
+                id_strategy: WorkspaceImportIdStrategy::RemapIds,
+                target_workspace_id: Some("WS-EPOCH-E1-EMPTY-FULL".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(e1_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(
+        b.repo
+            .get_workspace("WS-EPOCH-E1-EMPTY-FULL")
+            .await
+            .is_err()
+    );
+    assert!(!b.repos_dir.join("WS-EPOCH-E1-EMPTY-FULL.git").exists());
+
+    let e2_bundle = repack_bundle_with_overrides(
+        &snap_bundle,
+        BTreeMap::from([
+            ("git/repo.pack".to_string(), Vec::new()),
+            ("git/refs.json".to_string(), empty_refs_bytes),
+        ]),
+    );
+    let e2_ins = b.inspect_ok(e2_bundle).await;
+    let e2_resp = b
+        .apply_raw(
+            &e2_ins.staging_id,
+            &WorkspaceImportApplyRequest {
+                id_strategy: WorkspaceImportIdStrategy::RemapIds,
+                target_workspace_id: Some("WS-EPOCH-E2-EMPTY-SNAP".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(e2_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(
+        b.repo
+            .get_workspace("WS-EPOCH-E2-EMPTY-SNAP")
+            .await
+            .is_err()
+    );
+    assert!(!b.repos_dir.join("WS-EPOCH-E2-EMPTY-SNAP.git").exists());
+
+    let mut e3_refs: ExportGitRefs =
+        serde_json::from_slice(&leg_snap_files["git/refs.json"]).unwrap();
+    e3_refs.original_head_commit_sha = Some(c3.commit_sha.clone());
+    e3_refs.packaged_head_commit_sha = None;
+    let e3_bundle = repack_bundle_with_overrides(
+        &snap_bundle,
+        BTreeMap::from([(
+            "git/refs.json".to_string(),
+            serde_json::to_vec_pretty(&e3_refs).unwrap(),
+        )]),
+    );
+    let e3_ins = b.inspect_ok(e3_bundle).await;
+    let e3_resp = b
+        .apply_raw(
+            &e3_ins.staging_id,
+            &WorkspaceImportApplyRequest {
+                id_strategy: WorkspaceImportIdStrategy::RemapIds,
+                target_workspace_id: Some("WS-EPOCH-E3-NO-PKG".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(e3_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(b.repo.get_workspace("WS-EPOCH-E3-NO-PKG").await.is_err());
+    assert!(!b.repos_dir.join("WS-EPOCH-E3-NO-PKG.git").exists());
+
+    // Subcase F ([F-03]): External workspace exports cleanly with no local bare repo,
+    // whereas BuiltinManaged workspace with deleted bare repo fails export explicitly.
+    let mut ext_ws_req = base_create_ws_req("WS-EPOCH-EXT", "External Export WS");
+    ext_ws_req.git_source = GitRepoSource::External {
+        repo_url: "https://example.com/team/ext.git".into(),
+        base_ref: "main".into(),
+        credential_ref: None,
+    };
+    a.repo.create_workspace(ext_ws_req, None).await.unwrap();
+    let ext_bound = a
+        .bind_ws_to_node("WS-EPOCH-EXT", "node-epoch-ext", WorkspaceStatus::Paused)
+        .await;
+    a.repo
+        .commit_authoritative_state(
+            "WS-EPOCH-EXT",
+            CommitWorkspaceStateRequest {
+                epoch: ext_bound.current_epoch,
+                context_revision: 1,
+                instance_token: ext_bound.instance_token.unwrap(),
+                git_branch: "main".into(),
+                git_commit_sha: "a".repeat(40),
+                context_digest_sha256: sha256_hex(b"ext-head"),
+                trigger_task_id: None,
+                trigger_item_id: None,
+                active_item_cursor: json!({}),
+                purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
+                committed_by_node: Some("node-epoch-ext".into()),
+                commit_reason: CommitReason::PeriodicSafepoint,
+                item_status: None,
+                item_progress_pct: None,
+                structured_outcome: None,
+                guard_runs: vec![],
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: vec![],
+                runtime_seq: 1,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+                turn_telemetry: None,
+                diagnostic_snapshot: None,
+                data_repo_export_snapshots: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let (ext_bundle, _, _) = a
+        .export_bundle(
+            "WS-EPOCH-EXT",
+            &WorkspaceExportRequest {
+                export_mode: WorkspaceExportMode::Clone,
+                git_history_mode: WorkspaceGitHistoryMode::HeadSnapshot,
+                ..Default::default()
+            },
+        )
+        .await;
+    let (_d_ext, ext_files) = extract_bundle_to_temp(&ext_bundle);
+    assert!(ext_files["git/repo.pack"].is_empty());
+
+    fs::remove_dir_all(a.repos_dir.join(format!("{ws_id}.git"))).unwrap();
+    let missing_repo_resp = a
+        .client
+        .post(format!("{}/api/v1/workspaces/{ws_id}/export", a.base_url))
+        .header("Authorization", a.auth())
+        .json(&WorkspaceExportRequest {
+            export_mode: WorkspaceExportMode::Clone,
+            git_history_mode: WorkspaceGitHistoryMode::FullHistory,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        !missing_repo_resp.status().is_success(),
+        "expected non-2xx when BuiltinManaged bare repo is missing, got {}",
+        missing_repo_resp.status()
+    );
+
     a.shutdown().await;
     b.shutdown().await;
 }
