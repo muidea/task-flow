@@ -966,6 +966,37 @@ impl TaskFlowRepo {
         }
         Ok(any_cold_flipped)
     }
+
+    #[doc(hidden)]
+    pub async fn drop_shared_context_table_for_in_memory_test(
+        &self,
+        table: &str,
+    ) -> TaskFlowResult<()> {
+        let dbs: Vec<(i64, String, String)> = sqlx::query_as("PRAGMA database_list")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        if dbs.is_empty() || dbs.iter().any(|(_, _, file)| !file.is_empty()) {
+            return Err(TaskFlowError::InvalidRequest(
+                "drop_shared_context_table_for_in_memory_test requires sqlite::memory:".into(),
+            ));
+        }
+        let drop_sql = match table {
+            "workspaces" => "DROP TABLE workspaces",
+            "workspace_context_exports" => "DROP TABLE workspace_context_exports",
+            "workspace_shared_context_bindings" => "DROP TABLE workspace_shared_context_bindings",
+            other => {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "unsupported test table '{other}'"
+                )));
+            }
+        };
+        sqlx::query(drop_sql)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
