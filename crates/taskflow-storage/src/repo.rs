@@ -5100,6 +5100,12 @@ impl TaskFlowRepo {
             .await
             .map_err(db_err)?;
 
+        sqlx::query("DELETE FROM workspace_file_shares WHERE workspace_id = ?")
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+
         sqlx::query("DELETE FROM workspaces WHERE workspace_id = ?")
             .bind(workspace_id)
             .execute(&mut *tx)

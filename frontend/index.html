@@ -2250,6 +2250,58 @@
     </div>
   </div>
 
+  <!-- Workspace Single-File Temporary Share Modal -->
+  <div id="fe-file-share-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-[55]">
+    <div class="bg-white rounded-2xl max-w-lg w-full max-h-[85vh] flex flex-col overflow-hidden shadow-2xl text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 bg-sky-50/70 flex items-center justify-between gap-2 shrink-0">
+        <div class="min-w-0">
+          <h3 class="text-sm font-bold text-slate-900">临时分享单文件</h3>
+          <p id="fe-share-file-sub" class="text-[11px] text-slate-600 font-mono truncate mt-0.5">--</p>
+        </div>
+        <button type="button" data-close-modal="fe-file-share-modal" class="px-2 py-0.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 shrink-0">×</button>
+      </div>
+      <div id="fe-file-share-body" class="flex-1 overflow-y-auto p-5 space-y-4">
+        <div id="fe-share-status-banner" class="hidden px-3 py-2 rounded-lg border text-[11px]"></div>
+        <div id="fe-share-link-box" class="hidden p-3 rounded-xl border border-sky-200 bg-sky-50/50 space-y-2">
+          <div class="flex items-center gap-1.5">
+            <input id="fe-share-url-input" type="text" readonly class="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-mono text-[11px] text-slate-800 focus:outline-none focus:border-sky-500" />
+            <button type="button" id="fe-share-copy-btn" class="px-2.5 py-1.5 rounded-lg bg-sky-600 text-white font-semibold hover:bg-sky-700 shrink-0">复制链接</button>
+          </div>
+          <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span id="fe-share-link-meta" class="text-slate-600">--</span>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button type="button" id="fe-share-copy-dl-btn" class="px-2 py-1 rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 font-medium">复制下载链接</button>
+              <a id="fe-share-open-link" href="#" target="_blank" rel="noopener noreferrer" class="px-2 py-1 rounded border border-sky-200 bg-white text-sky-700 hover:bg-sky-50 font-medium">直接访问</a>
+            </div>
+          </div>
+        </div>
+        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <label for="fe-share-ttl-select" class="text-slate-700 font-medium shrink-0">有效期</label>
+            <select id="fe-share-ttl-select" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-800 focus:outline-none focus:border-sky-500">
+              <option value="900">15 分钟</option>
+              <option value="3600">1 小时</option>
+              <option value="86400" selected>24 小时（默认）</option>
+              <option value="604800">7 天</option>
+            </select>
+            <button type="button" id="fe-share-regenerate-btn" class="ml-auto px-3 py-1.5 rounded-lg border border-sky-300 bg-white text-sky-700 hover:bg-sky-50 font-semibold disabled:opacity-50 disabled:cursor-not-allowed">生成新链接并复制</button>
+          </div>
+          <p class="text-[11px] text-slate-500">访问链接将直接返回目标文件原始内容（不含 Web 控制台或附件框架）；HTML/SVG/XML 默认启用无脚本安全沙箱，链接随时可撤销。</p>
+        </div>
+        <div class="space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-semibold text-slate-800">当前有效分享 <span id="fe-share-active-count" class="text-slate-500 font-normal">(0)</span></span>
+            <button type="button" id="fe-share-revoke-all-btn" class="hidden px-2 py-0.5 rounded border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 text-[11px] font-medium disabled:opacity-50 disabled:cursor-not-allowed">撤销全部</button>
+          </div>
+          <div id="fe-share-list" class="space-y-1.5"></div>
+        </div>
+      </div>
+      <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
+        <button type="button" data-close-modal="fe-file-share-modal" class="px-4 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Markdown / Supplemental Doc Preview Modal -->
   <div id="md-preview-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-50">
     <div class="bg-white rounded-2xl max-w-3xl w-full max-h-[85vh] flex flex-col overflow-hidden shadow-2xl text-xs">

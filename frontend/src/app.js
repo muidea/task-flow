@@ -552,6 +552,24 @@ const state = {
   openWsId: null,
   wsDetail: null,
   wsDetailCtx: null,
+  feFileShare: {
+    open: false,
+    wsId: null,
+    scope: 'workspace',
+    repoId: '',
+    source: 'auto',
+    path: '',
+    ttlSecs: 86400,
+    creating: false,
+    loadingList: false,
+    revokingIds: new Set(),
+    revokingAll: false,
+    reqSeq: 0,
+    latestShare: null,
+    shares: [],
+    statusMessage: '',
+    statusError: '',
+  },
   wsStatesCacheById: {},
   wdDocsOpen: false,
   wdAdvOpen: false,
@@ -1095,6 +1113,14 @@ function setModalBusyUi(modalId, submitBtnId, busy) {
 function closeModal(id) {
   if (id === 'confirm-modal' && state._confirmBusy) return;
   if (id === 'manual-todo-modal' && state.manualTodoSubmitting) return;
+  if (
+    id === 'fe-file-share-modal' &&
+    (state.feFileShare?.creating ||
+      state.feFileShare?.revokingAll ||
+      (state.feFileShare?.revokingIds?.size || 0) > 0)
+  ) {
+    return;
+  }
   if (id === 'resource-editor-modal' && state.resEditorSubmitting) return;
   if (id === 'credential-editor-modal' && state.credEditorSubmitting) return;
   if (id === 'credential-rotate-modal' && state.credRotateSubmitting) return;
@@ -1279,6 +1305,8 @@ function closeModal(id) {
     state.manualTodoTarget = null;
     state.manualTodoSubmitting = false;
     setManualTodoModalBusyUi(false);
+  } else if (id === 'fe-file-share-modal') {
+    resetFeFileShareModalState();
   } else if (id === 'skp-editor-modal') {
     state.skpEditorState.reqSeq = (state.skpEditorState.reqSeq || 0) + 1;
     state.skpEditorState.loading = false;
@@ -5623,9 +5651,13 @@ function teardownWorkspaceFilesView() {
   if (card) {
     card.className = 'bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col overflow-hidden h-[calc(100vh-275px)] min-h-[540px]';
   }
+  if (typeof resetFeFileShareModalState === 'function') {
+    resetFeFileShareModalState();
+  }
   if (typeof closeModal === 'function') {
     closeModal('fe-file-op-modal');
     closeModal('fe-conflict-modal');
+    closeModal('fe-file-share-modal');
   }
   const feScrollEl = document.getElementById('fe-content-scroll');
   if (feScrollEl) {
@@ -33986,6 +34018,369 @@ function feRenderStatusBanners(w, treeResp) {
   }
 }
 
+function feIsBlockedSharePath(scope, relPath) {
+  const clean = String(relPath || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+  if (!clean) return true;
+  if (clean === '.git' || clean.startsWith('.git/') || clean.includes('/.git/') || clean.endsWith('/.git')) {
+    return true;
+  }
+  if (scope === 'data') return false;
+  if (clean === '.taskflow/runtime_state.json') return true;
+  const bases =
+    scope === 'tmp'
+      ? ['runtime', '.taskflow/runtime', 'tmp/.taskflow-runtime']
+      : ['.taskflow/runtime', 'tmp/.taskflow-runtime'];
+  for (const base of bases) {
+    if (
+      clean === base ||
+      clean.startsWith(`${base}/`) ||
+      clean === `${base}.staging` ||
+      clean.startsWith(`${base}.staging/`) ||
+      clean === `${base}.old` ||
+      clean.startsWith(`${base}.old/`)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function feEffectiveShareSource() {
+  if (feState.scope === 'data' || feState.scope === 'tmp') return 'live';
+  if (feState.requestedSource === 'git') return 'git';
+  return 'auto';
+}
+
+function resolveFileShareFullUrl(resp, { download = false } = {}) {
+  let baseUrl = '';
+  const origin =
+    typeof window !== 'undefined' && window.location && window.location.origin
+      ? String(window.location.origin).replace(/\/+$/, '')
+      : '';
+  if (resp && resp.share_path && origin && origin !== 'null') {
+    baseUrl = `${origin}${resp.share_path}`;
+  } else if (resp && resp.share_url) {
+    baseUrl = String(resp.share_url);
+  } else if (resp && resp.share_path) {
+    baseUrl = String(resp.share_path);
+  }
+  if (!baseUrl) return '';
+  if (download) {
+    return baseUrl.includes('?') ? `${baseUrl}&download=1` : `${baseUrl}?download=1`;
+  }
+  return baseUrl;
+}
+
+function feFmtShareTime(iso) {
+  if (!iso) return '--';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function resetFeFileShareModalState() {
+  const fs = state.feFileShare;
+  if (!fs) return;
+  fs.reqSeq = (fs.reqSeq || 0) + 1;
+  fs.open = false;
+  fs.wsId = null;
+  fs.scope = 'workspace';
+  fs.repoId = '';
+  fs.source = 'auto';
+  fs.path = '';
+  fs.ttlSecs = 86400;
+  fs.creating = false;
+  fs.loadingList = false;
+  fs.revokingIds = new Set();
+  fs.revokingAll = false;
+  fs.latestShare = null;
+  fs.shares = [];
+  fs.statusMessage = '';
+  fs.statusError = '';
+  const ttlEl = document.getElementById('fe-share-ttl-select');
+  if (ttlEl) ttlEl.value = '86400';
+  const bodyEl = document.getElementById('fe-file-share-body');
+  if (bodyEl) bodyEl.scrollTop = 0;
+  const inputEl = document.getElementById('fe-share-url-input');
+  if (inputEl) inputEl.value = '';
+  const openLinkEl = document.getElementById('fe-share-open-link');
+  if (openLinkEl) openLinkEl.setAttribute('href', '#');
+}
+
+function renderFeFileShareModal() {
+  const fs = state.feFileShare;
+  if (!fs) return;
+  const busy = Boolean(fs.creating || fs.revokingAll || (fs.revokingIds?.size || 0) > 0);
+  const subEl = document.getElementById('fe-share-file-sub');
+  if (subEl) {
+    const scopeLabel =
+      fs.scope === 'data'
+        ? `数据目录${fs.repoId ? ` (${fs.repoId})` : ''}`
+        : fs.scope === 'tmp'
+          ? '临时目录'
+          : '工作目录';
+    subEl.textContent = fs.path ? `${scopeLabel} · ${fs.path}` : '--';
+  }
+  const bannerEl = document.getElementById('fe-share-status-banner');
+  if (bannerEl) {
+    if (fs.statusError) {
+      bannerEl.className =
+        'px-3 py-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-800 text-[11px]';
+      bannerEl.textContent = fs.statusError;
+    } else if (fs.statusMessage) {
+      bannerEl.className =
+        'px-3 py-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px]';
+      bannerEl.textContent = fs.statusMessage;
+    } else {
+      bannerEl.className = 'hidden px-3 py-2 rounded-lg border text-[11px]';
+      bannerEl.textContent = '';
+    }
+  }
+  const linkBox = document.getElementById('fe-share-link-box');
+  const urlInput = document.getElementById('fe-share-url-input');
+  const metaEl = document.getElementById('fe-share-link-meta');
+  const openLinkEl = document.getElementById('fe-share-open-link');
+  const copyBtn = document.getElementById('fe-share-copy-btn');
+  const copyDlBtn = document.getElementById('fe-share-copy-dl-btn');
+  const latestUrl = fs.latestShare ? resolveFileShareFullUrl(fs.latestShare) : '';
+  if (linkBox) linkBox.classList.toggle('hidden', !latestUrl);
+  if (urlInput) urlInput.value = latestUrl;
+  if (openLinkEl) openLinkEl.setAttribute('href', latestUrl || '#');
+  if (metaEl && fs.latestShare?.share) {
+    metaEl.textContent = `ID: ${fs.latestShare.share.share_id} · 有效期至 ${feFmtShareTime(fs.latestShare.share.expires_at)}`;
+  } else if (metaEl) {
+    metaEl.textContent = '--';
+  }
+  if (copyBtn) copyBtn.disabled = !latestUrl;
+  if (copyDlBtn) copyDlBtn.disabled = !latestUrl;
+
+  const regenBtn = document.getElementById('fe-share-regenerate-btn');
+  const ttlEl = document.getElementById('fe-share-ttl-select');
+  if (regenBtn) {
+    regenBtn.disabled = busy;
+    regenBtn.textContent = fs.creating ? '生成中...' : '生成新链接并复制';
+  }
+  if (ttlEl) {
+    ttlEl.disabled = busy;
+    ttlEl.value = String(fs.ttlSecs || 86400);
+  }
+  const closeBtns =
+    typeof document.querySelectorAll === 'function'
+      ? document.querySelectorAll('#fe-file-share-modal [data-close-modal="fe-file-share-modal"]')
+      : [];
+  for (const b of closeBtns || []) {
+    b.disabled = busy;
+  }
+
+  const countEl = document.getElementById('fe-share-active-count');
+  const revokeAllBtn = document.getElementById('fe-share-revoke-all-btn');
+  const listEl = document.getElementById('fe-share-list');
+  const shares = Array.isArray(fs.shares) ? fs.shares : [];
+  if (countEl) countEl.textContent = `(${shares.length})`;
+  if (revokeAllBtn) {
+    revokeAllBtn.classList.toggle('hidden', shares.length === 0);
+    revokeAllBtn.disabled = busy || shares.length === 0;
+    revokeAllBtn.textContent = fs.revokingAll ? '撤销中...' : '撤销全部';
+  }
+  if (listEl) {
+    if (fs.loadingList && !shares.length) {
+      listEl.innerHTML = '<div class="py-3 text-center text-slate-400">正在加载当前有效分享...</div>';
+    } else if (!shares.length) {
+      listEl.innerHTML =
+        '<div class="py-3 px-3 rounded-lg border border-dashed border-slate-200 text-center text-slate-400">暂无有效分享记录</div>';
+    } else {
+      listEl.innerHTML = shares
+        .map(item => {
+          const isRevoking = fs.revokingIds?.has(item.share_id) || fs.revokingAll;
+          const isLatest = fs.latestShare?.share?.share_id === item.share_id;
+          return (
+            `<div class="px-3 py-2 rounded-lg border ${isLatest ? 'border-sky-200 bg-sky-50/40' : 'border-slate-200 bg-white'} flex items-center justify-between gap-2">` +
+            '<div class="min-w-0">' +
+            `<div class="font-mono text-[11px] font-semibold text-slate-800 truncate">${esc(item.share_id)}${isLatest ? ' <span class="px-1 py-0.5 rounded bg-sky-100 text-sky-800 font-sans text-[10px] font-medium">当前</span>' : ''}</div>` +
+            `<div class="text-[10px] text-slate-500 mt-0.5">到期 ${esc(feFmtShareTime(item.expires_at))} · 访问 ${Number(item.access_count || 0)} 次${item.last_accessed_at ? ` · 最近 ${esc(feFmtShareTime(item.last_accessed_at))}` : ''}</div>` +
+            '</div>' +
+            `<button type="button" data-fe-share-revoke="${esc(item.share_id)}" ${isRevoking ? 'disabled' : ''} class="shrink-0 px-2 py-1 rounded border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 text-[11px] font-medium disabled:opacity-50 disabled:cursor-not-allowed">${isRevoking ? '撤销中...' : '撤销'}</button>` +
+            '</div>'
+          );
+        })
+        .join('');
+    }
+  }
+}
+
+async function refreshFeFileShareList(expectedSeq) {
+  const fs = state.feFileShare;
+  if (!fs || !fs.open || !fs.wsId || !fs.path) return;
+  const seq = expectedSeq ?? fs.reqSeq;
+  fs.loadingList = true;
+  renderFeFileShareModal();
+  try {
+    const resp = await api.listWorkspaceFileShares(fs.wsId, {
+      path: fs.path,
+      scope: fs.scope,
+      repoId: fs.scope === 'data' ? fs.repoId : '',
+      includeInactive: false,
+    });
+    if (!fs.open || fs.reqSeq !== seq) return;
+    fs.shares = Array.isArray(resp?.shares) ? resp.shares : [];
+  } catch (err) {
+    if (!fs.open || fs.reqSeq !== seq) return;
+    if (!fs.statusError) fs.statusError = `加载分享列表失败：${err.message}`;
+  } finally {
+    if (fs.open && fs.reqSeq === seq) {
+      fs.loadingList = false;
+      renderFeFileShareModal();
+    }
+  }
+}
+
+async function createAndDisplayFileShare({ autoCopy = true } = {}) {
+  const fs = state.feFileShare;
+  if (!fs || !fs.open || !fs.wsId || !fs.path || fs.creating) return;
+  const seq = fs.reqSeq;
+  fs.creating = true;
+  fs.statusError = '';
+  fs.statusMessage = '正在生成临时分享链接...';
+  renderFeFileShareModal();
+  try {
+    const resp = await api.createWorkspaceFileShare(fs.wsId, {
+      path: fs.path,
+      scope: fs.scope,
+      repoId: fs.scope === 'data' ? fs.repoId : '',
+      source: fs.source,
+      ttlSecs: fs.ttlSecs,
+    });
+    if (!fs.open || fs.reqSeq !== seq) return;
+    fs.latestShare = resp;
+    const shareUrl = resolveFileShareFullUrl(resp);
+    if (autoCopy && shareUrl) {
+      try {
+        await copyTextWithFallback(shareUrl);
+        if (!fs.open || fs.reqSeq !== seq) return;
+        fs.statusMessage = '已生成临时分享链接并复制到剪贴板';
+        toast('已生成临时分享链接并复制');
+      } catch (_) {
+        if (!fs.open || fs.reqSeq !== seq) return;
+        fs.statusMessage = '已生成临时分享链接（请点击「复制链接」手动复制）';
+        toast('已生成分享链接，请手动复制');
+      }
+    } else {
+      fs.statusMessage = '已生成临时分享链接';
+    }
+  } catch (err) {
+    if (!fs.open || fs.reqSeq !== seq) return;
+    fs.statusMessage = '';
+    fs.statusError = `生成分享链接失败：${err.message}`;
+    toast(fs.statusError, true);
+  } finally {
+    if (fs.open && fs.reqSeq === seq) {
+      fs.creating = false;
+      renderFeFileShareModal();
+    }
+  }
+  if (fs.open && fs.reqSeq === seq) {
+    await refreshFeFileShareList(seq);
+  }
+}
+
+async function openWorkspaceFileShareModal(filePath) {
+  const cleanPath = String(filePath || '').trim();
+  if (!feState.wsId || !cleanPath) return;
+  if (feIsBlockedSharePath(feState.scope, cleanPath)) {
+    toast('运行态配置或密钥文件禁止创建临时分享链接', true);
+    return;
+  }
+  resetFeFileShareModalState();
+  const fs = state.feFileShare;
+  fs.open = true;
+  fs.wsId = feState.wsId;
+  fs.scope = feState.scope;
+  fs.repoId = feState.scope === 'data' ? feEffectiveRepoId(feState.scope) : '';
+  fs.source = feEffectiveShareSource();
+  fs.path = cleanPath;
+  fs.ttlSecs = 86400;
+  openModal('fe-file-share-modal');
+  const bodyEl = document.getElementById('fe-file-share-body');
+  if (bodyEl) bodyEl.scrollTop = 0;
+  renderFeFileShareModal();
+  await createAndDisplayFileShare({ autoCopy: true });
+}
+
+async function revokeSingleFileShare(shareId) {
+  const fs = state.feFileShare;
+  if (!fs || !fs.open || !fs.wsId || !shareId || fs.revokingAll || fs.revokingIds.has(shareId)) {
+    return;
+  }
+  const seq = fs.reqSeq;
+  fs.revokingIds.add(shareId);
+  fs.statusError = '';
+  renderFeFileShareModal();
+  try {
+    await api.revokeWorkspaceFileShare(fs.wsId, shareId);
+    if (!fs.open || fs.reqSeq !== seq) return;
+    fs.shares = fs.shares.filter(s => s.share_id !== shareId);
+    if (fs.latestShare?.share?.share_id === shareId) {
+      fs.latestShare = null;
+    }
+    fs.statusMessage = `已撤销分享链接：${shareId}`;
+    toast(`已撤销分享链接：${shareId}`);
+  } catch (err) {
+    if (!fs.open || fs.reqSeq !== seq) return;
+    fs.statusError = `撤销失败：${err.message}`;
+    toast(fs.statusError, true);
+  } finally {
+    if (fs.open && fs.reqSeq === seq) {
+      fs.revokingIds.delete(shareId);
+      renderFeFileShareModal();
+    }
+  }
+}
+
+async function revokeAllFileShares() {
+  const fs = state.feFileShare;
+  if (!fs || !fs.open || !fs.wsId || fs.revokingAll || !fs.shares.length) return;
+  const seq = fs.reqSeq;
+  const ids = fs.shares.map(s => s.share_id);
+  fs.revokingAll = true;
+  fs.statusError = '';
+  renderFeFileShareModal();
+  let okCount = 0;
+  const failedIds = [];
+  try {
+    for (const sid of ids) {
+      try {
+        await api.revokeWorkspaceFileShare(fs.wsId, sid);
+        okCount++;
+        if (fs.latestShare?.share?.share_id === sid) {
+          fs.latestShare = null;
+        }
+      } catch (_) {
+        failedIds.push(sid);
+      }
+      if (!fs.open || fs.reqSeq !== seq) return;
+    }
+    fs.shares = fs.shares.filter(s => failedIds.includes(s.share_id));
+    if (failedIds.length) {
+      fs.statusError = `已撤销 ${okCount} 条，${failedIds.length} 条撤销失败（${failedIds.join(', ')}）`;
+      toast(fs.statusError, true);
+    } else {
+      fs.statusMessage = `已撤销全部 ${okCount} 条有效分享链接`;
+      toast(fs.statusMessage);
+    }
+  } finally {
+    if (fs.open && fs.reqSeq === seq) {
+      fs.revokingAll = false;
+      renderFeFileShareModal();
+    }
+  }
+}
+
 async function openWorkspaceFilesView(wsId, opts = {}) {
   if (
     feState.open &&
@@ -34003,6 +34398,8 @@ async function openWorkspaceFilesView(wsId, opts = {}) {
   closeModal('md-preview-modal');
   closeModal('fe-file-op-modal');
   closeModal('fe-conflict-modal');
+  resetFeFileShareModalState();
+  closeModal('fe-file-share-modal');
   const qfpModal = document.getElementById('ws-file-preview-modal');
   if (qfpState?.open || (qfpModal && !qfpModal.classList.contains('hidden'))) {
     closeModal('ws-file-preview-modal');
@@ -35079,7 +35476,9 @@ function renderWorkspaceFilesView() {
         const acts = ch.is_dir
           ? `<button type="button" data-fe-select="${esc(ch.path)}" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px]">打开</button>` +
             (editableChild ? ` <button type="button" data-fe-rename="${esc(ch.path)}" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px]">重命名</button> <button type="button" data-fe-delete="${esc(ch.path)}" data-fe-dir-flag="1" class="px-2 py-1 rounded border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 text-[11px]">删除</button>` : '')
-          : `<button type="button" data-fe-select="${esc(ch.path)}" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px]">${editableChild ? '查看 / 编辑' : '预览'}</button> <button type="button" data-fe-download="${esc(ch.path)}" class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-[11px]">下载</button>` +
+          : `<button type="button" data-fe-select="${esc(ch.path)}" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px]">${editableChild ? '查看 / 编辑' : '预览'}</button>` +
+            (!feIsBlockedSharePath(feState.scope, ch.path) ? ` <button type="button" data-fe-share="${esc(ch.path)}" class="px-2 py-1 rounded border border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100 text-[11px]">分享</button>` : '') +
+            ` <button type="button" data-fe-download="${esc(ch.path)}" class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-[11px]">下载</button>` +
             (editableChild ? ` <button type="button" data-fe-rename="${esc(ch.path)}" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px]">重命名</button> <button type="button" data-fe-delete="${esc(ch.path)}" data-fe-dir-flag="0" class="px-2 py-1 rounded border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 text-[11px]">删除</button>` : '');
         return (
           '<tr class="border-b border-slate-100 hover:bg-slate-50">' +
@@ -35155,6 +35554,9 @@ function renderWorkspaceFilesView() {
       ? `<button type="button" data-fe-rename="${esc(feState.selectedPath)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium">重命名</button><button type="button" data-fe-delete="${esc(feState.selectedPath)}" data-fe-dir-flag="0" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 font-medium">删除</button>`
       : '') +
     (hasText ? '<button type="button" id="fe-copy-content-btn" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium">复制内容</button>' : '') +
+    (!feState.editing && !feState.contentLoading && hasFileIdentity && !feIsBlockedSharePath(feState.scope, feState.selectedPath)
+      ? `<button type="button" id="fe-share-file-btn" data-fe-share="${esc(feState.selectedPath)}" class="px-2.5 py-1 rounded-lg border border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100 font-semibold">分享</button>`
+      : '') +
     (!feState.contentLoading && hasFileIdentity
       ? `<button type="button" data-fe-download="${esc(feState.selectedPath)}" class="px-3 py-1 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">下载原文件</button>`
       : '') +
@@ -36278,6 +36680,11 @@ document.addEventListener('click', async e => {
     await feSelectPath(selBtn.getAttribute('data-fe-select'), true);
     return;
   }
+  const shareBtn = e.target.closest('[data-fe-share]');
+  if (shareBtn) {
+    await openWorkspaceFileShareModal(shareBtn.getAttribute('data-fe-share'));
+    return;
+  }
   const dlBtn = e.target.closest('[data-fe-download]');
   if (dlBtn) {
     const path = dlBtn.getAttribute('data-fe-download');
@@ -36479,7 +36886,67 @@ document.addEventListener('click', async e => {
   }
 });
 
+document.addEventListener('change', e => {
+  if (e.target.id === 'fe-share-ttl-select' && state.feFileShare) {
+    const val = Number(e.target.value);
+    if (Number.isFinite(val) && val >= 60 && val <= 604800) {
+      state.feFileShare.ttlSecs = Math.round(val);
+    }
+  }
+});
+
 document.addEventListener('click', async e => {
+  const shareRevokeBtn = e.target.closest?.('[data-fe-share-revoke]');
+  if (shareRevokeBtn) {
+    await revokeSingleFileShare(shareRevokeBtn.getAttribute('data-fe-share-revoke'));
+    return;
+  }
+  if (e.target.id === 'fe-share-copy-btn') {
+    const shareUrl = state.feFileShare?.latestShare
+      ? resolveFileShareFullUrl(state.feFileShare.latestShare)
+      : '';
+    if (shareUrl) {
+      copyTextWithFallback(shareUrl).then(
+        () => {
+          if (state.feFileShare?.open) {
+            state.feFileShare.statusError = '';
+            state.feFileShare.statusMessage = '已复制临时分享链接到剪贴板';
+            renderFeFileShareModal();
+          }
+          toast('已复制临时分享链接');
+        },
+        () => toast('复制失败，请手动选中复制', true)
+      );
+    }
+    return;
+  }
+  if (e.target.id === 'fe-share-copy-dl-btn') {
+    const dlUrl = state.feFileShare?.latestShare
+      ? resolveFileShareFullUrl(state.feFileShare.latestShare, { download: true })
+      : '';
+    if (dlUrl) {
+      copyTextWithFallback(dlUrl).then(
+        () => {
+          if (state.feFileShare?.open) {
+            state.feFileShare.statusError = '';
+            state.feFileShare.statusMessage = '已复制直接下载链接到剪贴板';
+            renderFeFileShareModal();
+          }
+          toast('已复制直接下载链接');
+        },
+        () => toast('复制失败，请手动选中复制', true)
+      );
+    }
+    return;
+  }
+  if (e.target.id === 'fe-share-regenerate-btn') {
+    await createAndDisplayFileShare({ autoCopy: true });
+    return;
+  }
+  if (e.target.id === 'fe-share-revoke-all-btn') {
+    await revokeAllFileShares();
+    return;
+  }
   const gitPopEl = document.getElementById('wc-git-popover');
   const toggleGitPopoverBtn = e.target.closest?.('[data-wc-git-popover-toggle]');
   if (toggleGitPopoverBtn) {
@@ -37204,6 +37671,7 @@ document.addEventListener('keydown', e => {
     { id: 'quick-capture-modal', fn: () => closeModal('quick-capture-modal') },
     { id: 'ws-resource-bind-modal', fn: () => closeModal('ws-resource-bind-modal') },
     { id: 'resource-refs-drawer', fn: closeResourceRefsDrawer },
+    { id: 'fe-file-share-modal', fn: () => closeModal('fe-file-share-modal') },
     { id: 'fe-conflict-modal', fn: () => closeModal('fe-conflict-modal') },
     { isOpen: () => Boolean(state.openRowMenuWsId), fn: closeWsRowMenu },
     { id: 'draft-webhook-drawer', fn: () => closeModal('draft-webhook-drawer') },

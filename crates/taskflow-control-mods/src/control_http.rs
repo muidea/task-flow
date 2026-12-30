@@ -58,26 +58,29 @@ use taskflow_proto::{
     ContextRefreshPreviewResponse, ControlRefreshNodeProfilesResponse, CreateCredentialRequest,
     CreateGovernanceProfileRequest, CreateManagedSubsessionRequest,
     CreateManagedSubsessionResponse, CreateNodeRequest, CreateSharedResourceRequest,
-    CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest, CredentialListQuery,
-    CredentialReferencesResponse, CredentialSummary, DataRepoRuntimeState, DataRepoStatusSummary,
-    DataRepoSyncPolicy, DataStoreLayoutMode, DeleteSharedResourceResponse,
-    DeleteWorkspaceFileQuery, DeleteWorkspaceQueuedTurnResponse, DispatchWorkspaceFilesRequest,
-    EffectiveGovernancePolicy, ExecuteWorkspaceItemRequest, ExecutionDriverMode,
-    GcWorkspaceRequest, GitRemoteSyncState, GitRepoScope, GitRepoSource, GitStatusSource,
-    GovernanceProfile, GovernanceProfileDetailResponse, GovernanceProfileMutationResponse,
-    GuardEnforcementMode, HarvestAuditCheckItem, HarvestAuditLevel, HarvestAuditQuery,
-    HostedWorkspaceSnapshot, HostingMode, ListManagedSubsessionsResponse,
-    ListWorkspaceQueuedTurnsResponse, MAX_QUEUED_TURN_IDEMPOTENCY_KEY_BYTES,
-    MAX_QUEUED_TURN_PROMPT_BYTES, ManagedSubsessionReviewDecision, ManagedSubsessionStatus,
-    MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest,
-    NamedDataRepoStatusSummary, NamedRepoGitStatus, NodeAdminStatus, NodeHealthStatus,
-    NodeHeartbeatRequest, NodeHeartbeatResponse, PatchCredentialRequest, PatchNodeRequest,
-    PatchSharedResourceRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
-    PreflightCommandCheckItem, PreflightToolsRequest, PreflightToolsResponse,
-    PreviewEffectiveGovernanceRequest, PreviewEffectiveGovernanceResponse,
-    PreviewWorkspaceResourcesRequest, ProcessDataStoreConfig, PromoteGovernanceLessonRequest,
-    PromoteGovernanceLessonResponse, PromoteWorkspaceQueuedTurnDeliveryMode,
-    PromoteWorkspaceQueuedTurnRequest, PromoteWorkspaceQueuedTurnResponse, PushDataRepoRequest,
+    CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceFileShareRequest,
+    CreateWorkspaceFileShareResponse, CreateWorkspaceRequest, CredentialListQuery,
+    CredentialReferencesResponse, CredentialSummary, DEFAULT_FILE_SHARE_TTL_SECS,
+    DataRepoRuntimeState, DataRepoStatusSummary, DataRepoSyncPolicy, DataStoreLayoutMode,
+    DeleteSharedResourceResponse, DeleteWorkspaceFileQuery, DeleteWorkspaceQueuedTurnResponse,
+    DispatchWorkspaceFilesRequest, EffectiveGovernancePolicy, ExecuteWorkspaceItemRequest,
+    ExecutionDriverMode, GcWorkspaceRequest, GitRemoteSyncState, GitRepoScope, GitRepoSource,
+    GitStatusSource, GovernanceProfile, GovernanceProfileDetailResponse,
+    GovernanceProfileMutationResponse, GuardEnforcementMode, HarvestAuditCheckItem,
+    HarvestAuditLevel, HarvestAuditQuery, HostedWorkspaceSnapshot, HostingMode,
+    ListManagedSubsessionsResponse, ListWorkspaceFileSharesQuery, ListWorkspaceFileSharesResponse,
+    ListWorkspaceQueuedTurnsResponse, MAX_FILE_SHARE_TTL_SECS,
+    MAX_QUEUED_TURN_IDEMPOTENCY_KEY_BYTES, MAX_QUEUED_TURN_PROMPT_BYTES, MIN_FILE_SHARE_TTL_SECS,
+    ManagedSubsessionReviewDecision, ManagedSubsessionStatus, MigrateWorkspaceRequest,
+    MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest, NamedDataRepoStatusSummary,
+    NamedRepoGitStatus, NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest,
+    NodeHeartbeatResponse, PatchCredentialRequest, PatchNodeRequest, PatchSharedResourceRequest,
+    PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest, PreflightCommandCheckItem,
+    PreflightToolsRequest, PreflightToolsResponse, PreviewEffectiveGovernanceRequest,
+    PreviewEffectiveGovernanceResponse, PreviewWorkspaceResourcesRequest, ProcessDataStoreConfig,
+    PromoteGovernanceLessonRequest, PromoteGovernanceLessonResponse,
+    PromoteWorkspaceQueuedTurnDeliveryMode, PromoteWorkspaceQueuedTurnRequest,
+    PromoteWorkspaceQueuedTurnResponse, PublicFileShareAccessQuery, PushDataRepoRequest,
     PushDataRepoResponse, PutWorkspaceFileContentRequest, PutWorkspaceGovernanceBindingsRequest,
     PutWorkspaceGovernanceBindingsResponse, PutWorkspaceResourcesRequest,
     ReclaimWorkspaceSubsessionsRequest, ReclaimWorkspaceSubsessionsResponse,
@@ -101,20 +104,21 @@ use taskflow_proto::{
     WorkspaceActionRequest, WorkspaceContextFile, WorkspaceDetailResponse,
     WorkspaceFileConflictResponse, WorkspaceFileContentQuery, WorkspaceFileContentResponse,
     WorkspaceFileDownloadQuery, WorkspaceFileEntry, WorkspaceFileMutationResponse,
-    WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
-    WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceFileZone,
-    WorkspaceGitDiffFileQuery, WorkspaceGitDiffFileResponse, WorkspaceGitDiffFilesQuery,
-    WorkspaceGitDiffFilesResponse, WorkspaceGitStatusQuery, WorkspaceGitStatusResponse,
-    WorkspaceGovernanceResponse, WorkspaceHarvestAuditReport, WorkspaceInputAck,
-    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceListQuery,
-    WorkspaceRecoveryContextResponse, WorkspaceResourcesView, WorkspaceSessionHistoryResponse,
-    WorkspaceStatus, WorkspaceStorageCleanupApplyRequest, WorkspaceStorageCleanupApplyResponse,
-    WorkspaceStorageCleanupPreviewResponse, WorkspaceTmpStatsResponse,
-    build_content_disposition_attachment, classify_workspace_file_zone,
-    decode_bounded_utf8_preview, detect_is_binary, guess_mime_type, is_ephemeral_subsession_key,
-    is_review_subsession_key, normalize_and_validate_dir_path,
-    normalize_and_validate_workspace_file_path, normalize_tunnel_control_base_url,
-    resolve_preview_mode_and_limit, sanitize_git_url_for_display, sanitize_session_key,
+    WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse,
+    WorkspaceFileShareSummary, WorkspaceFileSource, WorkspaceFileTreeQuery,
+    WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceGitDiffFileQuery,
+    WorkspaceGitDiffFileResponse, WorkspaceGitDiffFilesQuery, WorkspaceGitDiffFilesResponse,
+    WorkspaceGitStatusQuery, WorkspaceGitStatusResponse, WorkspaceGovernanceResponse,
+    WorkspaceHarvestAuditReport, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
+    WorkspaceListQuery, WorkspaceRecoveryContextResponse, WorkspaceResourcesView,
+    WorkspaceSessionHistoryResponse, WorkspaceStatus, WorkspaceStorageCleanupApplyRequest,
+    WorkspaceStorageCleanupApplyResponse, WorkspaceStorageCleanupPreviewResponse,
+    WorkspaceTmpStatsResponse, build_content_disposition_attachment,
+    build_content_disposition_inline, classify_workspace_file_zone, decode_bounded_utf8_preview,
+    detect_is_binary, guess_mime_type, is_ephemeral_subsession_key, is_review_subsession_key,
+    normalize_and_validate_dir_path, normalize_and_validate_workspace_file_path,
+    normalize_tunnel_control_base_url, resolve_preview_mode_and_limit,
+    sanitize_git_url_for_display, sanitize_session_key,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_NODES_HEARTBEAT, CONTROL_NODES_PATCH, CONTROL_NODES_REGISTER,
         CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION, CONTROL_WORKSPACES_REPORT,
@@ -122,7 +126,10 @@ use taskflow_proto::{
     },
     validate_process_data_store_config, validate_turn_attachments,
 };
-use taskflow_storage::{EnqueueWorkspaceQueuedTurnInput, TaskFlowRepo};
+use taskflow_storage::{
+    CreateWorkspaceFileShareInput, EnqueueWorkspaceQueuedTurnInput, TaskFlowRepo,
+    hash_file_share_token,
+};
 use taskflow_updater::RestartTrigger;
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt},
@@ -714,6 +721,11 @@ impl Module for ControlHttpModule {
                     )
                     .await;
                     portability_sweep.sweep_expired_stagings_once().await;
+                    if let Ok(lease) = repo_cleanup.acquire()
+                        && let Err(err) = lease.sweep_expired_or_revoked_file_shares(86_400).await
+                    {
+                        tracing::debug!(error = %err, "background expired file share sweep failed");
+                    }
                     Ok(())
                 })
             }),
@@ -927,6 +939,15 @@ fn build_router(state: HttpState) -> Router {
             "/api/v1/workspaces/{ws_id}/files/download",
             get(get_workspace_file_download),
         )
+        .route(
+            "/api/v1/workspaces/{ws_id}/files/shares",
+            get(list_workspace_file_shares).post(post_create_workspace_file_share),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/files/shares/{share_id}",
+            delete(delete_workspace_file_share),
+        )
+        .route("/share/files/{token}", get(get_shared_workspace_file))
         .route(
             "/api/v1/workspaces/{ws_id}/data-repo/push",
             post(post_push_workspace_data_repo),
@@ -5541,10 +5562,17 @@ async fn build_git_snapshot_content(
     })
 }
 
-async fn build_git_snapshot_download(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileStreamDisposition {
+    Attachment,
+    InlineShare,
+}
+
+async fn build_git_snapshot_file_response(
     s: &HttpState,
     ws: &Workspace,
     rel_path: &str,
+    disposition: FileStreamDisposition,
 ) -> Result<Response, AppHttpError> {
     let clean_rel = normalize_and_validate_workspace_file_path(rel_path)
         .map_err(TaskFlowError::InvalidRequest)?;
@@ -5566,7 +5594,10 @@ async fn build_git_snapshot_download(
                 "file '{clean_rel}' not found in Git snapshot {sha}"
             ))
         })?;
-    let content_disposition = build_content_disposition_attachment(&clean_rel);
+    let content_disposition = match disposition {
+        FileStreamDisposition::Attachment => build_content_disposition_attachment(&clean_rel),
+        FileStreamDisposition::InlineShare => build_content_disposition_inline(&clean_rel),
+    };
     let mime_type = guess_mime_type(&clean_rel);
     Response::builder()
         .status(StatusCode::OK)
@@ -6217,20 +6248,108 @@ async fn get_workspace_file_content(
     build_git_snapshot_content(&s, &ws, &q).await.map(Json)
 }
 
-async fn get_workspace_file_download(
-    State(s): State<HttpState>,
-    headers: HeaderMap,
-    Path(ws_id): Path<String>,
-    Query(q): Query<WorkspaceFileDownloadQuery>,
-) -> Result<Response, AppHttpError> {
-    check_admin_auth(&s, &headers)?;
-    let clean_rel = normalize_and_validate_workspace_file_path(&q.path)
-        .map_err(TaskFlowError::InvalidRequest)?;
-    reject_blocked_workspace_runtime_path(q.scope, &clean_rel)?;
-    let mode = parse_file_source_mode(q.source.as_deref())?;
-    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+fn reject_blocked_file_share_path(
+    scope: WorkspaceFileScope,
+    rel_path: &str,
+) -> Result<(), AppHttpError> {
+    reject_blocked_workspace_runtime_path(scope, rel_path)?;
+    if scope == WorkspaceFileScope::Data {
+        return Ok(());
+    }
+    let clean = rel_path
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let bases: &[&str] = if scope == WorkspaceFileScope::Tmp {
+        &["runtime", ".taskflow/runtime", "tmp/.taskflow-runtime"]
+    } else {
+        &[".taskflow/runtime", "tmp/.taskflow-runtime"]
+    };
+    for base in bases {
+        if clean == *base || clean.starts_with(&format!("{base}/")) {
+            return Err(TaskFlowError::InvalidRequest(
+                "sharing runtime config or secret files is forbidden".into(),
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
 
-    if q.scope == WorkspaceFileScope::Data {
+fn build_shared_file_csp(content_type: &str) -> &'static str {
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match essence.as_str() {
+        "text/html"
+        | "application/xhtml+xml"
+        | "image/svg+xml"
+        | "application/xml"
+        | "text/xml" => {
+            "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+        }
+        "application/pdf" => "default-src 'none'; object-src 'self'; frame-ancestors 'none'",
+        _ => {
+            "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+        }
+    }
+}
+
+fn is_valid_share_token_syntax(token: &str) -> bool {
+    (16..=128).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn shared_file_error_response(
+    status: StatusCode,
+    code: &str,
+    message: impl Into<String>,
+) -> Response {
+    let body = ApiErrorBody {
+        code: code.to_string(),
+        message: message.into(),
+        detail: None,
+    };
+    (
+        status,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(body),
+    )
+        .into_response()
+}
+
+fn file_proxy_mode_str(mode: &FileProxyMode) -> &'static str {
+    match mode {
+        FileProxyMode::Auto => "auto",
+        FileProxyMode::LiveOnly => "live",
+        FileProxyMode::GitOnly => "git",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_workspace_file_inner(
+    s: &HttpState,
+    ws: &Workspace,
+    node: Option<&WorkerNodeView>,
+    can_live: bool,
+    scope: WorkspaceFileScope,
+    clean_rel: &str,
+    mode: FileProxyMode,
+    repo_id: Option<&str>,
+    disposition: FileStreamDisposition,
+) -> Result<Response, AppHttpError> {
+    if scope == WorkspaceFileScope::Data {
         if ws.process_data_store.as_ref().is_none_or(|c| !c.enabled) {
             return Err(TaskFlowError::Conflict(
                 "process_data_store is not enabled on workspace".into(),
@@ -6244,7 +6363,7 @@ async fn get_workspace_file_download(
             )
             .into());
         }
-    } else if q.scope == WorkspaceFileScope::Tmp
+    } else if scope == WorkspaceFileScope::Tmp
         && (!can_live || matches!(mode, FileProxyMode::GitOnly))
     {
         return Err(TaskFlowError::Conflict(
@@ -6262,16 +6381,16 @@ async fn get_workspace_file_download(
                 )
                 .into());
             }
-        } else if let Some(ref n) = node {
+        } else if let Some(n) = node {
             let url_path = format!("/agent/v1/workspaces/{}/files/download", ws.workspace_id);
-            let scope_str = scope_query_str(q.scope);
-            let data_repo_target = if q.scope == WorkspaceFileScope::Data {
-                resolve_validated_repo_query(&ws, q.repo_id.as_deref())?
+            let scope_str = scope_query_str(scope);
+            let data_repo_target = if scope == WorkspaceFileScope::Data {
+                resolve_validated_repo_query(ws, repo_id)?
             } else {
                 None
             };
             let mut query: Vec<(&str, String)> = vec![
-                ("path", clean_rel.clone()),
+                ("path", clean_rel.to_string()),
                 ("scope", scope_str.to_string()),
                 ("work_dir", ws.work_dir.clone()),
             ];
@@ -6291,19 +6410,24 @@ async fn get_workspace_file_download(
                         .headers()
                         .get(header::CONTENT_TYPE)
                         .and_then(|v| v.to_str().ok())
-                        .unwrap_or_else(|| guess_mime_type(&clean_rel))
+                        .unwrap_or_else(|| guess_mime_type(clean_rel))
                         .to_string();
                     let content_len = resp
                         .headers()
                         .get(header::CONTENT_LENGTH)
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_string);
-                    let content_disp = resp
-                        .headers()
-                        .get(header::CONTENT_DISPOSITION)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| build_content_disposition_attachment(&clean_rel));
+                    let content_disp = match disposition {
+                        FileStreamDisposition::InlineShare => {
+                            build_content_disposition_inline(clean_rel)
+                        }
+                        FileStreamDisposition::Attachment => resp
+                            .headers()
+                            .get(header::CONTENT_DISPOSITION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| build_content_disposition_attachment(clean_rel)),
+                    };
 
                     let mut builder = Response::builder()
                         .status(StatusCode::OK)
@@ -6323,7 +6447,7 @@ async fn get_workspace_file_download(
                 Ok(resp) => {
                     let status = resp.status();
                     let body_bytes = resp.bytes().await.unwrap_or_default();
-                    let allow_fallback = q.scope == WorkspaceFileScope::Workspace
+                    let allow_fallback = scope == WorkspaceFileScope::Workspace
                         && matches!(mode, FileProxyMode::Auto)
                         && (status == reqwest::StatusCode::NOT_FOUND || status.is_server_error());
                     if !allow_fallback {
@@ -6331,7 +6455,7 @@ async fn get_workspace_file_download(
                     }
                 }
                 Err(e) => {
-                    if q.scope != WorkspaceFileScope::Workspace
+                    if scope != WorkspaceFileScope::Workspace
                         || !matches!(mode, FileProxyMode::Auto)
                     {
                         return Err(e
@@ -6343,7 +6467,434 @@ async fn get_workspace_file_download(
         }
     }
 
-    build_git_snapshot_download(&s, &ws, &clean_rel).await
+    build_git_snapshot_file_response(s, ws, clean_rel, disposition).await
+}
+
+async fn get_workspace_file_download(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<WorkspaceFileDownloadQuery>,
+) -> Result<Response, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let clean_rel = normalize_and_validate_workspace_file_path(&q.path)
+        .map_err(TaskFlowError::InvalidRequest)?;
+    reject_blocked_workspace_runtime_path(q.scope, &clean_rel)?;
+    let mode = parse_file_source_mode(q.source.as_deref())?;
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+    stream_workspace_file_inner(
+        &s,
+        &ws,
+        node.as_ref(),
+        can_live,
+        q.scope,
+        &clean_rel,
+        mode,
+        q.repo_id.as_deref(),
+        FileStreamDisposition::Attachment,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_share_target_file_exists(
+    s: &HttpState,
+    ws: &Workspace,
+    node: Option<&WorkerNodeView>,
+    can_live: bool,
+    scope: WorkspaceFileScope,
+    clean_rel: &str,
+    mode: FileProxyMode,
+    data_repo_target: Option<&(String, String)>,
+) -> Result<(), AppHttpError> {
+    if scope == WorkspaceFileScope::Data {
+        if ws.process_data_store.as_ref().is_none_or(|c| !c.enabled) {
+            return Err(TaskFlowError::Conflict(
+                "process_data_store is not enabled on workspace".into(),
+            )
+            .into());
+        }
+        if !can_live || matches!(mode, FileProxyMode::GitOnly) {
+            return Err(TaskFlowError::Conflict(
+                "process data directory is only shareable live when workspace node is online"
+                    .into(),
+            )
+            .into());
+        }
+    } else if scope == WorkspaceFileScope::Tmp
+        && (!can_live || matches!(mode, FileProxyMode::GitOnly))
+    {
+        return Err(TaskFlowError::Conflict(
+            "workspace tmp directory is only shareable live when workspace node is online".into(),
+        )
+        .into());
+    }
+
+    if !matches!(mode, FileProxyMode::GitOnly) {
+        if !can_live {
+            if matches!(mode, FileProxyMode::LiveOnly) {
+                return Err(TaskFlowError::Conflict(
+                    "workspace is not bound to an online healthy non-migrating node".into(),
+                )
+                .into());
+            }
+        } else if let Some(n) = node {
+            let url_path = format!("/agent/v1/workspaces/{}/files/content", ws.workspace_id);
+            let mut query = vec![
+                ("path", clean_rel.to_string()),
+                ("scope", scope_query_str(scope).to_string()),
+                ("work_dir", ws.work_dir.clone()),
+                ("max_bytes", "1".to_string()),
+            ];
+            if let Some((rid, mount)) = data_repo_target {
+                query.push(("repo_id", rid.clone()));
+                query.push(("mount_path", mount.clone()));
+            }
+            match fetch_agent_json_with_fallback::<WorkspaceFileContentResponse>(
+                s,
+                &n.node.node_id,
+                &url_path,
+                &query,
+                scope == WorkspaceFileScope::Workspace && matches!(mode, FileProxyMode::Auto),
+            )
+            .await
+            {
+                AgentFetchOutcome::Ok(_) => return Ok(()),
+                AgentFetchOutcome::Fallback(_) => {}
+                AgentFetchOutcome::Fatal(err) => return Err(err),
+            }
+        }
+    }
+
+    let sha = ws.head_commit_sha.as_deref().ok_or_else(|| {
+        TaskFlowError::NotFound(format!(
+            "workspace '{}' has no commit snapshot yet",
+            ws.workspace_id
+        ))
+    })?;
+    let gl = s
+        .git_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let exists = gl
+        .read_file_at_commit(&ws.workspace_id, sha, clean_rel)
+        .await?
+        .is_some();
+    if !exists {
+        return Err(TaskFlowError::NotFound(format!(
+            "file '{clean_rel}' not found in Git snapshot {sha}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+async fn post_create_workspace_file_share(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<CreateWorkspaceFileShareRequest>,
+) -> Result<(StatusCode, Json<CreateWorkspaceFileShareResponse>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let clean_rel = normalize_and_validate_workspace_file_path(&req.path)
+        .map_err(TaskFlowError::InvalidRequest)?;
+    reject_blocked_file_share_path(req.scope, &clean_rel)?;
+    let mode = parse_file_source_mode(req.source.as_deref())?;
+    let source_mode = file_proxy_mode_str(&mode).to_string();
+    let ttl_secs = req.ttl_secs.unwrap_or(DEFAULT_FILE_SHARE_TTL_SECS);
+    if !(MIN_FILE_SHARE_TTL_SECS..=MAX_FILE_SHARE_TTL_SECS).contains(&ttl_secs) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "ttl_secs must be between {MIN_FILE_SHARE_TTL_SECS} and {MAX_FILE_SHARE_TTL_SECS}"
+        ))
+        .into());
+    }
+
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+    let data_repo_target = if req.scope == WorkspaceFileScope::Data {
+        resolve_validated_repo_query(&ws, req.repo_id.as_deref())?
+    } else {
+        None
+    };
+
+    verify_share_target_file_exists(
+        &s,
+        &ws,
+        node.as_ref(),
+        can_live,
+        req.scope,
+        &clean_rel,
+        mode,
+        data_repo_target.as_ref(),
+    )
+    .await?;
+
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let (share, token) = lease
+        .create_workspace_file_share(CreateWorkspaceFileShareInput {
+            workspace_id: ws.workspace_id,
+            scope: req.scope,
+            repo_id: data_repo_target.map(|(rid, _)| rid),
+            file_path: clean_rel,
+            source_mode,
+            ttl_secs,
+        })
+        .await?;
+
+    let base_url = resolve_control_base_url(&headers, &s.local_health_url);
+    let share_path = format!("/share/files/{token}");
+    let share_url = format!("{base_url}{share_path}");
+    let download_url = format!("{share_url}?download=1");
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateWorkspaceFileShareResponse {
+            share,
+            token,
+            share_path,
+            share_url,
+            download_url,
+        }),
+    ))
+}
+
+async fn list_workspace_file_shares(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<ListWorkspaceFileSharesQuery>,
+) -> Result<Json<ListWorkspaceFileSharesResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let clean_path = match q.path.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        Some(raw) => Some(
+            normalize_and_validate_workspace_file_path(raw)
+                .map_err(TaskFlowError::InvalidRequest)?,
+        ),
+        None => None,
+    };
+    let clean_repo = q
+        .repo_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("all"));
+    let include_inactive = q.include_inactive.unwrap_or(false);
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let shares = lease
+        .list_workspace_file_shares(
+            &ws_id,
+            q.scope,
+            clean_repo,
+            clean_path.as_deref(),
+            include_inactive,
+        )
+        .await?;
+    Ok(Json(ListWorkspaceFileSharesResponse { shares }))
+}
+
+async fn delete_workspace_file_share(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path((ws_id, share_id)): Path<(String, String)>,
+) -> Result<Json<WorkspaceFileShareSummary>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let summary = lease.revoke_workspace_file_share(&ws_id, &share_id).await?;
+    Ok(Json(summary))
+}
+
+async fn get_shared_workspace_file(
+    State(s): State<HttpState>,
+    Path(token): Path<String>,
+    Query(q): Query<PublicFileShareAccessQuery>,
+) -> Response {
+    if !is_valid_share_token_syntax(&token) {
+        return shared_file_error_response(
+            StatusCode::NOT_FOUND,
+            "ERR_NOT_FOUND",
+            "temporary file share link not found",
+        );
+    }
+
+    let token_hash = hash_file_share_token(&token);
+    let share = {
+        let lease = match s.repo_handle.acquire() {
+            Ok(l) => l,
+            Err(e) => {
+                return shared_file_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "ERR_INTERNAL",
+                    e.to_string(),
+                );
+            }
+        };
+        match lease
+            .get_workspace_file_share_by_token_hash(&token_hash)
+            .await
+        {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                return shared_file_error_response(
+                    StatusCode::NOT_FOUND,
+                    "ERR_NOT_FOUND",
+                    "temporary file share link not found",
+                );
+            }
+            Err(err) => {
+                let status = StatusCode::from_u16(err.http_status())
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                return shared_file_error_response(status, err.code(), err.to_string());
+            }
+        }
+    };
+
+    if share.revoked_at.is_some() {
+        return shared_file_error_response(
+            StatusCode::GONE,
+            "ERR_SHARE_REVOKED",
+            "temporary file share link has been revoked",
+        );
+    }
+    let expires_at = chrono::DateTime::parse_from_rfc3339(&share.expires_at)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .ok();
+    if expires_at.is_none_or(|dt| dt <= chrono::Utc::now()) {
+        return shared_file_error_response(
+            StatusCode::GONE,
+            "ERR_SHARE_EXPIRED",
+            "temporary file share link has expired",
+        );
+    }
+    if let Some(req_ws) = q
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        && req_ws != share.workspace_id
+    {
+        return shared_file_error_response(
+            StatusCode::FORBIDDEN,
+            "ERR_FORBIDDEN",
+            "share token does not belong to requested workspace",
+        );
+    }
+
+    let clean_rel = match normalize_and_validate_workspace_file_path(&share.path) {
+        Ok(p) => p,
+        Err(msg) => {
+            return shared_file_error_response(StatusCode::BAD_REQUEST, "ERR_INVALID_REQUEST", msg);
+        }
+    };
+    if let Err(err) = reject_blocked_file_share_path(share.scope, &clean_rel) {
+        let status = StatusCode::from_u16(err.0.http_status()).unwrap_or(StatusCode::BAD_REQUEST);
+        return shared_file_error_response(status, err.0.code(), err.0.to_string());
+    }
+    let mode = match parse_file_source_mode(Some(&share.source)) {
+        Ok(m) => m,
+        Err(err) => {
+            let status =
+                StatusCode::from_u16(err.0.http_status()).unwrap_or(StatusCode::BAD_REQUEST);
+            return shared_file_error_response(status, err.0.code(), err.0.to_string());
+        }
+    };
+
+    let (ws, node, can_live) = match resolve_workspace_file_target(&s, &share.workspace_id).await {
+        Ok(v) => v,
+        Err(err) => {
+            let status = StatusCode::from_u16(err.0.http_status()).unwrap_or(StatusCode::NOT_FOUND);
+            return shared_file_error_response(status, err.0.code(), err.0.to_string());
+        }
+    };
+    let disposition = if q.download.unwrap_or(false) {
+        FileStreamDisposition::Attachment
+    } else {
+        FileStreamDisposition::InlineShare
+    };
+    let mut resp = match stream_workspace_file_inner(
+        &s,
+        &ws,
+        node.as_ref(),
+        can_live,
+        share.scope,
+        &clean_rel,
+        mode,
+        share.repo_id.as_deref(),
+        disposition,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            let status = StatusCode::from_u16(err.0.http_status())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            return shared_file_error_response(status, err.0.code(), err.0.to_string());
+        }
+    };
+
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let csp = build_shared_file_csp(&content_type);
+    let headers_mut = resp.headers_mut();
+    if let Ok(v) = header::HeaderValue::from_str(csp) {
+        headers_mut.insert(header::CONTENT_SECURITY_POLICY, v);
+    }
+    headers_mut.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers_mut.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    headers_mut.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    headers_mut.insert(
+        header::HeaderName::from_static("x-robots-tag"),
+        header::HeaderValue::from_static("noindex, nofollow"),
+    );
+
+    let lease = match s.repo_handle.acquire() {
+        Ok(l) => l,
+        Err(e) => {
+            return shared_file_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ERR_INTERNAL",
+                e.to_string(),
+            );
+        }
+    };
+    match lease
+        .record_workspace_file_share_access(&share.share_id, chrono::Utc::now())
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return shared_file_error_response(
+                StatusCode::GONE,
+                "ERR_SHARE_REVOKED",
+                "temporary file share link is no longer active",
+            );
+        }
+        Err(err) => {
+            let status = StatusCode::from_u16(err.http_status())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            return shared_file_error_response(status, err.code(), err.to_string());
+        }
+    }
+
+    resp
 }
 
 async fn sync_workspace_files_to_node(

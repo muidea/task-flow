@@ -4,6 +4,7 @@ pub mod context_refresh_jobs_repo;
 pub mod crypto;
 pub mod drafts_repo;
 pub mod federation_repo;
+pub mod file_shares_repo;
 pub mod fsm;
 pub mod governance_repo;
 pub mod initiator;
@@ -25,6 +26,9 @@ pub use drafts_repo::{
     DeliveryStateCasGuard, DraftDispatchRecord, DraftTriageUpdate, MAX_DRAFT_ATTACHMENTS_COUNT,
     MAX_DRAFT_ATTACHMENTS_TOTAL_BYTES_U64, MAX_DRAFT_RAW_CONTENT_BYTES, NewDraftAttachmentRecord,
     PreparedMergePlan,
+};
+pub use file_shares_repo::{
+    CreateWorkspaceFileShareInput, MAX_ACTIVE_SHARES_PER_WORKSPACE, hash_file_share_token,
 };
 pub use governance_repo::{
     AtomicGovernanceActionOutcome, DeleteGovernanceProfileOutcome, PromoteGovernanceLessonOutcome,

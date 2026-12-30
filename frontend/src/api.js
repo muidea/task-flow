@@ -725,6 +725,38 @@ export class TaskFlowApiClient {
     return { filename, sizeBytes: blob.size };
   }
 
+  createWorkspaceFileShare(
+    wsId,
+    { path, scope = 'workspace', repoId = '', source = 'auto', ttlSecs = 86400 } = {}
+  ) {
+    const body = { path, scope, source, ttl_secs: Number(ttlSecs) || 86400 };
+    if (repoId) body.repo_id = String(repoId);
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/files/shares`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  listWorkspaceFileShares(
+    wsId,
+    { path = '', scope = '', repoId = '', includeInactive = false } = {}
+  ) {
+    const qs = new URLSearchParams();
+    if (path) qs.set('path', String(path));
+    if (scope) qs.set('scope', String(scope));
+    if (repoId) qs.set('repo_id', String(repoId));
+    if (includeInactive) qs.set('include_inactive', 'true');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/files/shares${suffix}`);
+  }
+
+  revokeWorkspaceFileShare(wsId, shareId) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/files/shares/${encodeURIComponent(shareId)}`,
+      { method: 'DELETE' }
+    );
+  }
+
   // ============================================================
   // v2.2 Shared Resources & Credentials
   // ============================================================

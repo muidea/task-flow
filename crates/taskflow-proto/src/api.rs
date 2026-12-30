@@ -2745,6 +2745,10 @@ pub struct WorkspaceFileContentResponse {
     pub content: Option<String>,
 }
 
+pub const DEFAULT_FILE_SHARE_TTL_SECS: u64 = 86_400;
+pub const MIN_FILE_SHARE_TTL_SECS: u64 = 60;
+pub const MAX_FILE_SHARE_TTL_SECS: u64 = 7 * 86_400;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WorkspaceFileDownloadQuery {
     pub path: String,
@@ -2760,6 +2764,109 @@ pub struct WorkspaceFileDownloadQuery {
     pub repo_id: Option<String>,
     #[serde(default)]
     pub mount_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CreateWorkspaceFileShareRequest {
+    pub path: String,
+    #[serde(default)]
+    pub scope: WorkspaceFileScope,
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceFileShareSummary {
+    pub share_id: String,
+    pub workspace_id: String,
+    #[serde(default)]
+    pub scope: WorkspaceFileScope,
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    pub path: String,
+    #[serde(default)]
+    pub source: String,
+    pub created_at: String,
+    pub expires_at: String,
+    #[serde(default)]
+    pub revoked_at: Option<String>,
+    #[serde(default)]
+    pub access_count: i64,
+    #[serde(default)]
+    pub last_accessed_at: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateWorkspaceFileShareResponse {
+    pub share: WorkspaceFileShareSummary,
+    pub token: String,
+    pub share_path: String,
+    pub share_url: String,
+    #[serde(default)]
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ListWorkspaceFileSharesQuery {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub scope: Option<WorkspaceFileScope>,
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    #[serde(default)]
+    pub include_inactive: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ListWorkspaceFileSharesResponse {
+    #[serde(default)]
+    pub shares: Vec<WorkspaceFileShareSummary>,
+}
+
+fn deserialize_opt_bool_flag<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum BoolLike {
+        Bool(bool),
+        Int(i64),
+        Str(String),
+    }
+    let opt = Option::<BoolLike>::deserialize(deserializer)?;
+    match opt {
+        None => Ok(None),
+        Some(BoolLike::Bool(b)) => Ok(Some(b)),
+        Some(BoolLike::Int(1)) => Ok(Some(true)),
+        Some(BoolLike::Int(0)) => Ok(Some(false)),
+        Some(BoolLike::Int(other)) => Err(serde::de::Error::custom(format!(
+            "invalid boolean flag integer '{other}'; expected 0 or 1"
+        ))),
+        Some(BoolLike::Str(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "" => Ok(None),
+            "1" | "true" | "yes" => Ok(Some(true)),
+            "0" | "false" | "no" => Ok(Some(false)),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid boolean flag '{other}'; expected 1|0|true|false"
+            ))),
+        },
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PublicFileShareAccessQuery {
+    #[serde(default, deserialize_with = "deserialize_opt_bool_flag")]
+    pub download: Option<bool>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -3112,6 +3219,17 @@ pub fn decode_bounded_utf8_preview(raw: &[u8], trim_leading: bool, trim_trailing
 /// Includes an ASCII fallback `filename="..."` and adds RFC 5987 `filename*=UTF-8''...`
 /// whenever the basename contains non-ASCII or special characters.
 pub fn build_content_disposition_attachment(rel_path: &str) -> String {
+    build_content_disposition("attachment", rel_path)
+}
+
+/// Builds a strictly ASCII HTTP `Content-Disposition: inline` header value.
+/// Includes an ASCII fallback `filename="..."` and adds RFC 5987 `filename*=UTF-8''...`
+/// whenever the basename contains non-ASCII or special characters.
+pub fn build_content_disposition_inline(rel_path: &str) -> String {
+    build_content_disposition("inline", rel_path)
+}
+
+fn build_content_disposition(kind: &str, rel_path: &str) -> String {
     let raw_base = rel_path.rsplit('/').next().unwrap_or("download.bin");
     let cleaned_base: String = raw_base
         .chars()
@@ -3153,10 +3271,10 @@ pub fn build_content_disposition_attachment(rel_path: &str) -> String {
     };
 
     if base.is_ascii() && base == ascii_fallback {
-        format!("attachment; filename=\"{ascii_fallback}\"")
+        format!("{kind}; filename=\"{ascii_fallback}\"")
     } else {
         let encoded = rfc5987_percent_encode(&base);
-        format!("attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}")
+        format!("{kind}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}")
     }
 }
 
@@ -3279,6 +3397,87 @@ mod tests {
             zh.contains("%E5%AF%B9%E8%B4%A6%E6%8A%A5%E5%91%8A.md"),
             "{zh}"
         );
+
+        let inline_ascii = build_content_disposition_inline("docs/readme.md");
+        assert_eq!(inline_ascii, "inline; filename=\"readme.md\"");
+
+        let inline_zh = build_content_disposition_inline("docs/说明\r\n文档.pdf");
+        assert!(
+            inline_zh.is_ascii(),
+            "header must stay pure ASCII: {inline_zh}"
+        );
+        assert!(inline_zh.starts_with("inline; "), "{inline_zh}");
+        assert!(
+            inline_zh.contains("filename=\"download.pdf\""),
+            "{inline_zh}"
+        );
+        assert!(inline_zh.contains("filename*=UTF-8''"), "{inline_zh}");
+        assert!(!inline_zh.contains('\r') && !inline_zh.contains('\n'));
+    }
+
+    #[test]
+    fn file_share_dtos_default_and_roundtrip() {
+        let req: CreateWorkspaceFileShareRequest =
+            serde_json::from_str(r#"{"path":"docs/spec.md"}"#).unwrap();
+        assert_eq!(req.path, "docs/spec.md");
+        assert_eq!(req.scope, WorkspaceFileScope::Workspace);
+        assert!(req.repo_id.is_none());
+        assert!(req.source.is_none());
+        assert!(req.ttl_secs.is_none());
+
+        let q: PublicFileShareAccessQuery = serde_json::from_str("{}").unwrap();
+        assert!(q.download.is_none());
+        assert!(q.workspace_id.is_none());
+        assert_eq!(
+            serde_json::from_str::<PublicFileShareAccessQuery>(r#"{"download":"1"}"#)
+                .unwrap()
+                .download,
+            Some(true)
+        );
+        assert_eq!(
+            serde_json::from_str::<PublicFileShareAccessQuery>(r#"{"download":"true"}"#)
+                .unwrap()
+                .download,
+            Some(true)
+        );
+        assert_eq!(
+            serde_json::from_str::<PublicFileShareAccessQuery>(r#"{"download":"0"}"#)
+                .unwrap()
+                .download,
+            Some(false)
+        );
+        assert_eq!(
+            serde_json::from_str::<PublicFileShareAccessQuery>(r#"{"download":true}"#)
+                .unwrap()
+                .download,
+            Some(true)
+        );
+
+        let list_q: ListWorkspaceFileSharesQuery = serde_json::from_str("{}").unwrap();
+        assert!(list_q.path.is_none());
+        assert!(list_q.scope.is_none());
+        assert!(list_q.include_inactive.is_none());
+
+        let list_resp: ListWorkspaceFileSharesResponse = serde_json::from_str("{}").unwrap();
+        assert!(list_resp.shares.is_empty());
+
+        let now = "2026-12-30T05:00:00Z";
+        let summary_json = serde_json::json!({
+            "share_id": "FSH-1234567890",
+            "workspace_id": "WS-1",
+            "path": "docs/spec.md",
+            "created_at": now,
+            "expires_at": now
+        });
+        let summary: WorkspaceFileShareSummary = serde_json::from_value(summary_json).unwrap();
+        assert_eq!(summary.scope, WorkspaceFileScope::Workspace);
+        assert_eq!(summary.access_count, 0);
+        assert!(!summary.active);
+        assert!(summary.revoked_at.is_none());
+        assert!(summary.last_accessed_at.is_none());
+        assert_eq!(DEFAULT_FILE_SHARE_TTL_SECS, 86_400);
+        assert_eq!(MIN_FILE_SHARE_TTL_SECS, 60);
+        assert_eq!(MAX_FILE_SHARE_TTL_SECS, 7 * 86_400);
     }
 
     #[test]

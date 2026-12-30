@@ -1,6 +1,7 @@
 mod blocked_retry_and_timeout_e2e;
 mod draft_inbox_e2e;
 mod e2e_migration;
+mod file_share_e2e;
 mod queued_turns_e2e;
 mod shared_resources_e2e;
 mod v211_online_update_e2e;
