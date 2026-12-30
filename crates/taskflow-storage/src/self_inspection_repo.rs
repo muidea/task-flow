@@ -108,6 +108,8 @@ struct SettingsRow {
     auto_min_affected_workspaces: i64,
     auto_min_occurrences: i64,
     auto_min_config_occurrences: i64,
+    auto_create_p2_config_todos: i64,
+    auto_p2_config_min_occurrences: i64,
     auto_require_stage2_for_code_draft: i64,
     auto_max_drafts_per_24h: i64,
     auto_max_todos_per_24h: i64,
@@ -152,6 +154,8 @@ impl SettingsRow {
             auto_min_affected_workspaces: self.auto_min_affected_workspaces.clamp(1, 20) as u32,
             auto_min_occurrences: self.auto_min_occurrences.clamp(1, 100) as u32,
             auto_min_config_occurrences: self.auto_min_config_occurrences.clamp(1, 50) as u32,
+            auto_create_p2_config_todos: self.auto_create_p2_config_todos != 0,
+            auto_p2_config_min_occurrences: self.auto_p2_config_min_occurrences.clamp(1, 50) as u32,
             auto_require_stage2_for_code_draft: self.auto_require_stage2_for_code_draft != 0,
             auto_max_drafts_per_24h: self.auto_max_drafts_per_24h.clamp(0, 20) as u32,
             auto_max_todos_per_24h: self.auto_max_todos_per_24h.clamp(0, 30) as u32,
@@ -570,6 +574,7 @@ async fn ensure_settings_row_tx(conn: &mut SqliteConnection) -> TaskFlowResult<S
                stage2_model_id, stage2_timeout_secs, idle_quiet_mins, yield_on_user_activity,
                auto_action_mode, auto_min_severity, auto_min_confidence,
                auto_min_affected_workspaces, auto_min_occurrences, auto_min_config_occurrences,
+               auto_create_p2_config_todos, auto_p2_config_min_occurrences,
                auto_require_stage2_for_code_draft, auto_max_drafts_per_24h, auto_max_todos_per_24h,
                auto_target_dev_workspace_id, last_watermark_at, pending_stage2_run_id,
                export_revisions_snapshot_json, stage1_runs_since_deep_review, updated_at
@@ -602,6 +607,7 @@ async fn ensure_settings_row_tx(conn: &mut SqliteConnection) -> TaskFlowResult<S
                stage2_model_id, stage2_timeout_secs, idle_quiet_mins, yield_on_user_activity,
                auto_action_mode, auto_min_severity, auto_min_confidence,
                auto_min_affected_workspaces, auto_min_occurrences, auto_min_config_occurrences,
+               auto_create_p2_config_todos, auto_p2_config_min_occurrences,
                auto_require_stage2_for_code_draft, auto_max_drafts_per_24h, auto_max_todos_per_24h,
                auto_target_dev_workspace_id, last_watermark_at, pending_stage2_run_id,
                export_revisions_snapshot_json, stage1_runs_since_deep_review, updated_at
@@ -967,6 +973,17 @@ impl TaskFlowRepo {
             }
             cur.auto_min_config_occurrences = v;
         }
+        if let Some(v) = req.auto_create_p2_config_todos {
+            cur.auto_create_p2_config_todos = v;
+        }
+        if let Some(v) = req.auto_p2_config_min_occurrences {
+            if !(1..=50).contains(&v) {
+                return Err(TaskFlowError::InvalidRequest(
+                    "auto_p2_config_min_occurrences must be within 1..=50".into(),
+                ));
+            }
+            cur.auto_p2_config_min_occurrences = v;
+        }
         if let Some(v) = req.auto_require_stage2_for_code_draft {
             cur.auto_require_stage2_for_code_draft = v;
         }
@@ -1022,6 +1039,8 @@ impl TaskFlowRepo {
                 auto_min_affected_workspaces = ?,
                 auto_min_occurrences = ?,
                 auto_min_config_occurrences = ?,
+                auto_create_p2_config_todos = ?,
+                auto_p2_config_min_occurrences = ?,
                 auto_require_stage2_for_code_draft = ?,
                 auto_max_drafts_per_24h = ?,
                 auto_max_todos_per_24h = ?,
@@ -1052,6 +1071,8 @@ impl TaskFlowRepo {
         .bind(cur.auto_min_affected_workspaces as i64)
         .bind(cur.auto_min_occurrences as i64)
         .bind(cur.auto_min_config_occurrences as i64)
+        .bind(cur.auto_create_p2_config_todos as i64)
+        .bind(cur.auto_p2_config_min_occurrences as i64)
         .bind(cur.auto_require_stage2_for_code_draft as i64)
         .bind(cur.auto_max_drafts_per_24h as i64)
         .bind(cur.auto_max_todos_per_24h as i64)

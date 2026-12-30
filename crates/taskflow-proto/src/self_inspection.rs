@@ -585,6 +585,10 @@ impl SelfInspectionFindingPatchAction {
     }
 }
 
+fn default_auto_p2_config_min_occurrences() -> u32 {
+    3
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SelfInspectionSettings {
     pub enabled: bool,
@@ -613,6 +617,10 @@ pub struct SelfInspectionSettings {
     pub auto_min_affected_workspaces: u32,
     pub auto_min_occurrences: u32,
     pub auto_min_config_occurrences: u32,
+    #[serde(default)]
+    pub auto_create_p2_config_todos: bool,
+    #[serde(default = "default_auto_p2_config_min_occurrences")]
+    pub auto_p2_config_min_occurrences: u32,
     pub auto_require_stage2_for_code_draft: bool,
     pub auto_max_drafts_per_24h: u32,
     pub auto_max_todos_per_24h: u32,
@@ -655,6 +663,8 @@ impl Default for SelfInspectionSettings {
             auto_min_affected_workspaces: 2,
             auto_min_occurrences: 5,
             auto_min_config_occurrences: 3,
+            auto_create_p2_config_todos: false,
+            auto_p2_config_min_occurrences: 3,
             auto_require_stage2_for_code_draft: true,
             auto_max_drafts_per_24h: 3,
             auto_max_todos_per_24h: 5,
@@ -714,6 +724,10 @@ pub struct UpdateSelfInspectionSettingsRequest {
     pub auto_min_occurrences: Option<u32>,
     #[serde(default)]
     pub auto_min_config_occurrences: Option<u32>,
+    #[serde(default)]
+    pub auto_create_p2_config_todos: Option<bool>,
+    #[serde(default)]
+    pub auto_p2_config_min_occurrences: Option<u32>,
     #[serde(default)]
     pub auto_require_stage2_for_code_draft: Option<bool>,
     #[serde(default)]

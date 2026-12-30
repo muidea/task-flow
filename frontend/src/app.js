@@ -50848,6 +50848,10 @@ function collectSiSettingsPayloadFromDom() {
     auto_min_affected_workspaces: parseSiIntField('si-set-auto-ws', 2),
     auto_min_occurrences: parseSiIntField('si-set-auto-occ', 5),
     auto_min_config_occurrences: parseSiIntField('si-set-auto-cfg-occ', 3),
+    auto_create_p2_config_todos: Boolean(
+      document.getElementById('si-set-auto-p2-todos')?.checked
+    ),
+    auto_p2_config_min_occurrences: parseSiIntField('si-set-auto-p2-occ', 3),
     auto_max_drafts_per_24h: parseSiIntField('si-set-max-drafts', 3),
     auto_max_todos_per_24h: parseSiIntField('si-set-max-todos', 5),
     auto_target_dev_workspace_id: document.getElementById('si-auto-target-ws')?.value || '',
@@ -51204,7 +51208,7 @@ function renderSiFindingsTabHtml() {
               <div class="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-100">
                 ${navBtnHtml}
                 ${cleanTmpBtnHtml}
-                <button type="button" data-si-action="create-draft" data-si-fp="${esc(f.finding_fingerprint)}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium text-[11px] disabled:opacity-50">转开发草案</button>
+                <button type="button" data-si-action="create-draft" data-si-fp="${esc(f.finding_fingerprint)}" title="${esc(f.classification === 'PLATFORM_CODE_IMPROVEMENT' || (!f.classification && f.dimension === 'PLATFORM_CODE') ? '投递至平台研发目标工作区' : '投递至受影响主责工作区')}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium text-[11px] disabled:opacity-50">转开发草案</button>
                 <button type="button" data-si-action="create-todo" data-si-fp="${esc(f.finding_fingerprint)}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-teal-200 bg-teal-50 hover:bg-teal-100 text-teal-700 font-medium text-[11px] disabled:opacity-50">转待办</button>
                 ${
                   isClosed
@@ -51442,6 +51446,14 @@ function renderSiSettingsTabHtml() {
         <label class="flex items-center gap-2 sm:col-span-2 text-slate-700">
           <input id="si-set-req-stage2" type="checkbox" ${st.auto_require_stage2_for_code_draft ? 'checked' : ''} class="rounded border-slate-300" />
           <span>PLATFORM_CODE_IMPROVEMENT 自动建草案前必须经过 Stage 2b 物理核验</span>
+        </label>
+        <label class="flex items-center gap-2 sm:col-span-2 text-slate-700">
+          <input id="si-set-auto-p2-todos" type="checkbox" ${st.auto_create_p2_config_todos ? 'checked' : ''} class="rounded border-slate-300" />
+          <span>高频确定性 P2 配置项自动转工作区待办（仅限配置/治理/知识/存储规则，不自动建平台开发草案）</span>
+        </label>
+        <label class="block space-y-1 sm:col-span-2">
+          <span class="font-semibold text-slate-700">P2 配置项自动转待办最小累计出现次数 (1..50)</span>
+          <input id="si-set-auto-p2-occ" type="number" min="1" max="50" value="${esc(st.auto_p2_config_min_occurrences ?? 3)}" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white" />
         </label>
       </div>
 

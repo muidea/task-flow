@@ -3163,6 +3163,182 @@ pub async fn apply_auto_actions_for_run(
     .await
 }
 
+fn is_deterministic_p2_config_finding_code(code: &str) -> bool {
+    matches!(
+        code,
+        "SHARED_REPO_CONTEXT_SILO"
+            | "CONTEXT_MANIFEST_UNINITIALIZED_OR_STALE"
+            | "CONTEXT_MANIFEST_FEATURE_DEGRADATION"
+            | "DUPLICATE_GUARD_COMMAND"
+            | "EMPTY_FILE_GLOBS_GUARD"
+            | "T0_POLICY_BUDGET_FOLDING_PRESSURE"
+            | "STORAGE_TMP_OR_GIT_BLOAT"
+            | "SESSION_JSONL_BLOAT_OR_SEQ_WRAP"
+            | "SHARED_BINDING_ZERO_HIT_ZOMBIE"
+            | "PINNED_REVISION_DEBT"
+            | "SHARED_PACK_ORIGIN_DRIFT"
+            | "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED"
+    )
+}
+
+fn resolve_finding_primary_workspace_id(finding: &SelfInspectionFinding) -> Option<String> {
+    if finding.code == "SHARED_REPO_CONTEXT_SILO" {
+        let owner_export_enabled = finding
+            .evidence
+            .get("owner_export_enabled")
+            .and_then(Value::as_bool);
+        let owner_ws = finding
+            .evidence
+            .get("owner_ws_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let consumer_ws = finding
+            .evidence
+            .get("consumer_ws_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if owner_export_enabled == Some(false)
+            && let Some(owner) = owner_ws
+        {
+            return Some(owner.to_string());
+        }
+        if let Some(consumer) = consumer_ws {
+            return Some(consumer.to_string());
+        }
+    }
+    finding.affected_workspace_ids.first().cloned()
+}
+
+fn default_todo_options_for_finding(code: &str, evidence: &Value) -> Vec<String> {
+    let opts: [&str; 3] = match code {
+        "SHARED_REPO_CONTEXT_SILO" => {
+            if evidence
+                .get("owner_export_enabled")
+                .and_then(Value::as_bool)
+                == Some(false)
+            {
+                ["前往宿主工作区开启导出", "配置共享上下文", "静默 7 天"]
+            } else {
+                ["授权并挂载只读共享上下文", "查看治理提案队列", "静默 7 天"]
+            }
+        }
+        "STORAGE_TMP_OR_GIT_BLOAT" | "SESSION_JSONL_BLOAT_OR_SEQ_WRAP" => {
+            ["打开存储清理", "空闲窗口执行清理", "静默 7 天"]
+        }
+        "CONTEXT_MANIFEST_UNINITIALIZED_OR_STALE" | "CONTEXT_MANIFEST_FEATURE_DEGRADATION" => {
+            ["打开上下文刷新向导", "校准并提交特性清单", "静默 7 天"]
+        }
+        "OVERSIZED_MULTIREPO_TURN_TREND" => ["打开控制台拆分任务", "确认", "静默 7 天"],
+        "DUPLICATE_GUARD_COMMAND"
+        | "EMPTY_FILE_GLOBS_GUARD"
+        | "T0_POLICY_BUDGET_FOLDING_PRESSURE" => ["打开治理配置", "查看治理提案队列", "静默 7 天"],
+        _ => ["打开治理诊断", "晋升至全局规程", "静默 7 天"],
+    };
+    opts.into_iter().map(str::to_string).collect()
+}
+
+fn resolve_draft_target_workspace_id(
+    explicit_ws_id: Option<&str>,
+    settings: &SelfInspectionSettings,
+    state_dimension: SelfInspectionDimension,
+    finding: Option<&SelfInspectionFinding>,
+) -> Option<String> {
+    if let Some(explicit) = explicit_ws_id.map(str::trim).filter(|v| !v.is_empty()) {
+        return Some(explicit.to_string());
+    }
+    let is_platform_code = match finding {
+        Some(f) => {
+            f.classification == Some(SelfInspectionClassification::PlatformCodeImprovement)
+                || (f.classification.is_none()
+                    && f.dimension == SelfInspectionDimension::PlatformCode)
+        }
+        None => state_dimension == SelfInspectionDimension::PlatformCode,
+    };
+    let primary_ws = finding.and_then(resolve_finding_primary_workspace_id);
+    if is_platform_code {
+        settings
+            .auto_target_dev_workspace_id
+            .clone()
+            .or_else(|| settings.self_dev_workspace_id.clone())
+            .or(primary_ws)
+    } else {
+        primary_ws
+            .or_else(|| settings.auto_target_dev_workspace_id.clone())
+            .or_else(|| settings.self_dev_workspace_id.clone())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn maybe_create_auto_config_todo(
+    repo: &TaskFlowRepo,
+    f: &mut SelfInspectionFinding,
+    todos_24h: &mut i64,
+    actions: &mut Vec<Value>,
+    warnings: &mut Vec<String>,
+) -> TaskFlowResult<()> {
+    let Some(ws_id) = resolve_finding_primary_workspace_id(f) else {
+        return Ok(());
+    };
+    let opts = default_todo_options_for_finding(&f.code, &f.evidence);
+    let (title, summary, options) =
+        crate::todos_http::redact_todo_fields(repo, &ws_id, &f.title, &f.summary, &opts).await;
+    let title = redact_tfo_tokens(&title);
+    let summary = redact_tfo_tokens(&summary);
+    let priority = match f.severity {
+        SelfInspectionSeverity::P0 => TaskPriority::P0,
+        SelfInspectionSeverity::P1 => TaskPriority::P1,
+        _ => TaskPriority::P2,
+    };
+    match repo
+        .create_or_dedup_workspace_todo(CreateWorkspaceTodoInput {
+            workspace_id: ws_id.clone(),
+            kind: TodoKind::ManualFollowup,
+            priority,
+            title: title.clone(),
+            summary,
+            options,
+            session_key: "main".to_string(),
+            task_id: None,
+            item_id: None,
+            turn_index: None,
+            draft_id: None,
+            dedup_key: format!("self-inspect:{}", f.finding_fingerprint),
+            created_by: TodoCreatedBy::SelfInspection,
+        })
+        .await
+    {
+        Ok(outcome) => {
+            repo.link_self_inspection_todo(&f.finding_fingerprint, &outcome.record.todo_id)
+                .await?;
+            if outcome.created {
+                *todos_24h += 1;
+                f.linked_todo_id = Some(outcome.record.todo_id.clone());
+                actions.push(json!({
+                    "action": "TODO_CREATED",
+                    "finding_fingerprint": f.finding_fingerprint,
+                    "todo_id": outcome.record.todo_id,
+                    "workspace_id": ws_id,
+                    "title": title,
+                }));
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                fingerprint = %f.finding_fingerprint,
+                error = %err,
+                "failed auto-creating self-inspection ManualFollowup todo"
+            );
+            warnings.push(format!(
+                "自动创建配置待办失败 ({}): {err}",
+                f.finding_fingerprint
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub async fn apply_auto_actions_for_run_with_window(
     repo: &TaskFlowRepo,
     settings: &SelfInspectionSettings,
@@ -3182,9 +3358,9 @@ pub async fn apply_auto_actions_for_run_with_window(
         .await?;
     let active_cluster_ws = repo.count_active_cluster_workspaces().await?;
     let states = repo.list_all_self_inspection_finding_states().await?;
-    let state_map: HashMap<&str, SelfInspectionFindingStatus> = states
+    let state_map: HashMap<&str, &SelfInspectionFindingStateRecord> = states
         .iter()
-        .map(|s| (s.finding_fingerprint.as_str(), s.status))
+        .map(|s| (s.finding_fingerprint.as_str(), s))
         .collect();
     let mut actions = Vec::new();
     let mut warned_missing_target_ws = false;
@@ -3193,12 +3369,12 @@ pub async fn apply_auto_actions_for_run_with_window(
     let mut skip_draft_ws_scope: Vec<String> = Vec::new();
     let mut skip_todo_quota: Vec<String> = Vec::new();
     let mut skip_todo_occ: Vec<String> = Vec::new();
+    let mut skip_p2_todo_occ: Vec<String> = Vec::new();
+    let mut p2_skipped_severity_count: usize = 0;
 
     for f in findings.iter_mut() {
-        let live_status = state_map
-            .get(f.finding_fingerprint.as_str())
-            .copied()
-            .unwrap_or(f.status);
+        let state_rec = state_map.get(f.finding_fingerprint.as_str()).copied();
+        let live_status = state_rec.map(|s| s.status).unwrap_or(f.status);
         if matches!(
             live_status,
             SelfInspectionFindingStatus::Acknowledged
@@ -3209,11 +3385,6 @@ pub async fn apply_auto_actions_for_run_with_window(
         ) {
             continue;
         }
-        if !f.severity.is_auto_threshold_allowed()
-            || f.severity.rank() > settings.auto_min_severity.rank()
-        {
-            continue;
-        }
         let eff_class = f.classification.unwrap_or({
             if f.dimension == SelfInspectionDimension::PlatformCode {
                 SelfInspectionClassification::PlatformCodeImprovement
@@ -3221,7 +3392,35 @@ pub async fn apply_auto_actions_for_run_with_window(
                 SelfInspectionClassification::ConfigOrOps
             }
         });
+        let persistent_occ = f
+            .occurrence_count
+            .max(state_rec.map(|s| s.occurrence_count).unwrap_or(0))
+            .max(i64::from(f.occurrences)) as u32;
         let short_title = truncate_utf8_bytes(f.title.trim(), 72).to_string();
+        if !f.severity.is_auto_threshold_allowed()
+            || f.severity.rank() > settings.auto_min_severity.rank()
+        {
+            if f.severity == SelfInspectionSeverity::P2
+                && settings.auto_create_p2_config_todos
+                && eff_class == SelfInspectionClassification::ConfigOrOps
+                && is_deterministic_p2_config_finding_code(&f.code)
+            {
+                if todos_24h >= i64::from(settings.auto_max_todos_per_24h) {
+                    skip_todo_quota.push(short_title);
+                } else if persistent_occ < settings.auto_p2_config_min_occurrences {
+                    skip_p2_todo_occ.push(format!(
+                        "{short_title} ({persistent_occ}/{})",
+                        settings.auto_p2_config_min_occurrences
+                    ));
+                } else {
+                    maybe_create_auto_config_todo(repo, f, &mut todos_24h, &mut actions, warnings)
+                        .await?;
+                }
+            } else if f.severity == SelfInspectionSeverity::P2 {
+                p2_skipped_severity_count += 1;
+            }
+            continue;
+        }
         match eff_class {
             SelfInspectionClassification::ExternalOrEnv => continue,
             SelfInspectionClassification::PlatformCodeImprovement => {
@@ -3364,79 +3563,15 @@ pub async fn apply_auto_actions_for_run_with_window(
                     skip_todo_quota.push(short_title);
                     continue;
                 }
-                if f.occurrences < settings.auto_min_config_occurrences {
+                if persistent_occ < settings.auto_min_config_occurrences {
                     skip_todo_occ.push(format!(
-                        "{short_title} ({}/{})",
-                        f.occurrences, settings.auto_min_config_occurrences
+                        "{short_title} ({persistent_occ}/{})",
+                        settings.auto_min_config_occurrences
                     ));
                     continue;
                 }
-                let Some(ws_id) = f.affected_workspace_ids.first() else {
-                    continue;
-                };
-                let opts = vec![
-                    "打开治理诊断".to_string(),
-                    "晋升至全局规程".to_string(),
-                    "静默 7 天".to_string(),
-                ];
-                let (title, summary, options) =
-                    crate::todos_http::redact_todo_fields(repo, ws_id, &f.title, &f.summary, &opts)
-                        .await;
-                let title = redact_tfo_tokens(&title);
-                let summary = redact_tfo_tokens(&summary);
-                let priority = match f.severity {
-                    SelfInspectionSeverity::P0 => TaskPriority::P0,
-                    SelfInspectionSeverity::P1 => TaskPriority::P1,
-                    _ => TaskPriority::P2,
-                };
-                match repo
-                    .create_or_dedup_workspace_todo(CreateWorkspaceTodoInput {
-                        workspace_id: ws_id.clone(),
-                        kind: TodoKind::ManualFollowup,
-                        priority,
-                        title: title.clone(),
-                        summary,
-                        options,
-                        session_key: "main".to_string(),
-                        task_id: None,
-                        item_id: None,
-                        turn_index: None,
-                        draft_id: None,
-                        dedup_key: format!("self-inspect:{}", f.finding_fingerprint),
-                        created_by: TodoCreatedBy::SelfInspection,
-                    })
-                    .await
-                {
-                    Ok(outcome) => {
-                        repo.link_self_inspection_todo(
-                            &f.finding_fingerprint,
-                            &outcome.record.todo_id,
-                        )
-                        .await?;
-                        if outcome.created {
-                            todos_24h += 1;
-                            f.linked_todo_id = Some(outcome.record.todo_id.clone());
-                            actions.push(json!({
-                                "action": "TODO_CREATED",
-                                "finding_fingerprint": f.finding_fingerprint,
-                                "todo_id": outcome.record.todo_id,
-                                "workspace_id": ws_id,
-                                "title": title,
-                            }));
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            fingerprint = %f.finding_fingerprint,
-                            error = %err,
-                            "failed auto-creating self-inspection ManualFollowup todo"
-                        );
-                        warnings.push(format!(
-                            "自动创建配置待办失败 ({}): {err}",
-                            f.finding_fingerprint
-                        ));
-                    }
-                }
+                maybe_create_auto_config_todo(repo, f, &mut todos_24h, &mut actions, warnings)
+                    .await?;
             }
         }
     }
@@ -3480,6 +3615,25 @@ pub async fn apply_auto_actions_for_run_with_window(
         ),
         &skip_todo_occ,
     );
+    flush_skip_warning_bucket(
+        warnings,
+        &format!(
+            "P2 配置项自动建待办跳过（累计出现次数 < 阈值 {}）",
+            settings.auto_p2_config_min_occurrences
+        ),
+        &skip_p2_todo_occ,
+    );
+    if p2_skipped_severity_count > 0 {
+        if !settings.auto_create_p2_config_todos {
+            warnings.push(format!(
+                "自动动作跳过：{p2_skipped_severity_count} 项为 P2 级别（自动建平台开发草案仅对 P0/P1 生效；可在「定时与自动阈值策略」开启「高频确定性 P2 配置项自动转待办」，或使用单条「转待办/转草案」收口）"
+            ));
+        } else {
+            warnings.push(format!(
+                "自动动作跳过：{p2_skipped_severity_count} 项为 P2 非确定性/非配置类发现（自动建平台开发草案仅对 P0/P1 生效，可按需手动确认/静默或转待办）"
+            ));
+        }
+    }
     Ok(actions)
 }
 
@@ -5965,24 +6119,17 @@ pub(crate) async fn post_create_self_inspection_draft(
         .self_inspection
         .find_latest_finding(&repo, &fingerprint)
         .await?;
-    let ws_id = req
-        .workspace_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_string)
-        .or(settings.auto_target_dev_workspace_id)
-        .or(settings.self_dev_workspace_id)
-        .or_else(|| {
-            finding_opt
-                .as_ref()
-                .and_then(|f| f.affected_workspace_ids.first().cloned())
-        })
-        .ok_or_else(|| {
-            TaskFlowError::InvalidRequest(
-                "workspace_id is required when no target dev workspace is configured".into(),
-            )
-        })?;
+    let ws_id = resolve_draft_target_workspace_id(
+        req.workspace_id.as_deref(),
+        &settings,
+        state.dimension,
+        finding_opt.as_ref(),
+    )
+    .ok_or_else(|| {
+        TaskFlowError::InvalidRequest(
+            "workspace_id is required when no target dev workspace is configured".into(),
+        )
+    })?;
     let raw_title = req
         .title
         .filter(|t| !t.trim().is_empty())
@@ -6059,7 +6206,7 @@ pub(crate) async fn post_create_self_inspection_todo(
         .or_else(|| {
             finding_opt
                 .as_ref()
-                .and_then(|f| f.affected_workspace_ids.first().cloned())
+                .and_then(resolve_finding_primary_workspace_id)
         })
         .ok_or_else(|| {
             TaskFlowError::InvalidRequest("workspace_id is required to create todo".into())
@@ -6075,11 +6222,13 @@ pub(crate) async fn post_create_self_inspection_todo(
         .or_else(|| finding_opt.as_ref().map(|f| f.summary.clone()))
         .unwrap_or_else(|| format!("自检指纹 {fingerprint}（{}）", state.code));
     let raw_opts = if req.options.is_empty() {
-        vec![
-            "打开治理诊断".to_string(),
-            "晋升至全局规程".to_string(),
-            "静默 7 天".to_string(),
-        ]
+        default_todo_options_for_finding(
+            &state.code,
+            finding_opt
+                .as_ref()
+                .map(|f| &f.evidence)
+                .unwrap_or(&Value::Null),
+        )
     } else {
         req.options
     };
@@ -9448,6 +9597,235 @@ mod tests {
                 "no_trigger_signal",
                 "deep_full_review_interval"
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn p2_skip_reason_transparency_auto_p2_config_todos_and_routing_helpers() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let mk_ws = |id: &str, name: &str| taskflow_proto::CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: Some(id.into()),
+            name: name.into(),
+            owner_group: "team".into(),
+            common_goal: "test".into(),
+            retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+            git_source: taskflow_proto::GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: taskflow_proto::TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some(id.to_lowercase()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        };
+        repo.create_workspace(mk_ws("WS-DEV", "Platform Dev"), None)
+            .await
+            .unwrap();
+        repo.create_workspace(mk_ws("WS-BIZ", "Biz Service"), None)
+            .await
+            .unwrap();
+        repo.create_workspace(mk_ws("WS-OWNER", "Owner Repo"), None)
+            .await
+            .unwrap();
+
+        let mk_f = |fp: &str,
+                    dim: SelfInspectionDimension,
+                    code: &str,
+                    ws: Vec<&str>,
+                    occ_count: i64,
+                    evidence: Value| SelfInspectionFinding {
+            finding_fingerprint: fp.into(),
+            dimension: dim,
+            code: code.into(),
+            severity: SelfInspectionSeverity::P2,
+            title: format!("Title {code}"),
+            summary: format!("Summary {code}"),
+            affected_workspace_ids: ws.into_iter().map(str::to_string).collect(),
+            occurrences: 1,
+            classification: None,
+            confidence: None,
+            evidence_refs: vec![],
+            recommended_action: None,
+            evidence,
+            status: SelfInspectionFindingStatus::Open,
+            snoozed_until: None,
+            note: None,
+            linked_draft_id: None,
+            linked_todo_id: None,
+            reopened_from_draft_id: None,
+            occurrence_count: occ_count,
+        };
+
+        let mut settings = SelfInspectionSettings {
+            auto_action_mode: SelfInspectionAutoActionMode::AutoCreateDraftsAndTodos,
+            auto_min_severity: SelfInspectionSeverity::P1,
+            auto_create_p2_config_todos: false,
+            auto_p2_config_min_occurrences: 3,
+            auto_max_todos_per_24h: 10,
+            auto_target_dev_workspace_id: Some("WS-DEV".into()),
+            self_dev_workspace_id: Some("WS-DEV".into()),
+            ..Default::default()
+        };
+
+        // 1. When auto_create_p2_config_todos is false, emit concise P2 skip transparency warning.
+        let mut f_off = vec![
+            mk_f(
+                "fp-dup",
+                SelfInspectionDimension::Governance,
+                "DUPLICATE_GUARD_COMMAND",
+                vec!["WS-BIZ"],
+                5,
+                json!({}),
+            ),
+            mk_f(
+                "fp-ov",
+                SelfInspectionDimension::ExecRuntime,
+                "OVERSIZED_MULTIREPO_TURN_TREND",
+                vec!["WS-BIZ"],
+                5,
+                json!({}),
+            ),
+        ];
+        let mut w_off = Vec::new();
+        let act_off = apply_auto_actions_for_run(&repo, &settings, &mut f_off, false, &mut w_off)
+            .await
+            .unwrap();
+        assert!(act_off.is_empty());
+        assert!(w_off.iter().any(|w| w.contains("2 项为 P2 级别")));
+
+        // 2. When enabled, deterministic P2 findings >= min_occurrences auto-create tailored todos on primary ws,
+        // while non-deterministic OVERSIZED_MULTIREPO_TURN_TREND is excluded and warned.
+        settings.auto_create_p2_config_todos = true;
+        let mut f_on = vec![
+            mk_f(
+                "fp-dup",
+                SelfInspectionDimension::Governance,
+                "DUPLICATE_GUARD_COMMAND",
+                vec!["WS-BIZ"],
+                5,
+                json!({}),
+            ),
+            mk_f(
+                "fp-silo",
+                SelfInspectionDimension::Knowledge,
+                "SHARED_REPO_CONTEXT_SILO",
+                vec!["WS-BIZ", "WS-OWNER"],
+                4,
+                json!({
+                    "consumer_ws_id": "WS-BIZ",
+                    "owner_ws_id": "WS-OWNER",
+                    "owner_export_enabled": false
+                }),
+            ),
+            mk_f(
+                "fp-low-occ",
+                SelfInspectionDimension::Governance,
+                "EMPTY_FILE_GLOBS_GUARD",
+                vec!["WS-BIZ"],
+                2,
+                json!({}),
+            ),
+            mk_f(
+                "fp-ov",
+                SelfInspectionDimension::ExecRuntime,
+                "OVERSIZED_MULTIREPO_TURN_TREND",
+                vec!["WS-BIZ"],
+                5,
+                json!({}),
+            ),
+        ];
+        let mut w_on = Vec::new();
+        let act_on = apply_auto_actions_for_run(&repo, &settings, &mut f_on, false, &mut w_on)
+            .await
+            .unwrap();
+        assert_eq!(act_on.len(), 2);
+        let dup_act = act_on
+            .iter()
+            .find(|a| a["finding_fingerprint"] == "fp-dup")
+            .unwrap();
+        assert_eq!(dup_act["workspace_id"], "WS-BIZ");
+        let silo_act = act_on
+            .iter()
+            .find(|a| a["finding_fingerprint"] == "fp-silo")
+            .unwrap();
+        assert_eq!(silo_act["workspace_id"], "WS-OWNER");
+        assert!(w_on.iter().any(|w| w.contains("累计出现次数 < 阈值 3")));
+        assert!(
+            w_on.iter()
+                .any(|w| w.contains("1 项为 P2 非确定性/非配置类发现"))
+        );
+
+        let owner_todos = repo
+            .list_control_todos(Some("WS-OWNER"), None, None, false, 20)
+            .await
+            .unwrap()
+            .items;
+        assert_eq!(owner_todos.len(), 1);
+        assert!(
+            owner_todos[0]
+                .options
+                .iter()
+                .any(|o| o.contains("前往宿主工作区开启导出"))
+        );
+
+        let biz_todos = repo
+            .list_control_todos(Some("WS-BIZ"), None, None, false, 20)
+            .await
+            .unwrap()
+            .items;
+        assert_eq!(biz_todos.len(), 1);
+        assert!(
+            biz_todos[0]
+                .options
+                .iter()
+                .any(|o| o.contains("打开治理配置"))
+        );
+
+        // 3. Draft routing helper sends ConfigOrOps to primary ws and PlatformCodeImprovement to dev ws.
+        assert_eq!(
+            resolve_draft_target_workspace_id(
+                None,
+                &settings,
+                SelfInspectionDimension::Governance,
+                Some(&f_on[0])
+            )
+            .as_deref(),
+            Some("WS-BIZ")
+        );
+        assert_eq!(
+            resolve_draft_target_workspace_id(
+                None,
+                &settings,
+                SelfInspectionDimension::Knowledge,
+                Some(&f_on[1])
+            )
+            .as_deref(),
+            Some("WS-OWNER")
+        );
+        assert_eq!(
+            resolve_draft_target_workspace_id(
+                None,
+                &settings,
+                SelfInspectionDimension::PlatformCode,
+                None
+            )
+            .as_deref(),
+            Some("WS-DEV")
         );
     }
 }

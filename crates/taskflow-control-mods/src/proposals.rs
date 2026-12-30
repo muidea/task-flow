@@ -735,6 +735,100 @@ pub async fn dry_run_proposal(
                         }
                     }
                 }
+            } else if proposal.kind == GovernanceKnowledgeProposalKind::GovWorkspaceGuardHygiene {
+                let action = proposal
+                    .diff_json
+                    .get("action")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let profile_id = proposal
+                    .diff_json
+                    .get("profile_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let rule_id = proposal
+                    .diff_json
+                    .get("rule_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let (Some(action), Some(profile_id), Some(rule_id)) = (action, profile_id, rule_id)
+                else {
+                    out.ok = false;
+                    out.errors.push(
+                        "GovWorkspaceGuardHygiene missing diff_json.{action,profile_id,rule_id}"
+                            .to_string(),
+                    );
+                    return Ok(out);
+                };
+                let cur_gov = repo.get_workspace_governance(&proposal.target_id).await?;
+                let Some(binding) = cur_gov.bindings.iter().find(|b| b.profile_id == profile_id)
+                else {
+                    out.ok = false;
+                    out.errors.push(format!(
+                        "workspace '{}' is not bound to governance profile '{profile_id}'",
+                        proposal.target_id
+                    ));
+                    return Ok(out);
+                };
+                match action {
+                    "REMOVE_DUPLICATE_EXTRA_GUARD_RULE" => {
+                        if !binding
+                            .extra_guard_rules
+                            .iter()
+                            .any(|r| r.rule_id == rule_id)
+                        {
+                            out.warnings.push(format!(
+                                "工作区 '{}' 规程 '{profile_id}' 已不存在扩展门禁规则 '{rule_id}'，应用将保持幂等无变更",
+                                proposal.target_id
+                            ));
+                        }
+                    }
+                    "PATCH_EMPTY_GUARD_FILE_GLOBS" => {
+                        let globs_valid = proposal
+                            .diff_json
+                            .get("file_globs")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|arr| {
+                                !arr.is_empty()
+                                    && arr
+                                        .iter()
+                                        .all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                            });
+                        if !globs_valid {
+                            out.ok = false;
+                            out.errors.push(
+                                "PATCH_EMPTY_GUARD_FILE_GLOBS requires non-empty diff_json.file_globs"
+                                    .to_string(),
+                            );
+                            return Ok(out);
+                        }
+                        match binding
+                            .extra_guard_rules
+                            .iter()
+                            .find(|r| r.rule_id == rule_id)
+                        {
+                            None => out.warnings.push(format!(
+                                "工作区 '{}' 规程 '{profile_id}' 已不存在扩展门禁规则 '{rule_id}'，应用将保持幂等无变更",
+                                proposal.target_id
+                            )),
+                            Some(rule) if !rule.file_globs.is_empty() => out.warnings.push(format!(
+                                "工作区 '{}' 扩展门禁规则 '{rule_id}' 已配置 file_globs，应用将保持幂等无变更",
+                                proposal.target_id
+                            )),
+                            Some(_) => {}
+                        }
+                    }
+                    other => {
+                        out.ok = false;
+                        out.errors.push(format!(
+                            "unsupported GovWorkspaceGuardHygiene action '{other}'"
+                        ));
+                        return Ok(out);
+                    }
+                }
             } else if matches!(
                 proposal.kind,
                 GovernanceKnowledgeProposalKind::SharedBindingColdCleanup
@@ -1063,6 +1157,81 @@ async fn apply_workspace_binding_proposal_db(
                     extra_guard_rules: vec![],
                     sort_order: next_order,
                 });
+                repo.put_workspace_governance_bindings(ws_id, &inputs)
+                    .await?;
+                gov_ws_ids.push(ws_id.to_string());
+            }
+            Ok((
+                None,
+                snapshot,
+                PendingProposalFanout {
+                    gov_ws_ids,
+                    shared_ws_ids: Vec::new(),
+                },
+            ))
+        }
+        GovernanceKnowledgeProposalKind::GovWorkspaceGuardHygiene => {
+            let cur_gov = repo.get_workspace_governance(ws_id).await?;
+            let snapshot = serde_json::json!({
+                "kind": "WORKSPACE_GOV_BINDINGS",
+                "workspace_id": ws_id,
+                "bindings": to_gov_binding_inputs(cur_gov.bindings.clone()),
+            });
+            let mut inputs = to_gov_binding_inputs(cur_gov.bindings);
+            let action = proposal
+                .diff_json
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let profile_id = proposal
+                .diff_json
+                .get("profile_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let rule_id = proposal
+                .diff_json
+                .get("rule_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let mut changed = false;
+            if let Some(binding) = inputs.iter_mut().find(|b| b.profile_id == profile_id) {
+                match action {
+                    "REMOVE_DUPLICATE_EXTRA_GUARD_RULE" => {
+                        let before = binding.extra_guard_rules.len();
+                        binding.extra_guard_rules.retain(|r| r.rule_id != rule_id);
+                        changed = binding.extra_guard_rules.len() != before;
+                    }
+                    "PATCH_EMPTY_GUARD_FILE_GLOBS" => {
+                        let globs: Vec<String> = proposal
+                            .diff_json
+                            .get("file_globs")
+                            .and_then(serde_json::Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::trim))
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !globs.is_empty()
+                            && let Some(rule) = binding
+                                .extra_guard_rules
+                                .iter_mut()
+                                .find(|r| r.rule_id == rule_id && r.file_globs.is_empty())
+                        {
+                            rule.file_globs = globs;
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut gov_ws_ids = Vec::new();
+            if changed {
                 repo.put_workspace_governance_bindings(ws_id, &inputs)
                     .await?;
                 gov_ws_ids.push(ws_id.to_string());
@@ -1413,7 +1582,8 @@ pub fn resolve_effective_proposal_autonomy(
 ) -> taskflow_proto::AutonomyLevel {
     use taskflow_proto::AutonomyLevel;
     let mandatory_l2 = match inp.kind {
-        GovernanceKnowledgeProposalKind::SharedPackAutoRefreshBlocked
+        GovernanceKnowledgeProposalKind::GovWorkspaceGuardHygiene
+        | GovernanceKnowledgeProposalKind::SharedPackAutoRefreshBlocked
         | GovernanceKnowledgeProposalKind::SharedPackPromoteFromExport
         | GovernanceKnowledgeProposalKind::SharedBindingUnpinUpgrade
         | GovernanceKnowledgeProposalKind::SharedBindingColdCleanup => true,
@@ -1883,8 +2053,56 @@ async fn try_expire_stale_silo_proposal_locked(
     }
 }
 
+fn infer_default_file_globs_for_guard_rule(command: &str, markers: &[String]) -> Vec<String> {
+    let cmd_low = command.to_ascii_lowercase();
+    let has_marker = |name: &str| markers.iter().any(|m| m.eq_ignore_ascii_case(name));
+    let globs: &[&str] = if cmd_low.contains("cargo") || has_marker("Cargo.toml") {
+        &["**/*.rs", "Cargo.toml", "Cargo.lock"]
+    } else if cmd_low.contains("go test")
+        || cmd_low.contains("go vet")
+        || cmd_low.contains("go build")
+        || has_marker("go.mod")
+    {
+        &["**/*.go", "go.mod", "go.sum", "Makefile"]
+    } else if cmd_low.contains("pnpm")
+        || cmd_low.contains("yarn")
+        || cmd_low.contains("npm")
+        || cmd_low.contains("vitest")
+        || cmd_low.contains("jest")
+        || cmd_low.contains("eslint")
+        || cmd_low.contains("tsc")
+        || cmd_low.contains("node ")
+        || has_marker("package.json")
+    {
+        &[
+            "**/*.js",
+            "**/*.mjs",
+            "**/*.cjs",
+            "**/*.ts",
+            "**/*.tsx",
+            "**/*.jsx",
+            "package.json",
+        ]
+    } else if cmd_low.contains("pytest")
+        || cmd_low.contains("ruff")
+        || cmd_low.contains("mypy")
+        || cmd_low.contains("python")
+        || has_marker("pyproject.toml")
+        || has_marker("requirements.txt")
+    {
+        &["**/*.py", "pyproject.toml"]
+    } else if cmd_low.contains("make") || has_marker("Makefile") {
+        &[
+            "**/*.go", "**/*.rs", "**/*.py", "**/*.js", "**/*.ts", "Makefile",
+        ]
+    } else {
+        &[]
+    };
+    globs.iter().map(|s| (*s).to_string()).collect()
+}
+
 /// Best-effort conversion of Stage 1 self-inspection findings and governance/knowledge drift scans
-/// into deduped proposals across all 9 `GovernanceKnowledgeProposalKind` variants.
+/// into deduped proposals across all 10 `GovernanceKnowledgeProposalKind` variants.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct EmittedSelfInspectionProposal {
     pub proposal_id: String,
@@ -1939,6 +2157,206 @@ async fn emit_proposals_from_self_inspection_findings_inner(
         .list_governance_profiles(None, Some(true), None)
         .await
         .unwrap_or_default();
+
+    // Track workspace-local extra rules proposed for duplicate removal so EMPTY_FILE_GLOBS_GUARD
+    // does not emit a conflicting patch proposal on the same rule.
+    let mut deduped_ws_rules: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut ws_gov_hygiene_inputs: Vec<UpsertPendingProposalInput> = Vec::new();
+    for f in findings {
+        if f.code != "DUPLICATE_GUARD_COMMAND" {
+            continue;
+        }
+        let Some(ws_id) = f
+            .affected_workspace_ids
+            .first()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let gov = match repo.get_workspace_governance(ws_id).await {
+            Ok(g) => g,
+            Err(TaskFlowError::NotFound(_)) => continue,
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    error = %err,
+                    "failed reading workspace governance for DUPLICATE_GUARD_COMMAND; skipping"
+                );
+                continue;
+            }
+        };
+        let Some(groups) = f
+            .evidence
+            .get("duplicate_groups")
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+        for group_val in groups {
+            let Some(arr) = group_val.as_array() else {
+                continue;
+            };
+            let ids: Vec<&str> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if ids.len() < 2 {
+                continue;
+            }
+            let target = ids.iter().find_map(|rid| {
+                gov.bindings.iter().find_map(|b| {
+                    b.extra_guard_rules
+                        .iter()
+                        .any(|r| r.rule_id == *rid)
+                        .then_some((b.profile_id.clone(), (*rid).to_string()))
+                })
+            });
+            let Some((profile_id, rule_id)) = target else {
+                continue;
+            };
+            if !deduped_ws_rules.insert((ws_id.to_string(), rule_id.clone())) {
+                continue;
+            }
+            let duplicate_with: Vec<String> = ids
+                .iter()
+                .filter(|rid| **rid != rule_id)
+                .map(|s| (*s).to_string())
+                .collect();
+            ws_gov_hygiene_inputs.push(UpsertPendingProposalInput {
+                fingerprint: format!("si_ws_guard_dup:{ws_id}:{rule_id}"),
+                kind: GovernanceKnowledgeProposalKind::GovWorkspaceGuardHygiene,
+                autonomy_level: taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
+                target_kind: ProposalTargetKind::WorkspaceBinding,
+                target_id: ws_id.to_string(),
+                title: format!("移除工作区 {ws_id} 重复扩展门禁规则 {rule_id}"),
+                summary: format!(
+                    "规程 '{profile_id}' 的扩展规则 '{rule_id}' 与 {:?} 命令规范化重复，建议删除冗余规则降低门禁耗时。",
+                    duplicate_with
+                ),
+                diff_json: serde_json::json!({
+                    "action": "REMOVE_DUPLICATE_EXTRA_GUARD_RULE",
+                    "profile_id": profile_id,
+                    "rule_id": rule_id,
+                    "duplicate_with": duplicate_with,
+                }),
+                affected_workspace_ids: vec![ws_id.to_string()],
+                budget_impact_json: serde_json::json!({}),
+                reason_evidence_json: serde_json::json!({
+                    "source": "SELF_INSPECTION",
+                    "finding_code": f.code,
+                    "fingerprint": f.finding_fingerprint,
+                }),
+                base_revision: 0,
+            });
+        }
+    }
+    for f in findings {
+        if f.code != "EMPTY_FILE_GLOBS_GUARD" {
+            continue;
+        }
+        let Some(ws_id) = f
+            .affected_workspace_ids
+            .first()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let gov = match repo.get_workspace_governance(ws_id).await {
+            Ok(g) => g,
+            Err(TaskFlowError::NotFound(_)) => continue,
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    error = %err,
+                    "failed reading workspace governance for EMPTY_FILE_GLOBS_GUARD; skipping"
+                );
+                continue;
+            }
+        };
+        let Some(rule_ids) = f
+            .evidence
+            .get("rule_ids")
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+        for rid_val in rule_ids {
+            let Some(rule_id) = rid_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if deduped_ws_rules.contains(&(ws_id.to_string(), rule_id.to_string())) {
+                continue;
+            }
+            let found = gov.bindings.iter().find_map(|b| {
+                b.extra_guard_rules
+                    .iter()
+                    .find(|r| r.rule_id == rule_id && r.file_globs.is_empty())
+                    .map(|r| {
+                        (
+                            b.profile_id.clone(),
+                            r.command.clone(),
+                            r.repo_marker_files.clone(),
+                        )
+                    })
+            });
+            let Some((profile_id, cmd, markers)) = found else {
+                continue;
+            };
+            let inferred_globs = infer_default_file_globs_for_guard_rule(&cmd, &markers);
+            if inferred_globs.is_empty() {
+                continue;
+            }
+            ws_gov_hygiene_inputs.push(UpsertPendingProposalInput {
+                fingerprint: format!("si_ws_guard_globs:{ws_id}:{rule_id}"),
+                kind: GovernanceKnowledgeProposalKind::GovWorkspaceGuardHygiene,
+                autonomy_level: taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
+                target_kind: ProposalTargetKind::WorkspaceBinding,
+                target_id: ws_id.to_string(),
+                title: format!("为工作区 {ws_id} 扩展门禁规则 {rule_id} 补齐 file_globs"),
+                summary: format!(
+                    "规程 '{profile_id}' 的扩展规则 '{rule_id}' 未限定 file_globs，建议补齐为 {:?} 避免任意变更误触发。",
+                    inferred_globs
+                ),
+                diff_json: serde_json::json!({
+                    "action": "PATCH_EMPTY_GUARD_FILE_GLOBS",
+                    "profile_id": profile_id,
+                    "rule_id": rule_id,
+                    "file_globs": inferred_globs,
+                }),
+                affected_workspace_ids: vec![ws_id.to_string()],
+                budget_impact_json: serde_json::json!({}),
+                reason_evidence_json: serde_json::json!({
+                    "source": "SELF_INSPECTION",
+                    "finding_code": f.code,
+                    "fingerprint": f.finding_fingerprint,
+                }),
+                base_revision: 0,
+            });
+        }
+    }
+    for inp in ws_gov_hygiene_inputs {
+        match upsert_and_maybe_auto_apply_proposal(repo, git_handle, transport, inp).await {
+            Ok(Some(applied)) => {
+                emitted.push(EmittedSelfInspectionProposal {
+                    proposal_id: applied.proposal_id,
+                    kind: applied.kind.as_str().to_string(),
+                    status: applied.status.as_str().to_string(),
+                    target_id: applied.target_id,
+                    title: applied.title,
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed emitting GovWorkspaceGuardHygiene proposal"
+                );
+            }
+        }
+    }
 
     for f in findings {
         let inp_opt = match f.code.as_str() {
@@ -4659,6 +5077,194 @@ mod tests {
                 .unwrap()
                 .status,
             ProposalStatus::Rejected
+        );
+    }
+
+    #[tokio::test]
+    async fn gov_workspace_guard_hygiene_emits_dry_runs_applies_and_rolls_back() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let tr = AgentTransport::disconnected(String::new());
+        let mk_ws = |id: &str| CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: Some(id.into()),
+            name: id.into(),
+            owner_group: "team-a".into(),
+            common_goal: "test".into(),
+            retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+            git_source: taskflow_proto::GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: taskflow_proto::TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some(id.into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        };
+        repo.create_workspace(mk_ws("WS-HYG"), None).await.unwrap();
+        repo.put_workspace_governance_bindings(
+            "WS-HYG",
+            &[WorkspaceGovernanceBindingInput {
+                profile_id: "gov-core-engineering".into(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![
+                    taskflow_proto::GovernanceGuardRule {
+                        rule_id: "dup-extra".into(),
+                        name: "dup-extra".into(),
+                        file_globs: vec![],
+                        cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+                        repo_selector: None,
+                        repo_marker_files: vec!["Makefile".into()],
+                        command: "make test".into(),
+                        enforcement: GuardEnforcementMode::Advisory,
+                        auto_run: true,
+                        timeout_secs: 60,
+                        platforms: vec![],
+                        required_tools: vec![],
+                        covers_rule_tags: vec![],
+                    },
+                    taskflow_proto::GovernanceGuardRule {
+                        rule_id: "cargo-no-glob".into(),
+                        name: "cargo-no-glob".into(),
+                        file_globs: vec![],
+                        cwd_scope: taskflow_proto::GuardCwdScope::DataRepo,
+                        repo_selector: None,
+                        repo_marker_files: vec!["Cargo.toml".into()],
+                        command: "cargo check".into(),
+                        enforcement: GuardEnforcementMode::Advisory,
+                        auto_run: true,
+                        timeout_secs: 60,
+                        platforms: vec![],
+                        required_tools: vec![],
+                        covers_rule_tags: vec![],
+                    },
+                ],
+                sort_order: 0,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let mk_f = |code: &str, fp: &str, evidence: serde_json::Value| SelfInspectionFinding {
+            finding_fingerprint: fp.into(),
+            dimension: taskflow_proto::SelfInspectionDimension::Governance,
+            code: code.into(),
+            severity: taskflow_proto::SelfInspectionSeverity::P2,
+            title: code.into(),
+            summary: code.into(),
+            affected_workspace_ids: vec!["WS-HYG".into()],
+            occurrences: 1,
+            classification: None,
+            confidence: None,
+            evidence_refs: vec![],
+            recommended_action: Some("OPEN_GOVERNANCE_SETTINGS".into()),
+            evidence,
+            status: taskflow_proto::SelfInspectionFindingStatus::default(),
+            snoozed_until: None,
+            note: None,
+            linked_draft_id: None,
+            linked_todo_id: None,
+            reopened_from_draft_id: None,
+            occurrence_count: 1,
+        };
+        let findings = vec![
+            mk_f(
+                "DUPLICATE_GUARD_COMMAND",
+                "fp-dup",
+                serde_json::json!({ "duplicate_groups": [["dup-extra", "go-unit-tests"]] }),
+            ),
+            mk_f(
+                "EMPTY_FILE_GLOBS_GUARD",
+                "fp-empty",
+                serde_json::json!({ "rule_ids": ["dup-extra", "cargo-no-glob"] }),
+            ),
+        ];
+
+        let emitted = emit_proposals_from_self_inspection_findings_inner(
+            &repo,
+            None,
+            None,
+            Some(&tr),
+            &["WS-HYG".into()],
+            &findings,
+        )
+        .await;
+        // dup-extra gets REMOVE_DUPLICATE_EXTRA_GUARD_RULE (no conflicting PATCH); cargo-no-glob gets PATCH_EMPTY_GUARD_FILE_GLOBS.
+        assert_eq!(emitted.len(), 2);
+        let all = repo
+            .list_governance_knowledge_proposals(None, None, None, Some("WS-HYG"), 20, 0)
+            .await
+            .unwrap();
+        let dup_p = all
+            .proposals
+            .iter()
+            .find(|p| p.fingerprint == "si_ws_guard_dup:WS-HYG:dup-extra")
+            .unwrap();
+        let glob_p = all
+            .proposals
+            .iter()
+            .find(|p| p.fingerprint == "si_ws_guard_globs:WS-HYG:cargo-no-glob")
+            .unwrap();
+        assert!(
+            !all.proposals
+                .iter()
+                .any(|p| p.fingerprint == "si_ws_guard_globs:WS-HYG:dup-extra")
+        );
+        assert_eq!(dup_p.status, ProposalStatus::Pending);
+        assert_eq!(glob_p.status, ProposalStatus::Pending);
+        assert!(dry_run_proposal(&repo, None, dup_p, None).await.unwrap().ok);
+        assert!(
+            dry_run_proposal(&repo, None, glob_p, None)
+                .await
+                .unwrap()
+                .ok
+        );
+
+        let applied_dup = apply_proposal(&repo, None, &tr, &dup_p.proposal_id, None)
+            .await
+            .unwrap();
+        assert_eq!(applied_dup.status, ProposalStatus::ApprovedApplied);
+        let applied_glob = apply_proposal(&repo, None, &tr, &glob_p.proposal_id, None)
+            .await
+            .unwrap();
+        assert_eq!(applied_glob.status, ProposalStatus::ApprovedApplied);
+
+        let gov_after = repo.get_workspace_governance("WS-HYG").await.unwrap();
+        let extra_after = &gov_after.bindings[0].extra_guard_rules;
+        assert_eq!(extra_after.len(), 1);
+        assert_eq!(extra_after[0].rule_id, "cargo-no-glob");
+        assert_eq!(
+            extra_after[0].file_globs,
+            vec!["**/*.rs", "Cargo.toml", "Cargo.lock"]
+        );
+
+        let rb_glob = rollback_proposal(&repo, None, &tr, &glob_p.proposal_id)
+            .await
+            .unwrap();
+        assert_eq!(rb_glob.status, ProposalStatus::RolledBack);
+        let gov_rb = repo.get_workspace_governance("WS-HYG").await.unwrap();
+        assert!(
+            gov_rb.bindings[0].extra_guard_rules[0]
+                .file_globs
+                .is_empty()
         );
     }
 }

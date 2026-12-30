@@ -23,6 +23,7 @@ pub enum GovernanceKnowledgeProposalKind {
     GovRuleRetireSubsumed,
     GovRuleMarkerFix,
     GovAutoBindWorkspace,
+    GovWorkspaceGuardHygiene,
     SharedPackAutoRefreshBlocked,
     SharedPackPromoteFromExport,
     SharedBindingAutoAttach,
@@ -37,6 +38,7 @@ impl GovernanceKnowledgeProposalKind {
             Self::GovRuleRetireSubsumed => "GOV_RULE_RETIRE_SUBSUMED",
             Self::GovRuleMarkerFix => "GOV_RULE_MARKER_FIX",
             Self::GovAutoBindWorkspace => "GOV_AUTO_BIND_WORKSPACE",
+            Self::GovWorkspaceGuardHygiene => "GOV_WORKSPACE_GUARD_HYGIENE",
             Self::SharedPackAutoRefreshBlocked => "SHARED_PACK_AUTO_REFRESH_BLOCKED",
             Self::SharedPackPromoteFromExport => "SHARED_PACK_PROMOTE_FROM_EXPORT",
             Self::SharedBindingAutoAttach => "SHARED_BINDING_AUTO_ATTACH",
@@ -51,6 +53,7 @@ impl GovernanceKnowledgeProposalKind {
             "GOV_RULE_RETIRE_SUBSUMED" => Some(Self::GovRuleRetireSubsumed),
             "GOV_RULE_MARKER_FIX" => Some(Self::GovRuleMarkerFix),
             "GOV_AUTO_BIND_WORKSPACE" => Some(Self::GovAutoBindWorkspace),
+            "GOV_WORKSPACE_GUARD_HYGIENE" => Some(Self::GovWorkspaceGuardHygiene),
             "SHARED_PACK_AUTO_REFRESH_BLOCKED" => Some(Self::SharedPackAutoRefreshBlocked),
             "SHARED_PACK_PROMOTE_FROM_EXPORT" => Some(Self::SharedPackPromoteFromExport),
             "SHARED_BINDING_AUTO_ATTACH" => Some(Self::SharedBindingAutoAttach),
@@ -64,7 +67,8 @@ impl GovernanceKnowledgeProposalKind {
     pub fn is_mandatory_l2(self) -> bool {
         matches!(
             self,
-            Self::SharedPackAutoRefreshBlocked
+            Self::GovWorkspaceGuardHygiene
+                | Self::SharedPackAutoRefreshBlocked
                 | Self::SharedPackPromoteFromExport
                 | Self::SharedBindingColdCleanup
                 | Self::SharedBindingUnpinUpgrade
@@ -77,7 +81,8 @@ impl GovernanceKnowledgeProposalKind {
 pub fn is_mandatory_l2_override_key(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_uppercase().as_str(),
-        "SHARED_PACK_AUTO_REFRESH_BLOCKED"
+        "GOV_WORKSPACE_GUARD_HYGIENE"
+            | "SHARED_PACK_AUTO_REFRESH_BLOCKED"
             | "SHARED_PACK_PROMOTE_FROM_EXPORT"
             | "SHARED_BINDING_COLD_CLEANUP"
             | "SHARED_BINDING_UNPIN_UPGRADE"

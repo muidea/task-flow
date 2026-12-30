@@ -1639,3 +1639,56 @@ test('v2.20.1 RCY-F8D79136C0F2 F-01 & F-02 regressions: summarySeq guard, refres
   assert.ok(runFetchCount > fetchesBeforeSwitch);
   assert.ok(bodyEl.innerHTML.includes('FINAL_STAGE2_DIAGNOSIS'));
 });
+
+test('P2 config auto-todo settings, draft target tooltip, and GOV_WORKSPACE_GUARD_HYGIENE option preserve zero-inline CSP', () => {
+  assert.ok(
+    indexHtml.includes('<option value="GOV_WORKSPACE_GUARD_HYGIENE">工作区门禁精简/补全</option>'),
+    'index.html #gk-filter-kind missing GOV_WORKSPACE_GUARD_HYGIENE option'
+  );
+  assert.ok(appSrc.includes('id="si-set-auto-p2-todos"'));
+  assert.ok(appSrc.includes('id="si-set-auto-p2-occ"'));
+  assert.ok(appSrc.includes('投递至平台研发目标工作区'));
+  assert.ok(appSrc.includes('投递至受影响主责工作区'));
+
+  const els = new Map([
+    ['si-set-enabled', { checked: true }],
+    ['si-set-schedule-mode', { value: 'DAILY_TIME' }],
+    ['si-set-interval-hours', { value: '24' }],
+    ['si-set-daily-time', { value: '03:00' }],
+    ['si-set-min-turns', { value: '3' }],
+    ['si-set-stage2-mode', { value: 'OFF' }],
+    ['si-set-idle-quiet', { value: '15' }],
+    ['si-self-dev-ws', { value: 'WS-DEV' }],
+    ['si-set-yield', { checked: true }],
+    ['si-set-auto-mode', { value: 'AUTO_CREATE_DRAFTS_AND_TODOS' }],
+    ['si-set-auto-min-sev', { value: 'P1' }],
+    ['si-set-auto-conf', { value: '0.8' }],
+    ['si-set-auto-ws', { value: '2' }],
+    ['si-set-auto-occ', { value: '5' }],
+    ['si-set-auto-cfg-occ', { value: '3' }],
+    ['si-set-auto-p2-todos', { checked: true }],
+    ['si-set-auto-p2-occ', { value: '4' }],
+    ['si-set-max-drafts', { value: '3' }],
+    ['si-set-max-todos', { value: '5' }],
+    ['si-auto-target-ws', { value: 'WS-DEV' }],
+    ['si-set-req-stage2', { checked: true }],
+  ]);
+  const start = appSrc.indexOf('function parseSiIntField(');
+  const end = appSrc.indexOf('async function refreshSelfInspectionModalData(');
+  assert.ok(start > 0 && end > start);
+  const sandbox = {
+    document: { getElementById: id => els.get(id) || null },
+    Number,
+    Boolean,
+    String,
+    Math,
+  };
+  vm.runInNewContext(appSrc.slice(start, end), sandbox);
+  const payload = sandbox.collectSiSettingsPayloadFromDom();
+  assert.equal(payload.auto_create_p2_config_todos, true);
+  assert.equal(payload.auto_p2_config_min_occurrences, 4);
+
+  const reInline = new RegExp('<[a-z][^>]*[ \\t\\r\\n]+on[a-z]+[ \\t\\r\\n]*=', 'i');
+  assert.ok(!reInline.test(indexHtml));
+  assert.ok(!reInline.test(appSrc));
+});
