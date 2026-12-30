@@ -3998,3 +3998,320 @@ async fn f01_rcy_f417_migrate_quiesce_without_state_commit_and_clone_orphan_reco
     a.shutdown().await;
     b.shutdown().await;
 }
+
+#[tokio::test]
+async fn v214_epoch_branch_ahead_of_master_roundtrip_full_history_head_snapshot_and_legacy_bundle_compat()
+ {
+    fn run_git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed in {}: {}\n{}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let a = TestCluster::start("v214-epoch-a").await;
+    let b = TestCluster::start("v214-epoch-b").await;
+    let work_tmp = TempDir::new().unwrap();
+
+    let ws_id = "WS-EPOCH-AHEAD";
+    let epoch_branch = format!("ws/{ws_id}/epoch-1");
+    let mut create_req = base_create_ws_req(ws_id, "Epoch Ahead WS");
+    create_req.git_source = GitRepoSource::BuiltinManaged {
+        base_ref: "master".into(),
+    };
+    a.repo.create_workspace(create_req, None).await.unwrap();
+    // Seed master at rev=1 (bare HEAD stays pointed at refs/heads/master, mirroring production).
+    a.git
+        .ensure_repo_with_branch(ws_id, "master")
+        .await
+        .unwrap();
+    let c1 = a
+        .git
+        .commit_workspace_files(
+            ws_id,
+            "master",
+            None,
+            0,
+            1,
+            "epoch ahead goal",
+            &WorkspaceRetentionPolicy::ContextOnly,
+            &[WorkspaceSeedFile {
+                path: "docs/state.md".into(),
+                content: "rev1-master\n".into(),
+            }],
+            &[],
+            "init workspace rev1",
+        )
+        .await
+        .unwrap();
+    a.repo
+        .record_workspace_file_commit(
+            ws_id,
+            0,
+            None,
+            c1.context_revision,
+            &c1.git_branch,
+            &c1.commit_sha,
+            &c1.context_digest_sha256,
+            CommitReason::ManualEdit,
+        )
+        .await
+        .unwrap();
+
+    // Advance on ws/<id>/epoch-1 to rev=2 and rev=3 while master remains at rev=1.
+    let ws_bound = a
+        .bind_ws_to_node(ws_id, "node-epoch-src", WorkspaceStatus::Paused)
+        .await;
+    let c2 = a
+        .git
+        .commit_workspace_files(
+            ws_id,
+            &epoch_branch,
+            Some(&c1.commit_sha),
+            ws_bound.current_epoch,
+            2,
+            "epoch ahead goal",
+            &WorkspaceRetentionPolicy::ContextOnly,
+            &[WorkspaceSeedFile {
+                path: "docs/state.md".into(),
+                content: "rev2-epoch\n".into(),
+            }],
+            &[],
+            "checkpoint rev2",
+        )
+        .await
+        .unwrap();
+    a.repo
+        .record_workspace_file_commit(
+            ws_id,
+            ws_bound.current_epoch,
+            None,
+            c2.context_revision,
+            &c2.git_branch,
+            &c2.commit_sha,
+            &c2.context_digest_sha256,
+            CommitReason::ManualEdit,
+        )
+        .await
+        .unwrap();
+    let c3 = a
+        .git
+        .commit_workspace_files(
+            ws_id,
+            &epoch_branch,
+            Some(&c2.commit_sha),
+            ws_bound.current_epoch,
+            3,
+            "epoch ahead goal",
+            &WorkspaceRetentionPolicy::ContextOnly,
+            &[WorkspaceSeedFile {
+                path: "docs/state.md".into(),
+                content: "rev3-epoch\n".into(),
+            }],
+            &[],
+            "checkpoint rev3",
+        )
+        .await
+        .unwrap();
+    a.repo
+        .record_workspace_file_commit(
+            ws_id,
+            ws_bound.current_epoch,
+            None,
+            c3.context_revision,
+            &c3.git_branch,
+            &c3.commit_sha,
+            &c3.context_digest_sha256,
+            CommitReason::ManualEdit,
+        )
+        .await
+        .unwrap();
+
+    // Subcase A: FullHistory preserves c3 & epoch branch.
+    let (full_bundle, _, _) = a
+        .export_bundle(
+            ws_id,
+            &WorkspaceExportRequest {
+                export_mode: WorkspaceExportMode::Clone,
+                git_history_mode: WorkspaceGitHistoryMode::FullHistory,
+                ..Default::default()
+            },
+        )
+        .await;
+    let full_ins = b.inspect_ok(full_bundle.clone()).await;
+    let full_imp_resp = b
+        .apply_raw(
+            &full_ins.staging_id,
+            &WorkspaceImportApplyRequest {
+                id_strategy: WorkspaceImportIdStrategy::KeepIds,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(full_imp_resp.status(), reqwest::StatusCode::OK);
+    let full_imp: WorkspaceImportApplyResponse = full_imp_resp.json().await.unwrap();
+    assert_eq!(
+        full_imp.workspace.head_commit_sha.as_deref(),
+        Some(c3.commit_sha.as_str())
+    );
+    let full_states = b.repo.list_workspace_states(ws_id).await.unwrap();
+    assert_eq!(full_states[0].git_commit_sha, c3.commit_sha);
+    assert_eq!(full_states[0].git_branch, epoch_branch);
+
+    let full_clone = work_tmp.path().join("full-clone");
+    run_git(
+        work_tmp.path(),
+        &[
+            "clone",
+            "-c",
+            "core.autocrlf=false",
+            b.repos_dir.join(format!("{ws_id}.git")).to_str().unwrap(),
+            full_clone.to_str().unwrap(),
+        ],
+    );
+    run_git(&full_clone, &["checkout", "-f", &c3.commit_sha]);
+    let full_ctx: Value = serde_json::from_str(
+        &fs::read_to_string(full_clone.join(".taskflow/context.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(full_ctx["context_revision"].as_i64(), Some(3));
+    assert_eq!(
+        taskflow_agent_mods::git_workspace::compute_context_digest(&full_clone).unwrap(),
+        c3.context_digest_sha256
+    );
+
+    // Subcase B: HeadSnapshot snapshots c3 (not stale master c1) onto master.
+    let (snap_bundle, _, _) = a
+        .export_bundle(
+            ws_id,
+            &WorkspaceExportRequest {
+                export_mode: WorkspaceExportMode::Clone,
+                git_history_mode: WorkspaceGitHistoryMode::HeadSnapshot,
+                ..Default::default()
+            },
+        )
+        .await;
+    let snap_ins = b.inspect_ok(snap_bundle.clone()).await;
+    let snap_imp_resp = b
+        .apply_raw(
+            &snap_ins.staging_id,
+            &WorkspaceImportApplyRequest {
+                id_strategy: WorkspaceImportIdStrategy::RemapIds,
+                target_workspace_id: Some("WS-EPOCH-SNAP".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(snap_imp_resp.status(), reqwest::StatusCode::OK);
+    let snap_imp: WorkspaceImportApplyResponse = snap_imp_resp.json().await.unwrap();
+    let pkg_sha = snap_imp.workspace.head_commit_sha.clone().unwrap();
+    assert_ne!(pkg_sha, c1.commit_sha);
+    assert_ne!(pkg_sha, c3.commit_sha);
+    let snap_states = b.repo.list_workspace_states("WS-EPOCH-SNAP").await.unwrap();
+    assert_eq!(snap_states[0].git_commit_sha, pkg_sha);
+    assert_eq!(snap_states[0].git_branch, "master");
+
+    let snap_clone = work_tmp.path().join("snap-clone");
+    run_git(
+        work_tmp.path(),
+        &[
+            "clone",
+            "-c",
+            "core.autocrlf=false",
+            b.repos_dir.join("WS-EPOCH-SNAP.git").to_str().unwrap(),
+            snap_clone.to_str().unwrap(),
+        ],
+    );
+    let snap_ctx: Value = serde_json::from_str(
+        &fs::read_to_string(snap_clone.join(".taskflow/context.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(snap_ctx["context_revision"].as_i64(), Some(3));
+    assert_eq!(
+        taskflow_agent_mods::git_workspace::compute_context_digest(&snap_clone).unwrap(),
+        c3.context_digest_sha256
+    );
+
+    // Subcase C: Legacy unpatched source FullHistory bundle (refs.json points at stale master c1)
+    // still recovers authoritative c3 from git/repo.pack on import.
+    let (_d_leg_full, leg_full_files) = extract_bundle_to_temp(&full_bundle);
+    let mut leg_full_refs: ExportGitRefs =
+        serde_json::from_slice(&leg_full_files["git/refs.json"]).unwrap();
+    leg_full_refs.default_branch = "master".into();
+    leg_full_refs.original_head_commit_sha = Some(c1.commit_sha.clone());
+    leg_full_refs.packaged_head_commit_sha = Some(c1.commit_sha.clone());
+    let mut leg_full_ov = BTreeMap::new();
+    leg_full_ov.insert(
+        "git/refs.json".into(),
+        serde_json::to_vec_pretty(&leg_full_refs).unwrap(),
+    );
+    let leg_full_bundle = repack_bundle_with_overrides(&full_bundle, leg_full_ov);
+    let leg_full_ins = b.inspect_ok(leg_full_bundle).await;
+    let leg_full_resp = b
+        .apply_raw(
+            &leg_full_ins.staging_id,
+            &WorkspaceImportApplyRequest {
+                id_strategy: WorkspaceImportIdStrategy::RemapIds,
+                target_workspace_id: Some("WS-EPOCH-LEG-FULL".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(leg_full_resp.status(), reqwest::StatusCode::OK);
+    let leg_full_imp: WorkspaceImportApplyResponse = leg_full_resp.json().await.unwrap();
+    assert_eq!(
+        leg_full_imp.workspace.head_commit_sha.as_deref(),
+        Some(c3.commit_sha.as_str())
+    );
+    let leg_full_states = b
+        .repo
+        .list_workspace_states("WS-EPOCH-LEG-FULL")
+        .await
+        .unwrap();
+    assert_eq!(leg_full_states[0].git_commit_sha, c3.commit_sha);
+    assert_eq!(leg_full_states[0].git_branch, epoch_branch);
+
+    // Subcase D: Legacy unpatched source HeadSnapshot bundle (original_head == c1 != c3)
+    // fails closed with 400 and leaves neither SQLite row nor BuiltinGit repo behind.
+    let (_d_leg_snap, leg_snap_files) = extract_bundle_to_temp(&snap_bundle);
+    let mut leg_snap_refs: ExportGitRefs =
+        serde_json::from_slice(&leg_snap_files["git/refs.json"]).unwrap();
+    leg_snap_refs.original_head_commit_sha = Some(c1.commit_sha.clone());
+    let mut leg_snap_ov = BTreeMap::new();
+    leg_snap_ov.insert(
+        "git/refs.json".into(),
+        serde_json::to_vec_pretty(&leg_snap_refs).unwrap(),
+    );
+    let leg_snap_bundle = repack_bundle_with_overrides(&snap_bundle, leg_snap_ov);
+    let leg_snap_ins = b.inspect_ok(leg_snap_bundle).await;
+    let leg_snap_resp = b
+        .apply_raw(
+            &leg_snap_ins.staging_id,
+            &WorkspaceImportApplyRequest {
+                id_strategy: WorkspaceImportIdStrategy::RemapIds,
+                target_workspace_id: Some("WS-EPOCH-LEG-SNAP".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(leg_snap_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let leg_snap_body = leg_snap_resp.text().await.unwrap();
+    assert!(
+        leg_snap_body.contains("HEAD_SNAPSHOT"),
+        "expected HEAD_SNAPSHOT mismatch error, got: {leg_snap_body}"
+    );
+    assert!(b.repo.get_workspace("WS-EPOCH-LEG-SNAP").await.is_err());
+    assert!(!b.repos_dir.join("WS-EPOCH-LEG-SNAP.git").exists());
+
+    a.shutdown().await;
+    b.shutdown().await;
+}

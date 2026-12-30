@@ -2469,8 +2469,10 @@ impl TaskFlowRepo {
         ws_map.insert("version".into(), Value::from(1i64));
         set_row_opt_str(&mut ws_map, "updated_at", Some(now.clone()));
 
-        if let Some(ref packaged_sha) = git_refs.packaged_head_commit_sha {
-            set_row_opt_str(&mut ws_map, "head_commit_sha", Some(packaged_sha.clone()));
+        let resolved_head_sha =
+            resolve_imported_head_commit_sha(row_str(&ws_map, "head_commit_sha"), git_refs);
+        if let Some(ref head_sha) = resolved_head_sha {
+            set_row_opt_str(&mut ws_map, "head_commit_sha", Some(head_sha.clone()));
         }
         set_row_opt_str(
             &mut ws_map,
@@ -2671,8 +2673,17 @@ impl TaskFlowRepo {
             {
                 set_row_opt_str(&mut row, "trigger_item_id", Some(ni.clone()));
             }
-            if is_head && let Some(ref packaged_sha) = git_refs.packaged_head_commit_sha {
-                set_row_opt_str(&mut row, "git_commit_sha", Some(packaged_sha.clone()));
+            if is_head {
+                if let Some(ref head_sha) = resolved_head_sha {
+                    set_row_opt_str(&mut row, "git_commit_sha", Some(head_sha.clone()));
+                }
+                if let Some(resolved_branch) = resolve_imported_head_branch(
+                    row_str(&row, "git_branch"),
+                    resolved_head_sha.as_deref(),
+                    git_refs,
+                ) {
+                    set_row_opt_str(&mut row, "git_branch", Some(resolved_branch));
+                }
             }
             insert_row_map_tx(&mut tx, "authoritative_workspace_states", &st_cols, &row).await?;
         }
@@ -3248,6 +3259,80 @@ impl TaskFlowRepo {
     }
 }
 
+fn resolve_imported_head_commit_sha(
+    snapshot_head_sha: Option<&str>,
+    git_refs: &ExportGitRefs,
+) -> Option<String> {
+    let snap = snapshot_head_sha.map(str::trim).filter(|s| !s.is_empty());
+    let pkg = git_refs
+        .packaged_head_commit_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let orig = git_refs
+        .original_head_commit_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match pkg {
+        Some(pkg_sha) => {
+            if let Some(snap_sha) = snap
+                && orig.is_some_and(|o| o.eq_ignore_ascii_case(pkg_sha))
+                && !pkg_sha.eq_ignore_ascii_case(snap_sha)
+                && git_refs
+                    .branches
+                    .values()
+                    .any(|oid| oid.trim().eq_ignore_ascii_case(snap_sha))
+            {
+                Some(snap_sha.to_string())
+            } else {
+                Some(pkg_sha.to_string())
+            }
+        }
+        None => snap.map(str::to_string),
+    }
+}
+
+fn resolve_imported_head_branch(
+    existing_branch: Option<&str>,
+    resolved_head_sha: Option<&str>,
+    git_refs: &ExportGitRefs,
+) -> Option<String> {
+    let existing = existing_branch.map(str::trim).filter(|s| !s.is_empty());
+    if git_refs.branches.is_empty() {
+        return existing.map(str::to_string);
+    }
+    if let Some(br) = existing
+        && git_refs
+            .branches
+            .get(&format!("refs/heads/{br}"))
+            .is_some_and(|oid| {
+                resolved_head_sha.is_none_or(|sha| oid.trim().eq_ignore_ascii_case(sha))
+            })
+    {
+        return Some(br.to_string());
+    }
+    if let Some(sha) = resolved_head_sha {
+        let def_br = git_refs.default_branch.trim();
+        if !def_br.is_empty()
+            && git_refs
+                .branches
+                .get(&format!("refs/heads/{def_br}"))
+                .is_some_and(|oid| oid.trim().eq_ignore_ascii_case(sha))
+        {
+            return Some(def_br.to_string());
+        }
+        for (refname, oid) in &git_refs.branches {
+            if let Some(br) = refname.strip_prefix("refs/heads/")
+                && oid.trim().eq_ignore_ascii_case(sha)
+            {
+                return Some(br.to_string());
+            }
+        }
+    }
+    existing.map(str::to_string)
+}
+
 fn collect_secret_strings_from_value(val: &Value, out: &mut Vec<String>) {
     match val {
         Value::String(s) => {
@@ -3276,5 +3361,84 @@ fn collect_secret_strings_from_value(val: &Value, out: &mut Vec<String>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_imported_head_preserves_epoch_state_and_supports_legacy_and_snapshot_bundles() {
+        let c1 = "1111111111111111111111111111111111111111";
+        let c47 = "4747474747474747474747474747474747474747";
+        let pkg = "9999999999999999999999999999999999999999";
+
+        // 1. Normal FullHistory: epoch branch & authoritative SHA preserved.
+        let mut full_branches = BTreeMap::new();
+        full_branches.insert("refs/heads/master".to_string(), c1.to_string());
+        full_branches.insert("refs/heads/ws/WS-DEMO/epoch-1".to_string(), c47.to_string());
+        let full_refs = ExportGitRefs {
+            default_branch: "ws/WS-DEMO/epoch-1".to_string(),
+            original_head_commit_sha: Some(c47.to_string()),
+            packaged_head_commit_sha: Some(c47.to_string()),
+            branches: full_branches.clone(),
+            tags: BTreeMap::new(),
+        };
+        let resolved_full = resolve_imported_head_commit_sha(Some(c47), &full_refs);
+        assert_eq!(resolved_full.as_deref(), Some(c47));
+        assert_eq!(
+            resolve_imported_head_branch(
+                Some("ws/WS-DEMO/epoch-1"),
+                resolved_full.as_deref(),
+                &full_refs,
+            )
+            .as_deref(),
+            Some("ws/WS-DEMO/epoch-1")
+        );
+
+        // 2. Legacy FullHistory: packaged_head == original_head == master rev=1 while snapshot head
+        //    (rev=47) exists in branches -> recovers rev=47 and preserves epoch branch.
+        let legacy_refs = ExportGitRefs {
+            default_branch: "master".to_string(),
+            original_head_commit_sha: Some(c1.to_string()),
+            packaged_head_commit_sha: Some(c1.to_string()),
+            branches: full_branches,
+            tags: BTreeMap::new(),
+        };
+        let resolved_legacy = resolve_imported_head_commit_sha(Some(c47), &legacy_refs);
+        assert_eq!(resolved_legacy.as_deref(), Some(c47));
+        assert_eq!(
+            resolve_imported_head_branch(
+                Some("ws/WS-DEMO/epoch-1"),
+                resolved_legacy.as_deref(),
+                &legacy_refs,
+            )
+            .as_deref(),
+            Some("ws/WS-DEMO/epoch-1")
+        );
+
+        // 3. HeadSnapshot: packaged_head != original_head and only master ref exists -> aligns SHA
+        //    to packaged_head and rewrites branch to master.
+        let mut snap_branches = BTreeMap::new();
+        snap_branches.insert("refs/heads/master".to_string(), pkg.to_string());
+        let snap_refs = ExportGitRefs {
+            default_branch: "master".to_string(),
+            original_head_commit_sha: Some(c47.to_string()),
+            packaged_head_commit_sha: Some(pkg.to_string()),
+            branches: snap_branches,
+            tags: BTreeMap::new(),
+        };
+        let resolved_snap = resolve_imported_head_commit_sha(Some(c47), &snap_refs);
+        assert_eq!(resolved_snap.as_deref(), Some(pkg));
+        assert_eq!(
+            resolve_imported_head_branch(
+                Some("ws/WS-DEMO/epoch-1"),
+                resolved_snap.as_deref(),
+                &snap_refs,
+            )
+            .as_deref(),
+            Some("master")
+        );
     }
 }

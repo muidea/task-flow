@@ -6422,14 +6422,39 @@ impl BuiltinGitService {
     }
 
     /// Exports a workspace bare repo as a PACK v2 buffer + normalized ref metadata for v2.14 portability.
+    /// Exports a workspace bare repo as a portability PACK v2 buffer using advertised `HEAD`.
     pub async fn export_portability_pack(
         &self,
         workspace_id: &str,
         default_branch: &str,
         mode: WorkspaceGitHistoryMode,
     ) -> TaskFlowResult<(Vec<u8>, ExportGitRefs)> {
+        self.export_portability_pack_with_head(workspace_id, default_branch, None, None, mode)
+            .await
+    }
+
+    /// Exports a workspace bare repo as a portability PACK v2 buffer anchored on the workspace's
+    /// authoritative head branch/commit (falling back to advertised `HEAD` when unspecified).
+    pub async fn export_portability_pack_with_head(
+        &self,
+        workspace_id: &str,
+        default_branch: &str,
+        preferred_head_branch: Option<&str>,
+        preferred_head_commit_sha: Option<&str>,
+        mode: WorkspaceGitHistoryMode,
+    ) -> TaskFlowResult<(Vec<u8>, ExportGitRefs)> {
         let clean = Self::validate_workspace_id(workspace_id)?.to_string();
         let clean_branch = Self::normalize_default_branch(default_branch);
+        let pref_branch = preferred_head_branch
+            .map(str::trim)
+            .map(|s| s.strip_prefix("refs/heads/").unwrap_or(s))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let pref_sha = preferred_head_commit_sha
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()));
         let ws_lock = self.workspace_lock(&clean).await;
         let guard = ws_lock.read_owned().await;
         let repo = self.repo_path(&clean)?;
@@ -6446,22 +6471,69 @@ impl BuiltinGitService {
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             let all_refs = Self::collect_all_refs_including_packed(&repo)?;
-            let (head_ref_opt, head_oid_opt) = Self::select_advertised_head(&repo, &all_refs);
-            let selected_branch = head_ref_opt
+            let (adv_ref_opt, adv_oid_opt) = Self::select_advertised_head(&repo, &all_refs);
+            let adv_branch = adv_ref_opt
                 .as_deref()
                 .and_then(|r| r.strip_prefix("refs/heads/"))
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| clean_branch.clone());
 
+            let (selected_branch, orig_head_opt) = if let Some(ref sha) = pref_sha {
+                if let Some(ref br) = pref_branch
+                    && all_refs
+                        .get(&format!("refs/heads/{br}"))
+                        .is_some_and(|oid| oid.eq_ignore_ascii_case(sha))
+                {
+                    (br.clone(), Some(sha.clone()))
+                } else {
+                    let mut fallback_match: Option<String> = None;
+                    let mut ws_match: Option<String> = None;
+                    for (refname, oid) in &all_refs {
+                        if let Some(br) = refname.strip_prefix("refs/heads/")
+                            && oid.eq_ignore_ascii_case(sha)
+                        {
+                            if br.starts_with("ws/") {
+                                ws_match.get_or_insert_with(|| br.to_string());
+                            } else {
+                                fallback_match.get_or_insert_with(|| br.to_string());
+                            }
+                        }
+                    }
+                    if let Some(br) = ws_match.or(fallback_match) {
+                        (br, Some(sha.clone()))
+                    } else if matches!(
+                        Self::read_object_with_depth(&repo, sha, MAX_PACKED_OBJECT_BYTES, 0),
+                        Ok((GitObjKind::Commit, _))
+                    ) {
+                        (pref_branch.clone().unwrap_or(adv_branch), Some(sha.clone()))
+                    } else {
+                        return Err(TaskFlowError::GitSyncFailed(format!(
+                            "workspace '{clean}' authoritative head commit '{sha}' not found in BuiltinGit repo"
+                        )));
+                    }
+                }
+            } else if let Some(ref br) = pref_branch
+                && let Some(oid) = all_refs.get(&format!("refs/heads/{br}"))
+            {
+                (br.clone(), Some(oid.clone()))
+            } else {
+                (adv_branch, adv_oid_opt)
+            };
+
             match mode {
                 WorkspaceGitHistoryMode::HeadSnapshot => {
-                    let Some(orig_head) = head_oid_opt else {
+                    let snapshot_branch = if selected_branch.starts_with("ws/") {
+                        clean_branch.clone()
+                    } else {
+                        selected_branch.clone()
+                    };
+                    let Some(orig_head) = orig_head_opt else {
                         let pack = Self::build_packfile_from_objects(&[])?;
                         return Ok((
                             pack,
                             ExportGitRefs {
-                                default_branch: selected_branch,
+                                default_branch: snapshot_branch,
                                 ..Default::default()
                             },
                         ));
@@ -6505,13 +6577,13 @@ impl BuiltinGitService {
                     let pack = Self::build_packfile_from_objects(&objs)?;
                     let mut branches = BTreeMap::new();
                     branches.insert(
-                        format!("refs/heads/{selected_branch}"),
+                        format!("refs/heads/{snapshot_branch}"),
                         packaged_head.clone(),
                     );
                     Ok((
                         pack,
                         ExportGitRefs {
-                            default_branch: selected_branch,
+                            default_branch: snapshot_branch,
                             original_head_commit_sha: Some(orig_head),
                             packaged_head_commit_sha: Some(packaged_head),
                             branches,
@@ -6532,12 +6604,15 @@ impl BuiltinGitService {
                             roots_set.insert(oid.clone());
                         }
                     }
+                    if let Some(ref h) = orig_head_opt {
+                        roots_set.insert(h.clone());
+                    }
                     if roots_set.is_empty() {
                         let pack = Self::build_packfile_from_objects(&[])?;
                         return Ok((
                             pack,
                             ExportGitRefs {
-                                default_branch: selected_branch,
+                                default_branch: clean_branch,
                                 ..Default::default()
                             },
                         ));
@@ -6559,12 +6634,18 @@ impl BuiltinGitService {
                         )?);
                     }
                     let pack = Self::build_packfile_from_objects(&objs)?;
+                    let full_default_branch =
+                        if branches.contains_key(&format!("refs/heads/{selected_branch}")) {
+                            selected_branch
+                        } else {
+                            clean_branch
+                        };
                     Ok((
                         pack,
                         ExportGitRefs {
-                            default_branch: selected_branch,
-                            original_head_commit_sha: head_oid_opt.clone(),
-                            packaged_head_commit_sha: head_oid_opt,
+                            default_branch: full_default_branch,
+                            original_head_commit_sha: orig_head_opt.clone(),
+                            packaged_head_commit_sha: orig_head_opt,
                             branches,
                             tags,
                         },
@@ -6663,6 +6744,29 @@ impl BuiltinGitService {
         .map_err(|e| {
             TaskFlowError::Internal(format!("prepare_staged_import_repo task failed: {e}"))
         })?
+    }
+
+    /// Returns true if `commit_sha` exists as a valid Git commit object in a staged bare repo dir.
+    pub async fn staged_repo_contains_commit(
+        &self,
+        staging_repo_dir: &Path,
+        commit_sha: &str,
+    ) -> TaskFlowResult<bool> {
+        let sha = commit_sha.trim().to_ascii_lowercase();
+        if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(false);
+        }
+        let dir = staging_repo_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            matches!(
+                Self::read_object_with_depth(&dir, &sha, MAX_PACKED_OBJECT_BYTES, 0),
+                Ok((GitObjKind::Commit, _))
+            )
+        })
+        .await
+        .map_err(|e| {
+            TaskFlowError::Internal(format!("staged_repo_contains_commit task failed: {e}"))
+        })
     }
 
     /// Atomically moves a prepared staged bare repo into `repos_dir/<workspace_id>`, refusing overwrites.
@@ -10162,5 +10266,183 @@ mod tests {
             .commit_staged_import_repo("WS-PORT-FULL", &dup_stage)
             .await;
         assert!(matches!(conflict, Err(TaskFlowError::Conflict(_))));
+    }
+
+    #[tokio::test]
+    async fn export_portability_pack_with_head_prefers_authoritative_epoch_branch_over_stale_master()
+     {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = BuiltinGitService::new(BuiltinGitConfig {
+            repos_dir: dir.path().join("src").to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let ws_id = "WS-EPOCH-SRC";
+        let epoch_branch = format!("ws/{ws_id}/epoch-1");
+        svc.ensure_repo_with_branch(ws_id, "master").await.unwrap();
+        let c_master = svc
+            .commit_workspace_files(
+                ws_id,
+                "master",
+                None,
+                0,
+                1,
+                "epoch goal",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[WorkspaceSeedFile {
+                    path: "docs/state.md".into(),
+                    content: "rev1-master\n".into(),
+                }],
+                &[],
+                "init master rev1",
+            )
+            .await
+            .unwrap()
+            .commit_sha;
+        let c_epoch = svc
+            .commit_workspace_files(
+                ws_id,
+                &epoch_branch,
+                Some(&c_master),
+                1,
+                2,
+                "epoch goal",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[WorkspaceSeedFile {
+                    path: "docs/state.md".into(),
+                    content: "rev2-epoch\n".into(),
+                }],
+                &[],
+                "checkpoint epoch rev2",
+            )
+            .await
+            .unwrap()
+            .commit_sha;
+
+        // FullHistory picks authoritative epoch branch & commit instead of stale master.
+        let (full_pack, full_refs) = svc
+            .export_portability_pack_with_head(
+                ws_id,
+                "master",
+                Some(&epoch_branch),
+                Some(&c_epoch),
+                WorkspaceGitHistoryMode::FullHistory,
+            )
+            .await
+            .unwrap();
+        assert_eq!(full_refs.default_branch, epoch_branch);
+        assert_eq!(
+            full_refs.original_head_commit_sha.as_deref(),
+            Some(c_epoch.as_str())
+        );
+        assert_eq!(
+            full_refs.packaged_head_commit_sha.as_deref(),
+            Some(c_epoch.as_str())
+        );
+        assert_eq!(
+            full_refs
+                .branches
+                .get("refs/heads/master")
+                .map(String::as_str),
+            Some(c_master.as_str())
+        );
+        assert_eq!(
+            full_refs
+                .branches
+                .get(&format!("refs/heads/{epoch_branch}"))
+                .map(String::as_str),
+            Some(c_epoch.as_str())
+        );
+
+        let dst_svc = BuiltinGitService::new(BuiltinGitConfig {
+            repos_dir: dir.path().join("dst").to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let full_stage = dir.path().join("stage-epoch-full");
+        dst_svc
+            .prepare_staged_import_repo(
+                &full_stage,
+                &full_refs.default_branch,
+                &full_pack,
+                &full_refs,
+            )
+            .await
+            .unwrap();
+        assert!(
+            dst_svc
+                .staged_repo_contains_commit(&full_stage, &c_epoch)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !dst_svc
+                .staged_repo_contains_commit(&full_stage, &"d".repeat(40))
+                .await
+                .unwrap()
+        );
+
+        // HeadSnapshot snapshots authoritative epoch commit onto default branch `master`.
+        let (snap_pack, snap_refs) = svc
+            .export_portability_pack_with_head(
+                ws_id,
+                "master",
+                Some(&epoch_branch),
+                Some(&c_epoch),
+                WorkspaceGitHistoryMode::HeadSnapshot,
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap_refs.default_branch, "master");
+        assert_eq!(
+            snap_refs.original_head_commit_sha.as_deref(),
+            Some(c_epoch.as_str())
+        );
+        let pkg_head = snap_refs.packaged_head_commit_sha.clone().unwrap();
+        assert_ne!(pkg_head, c_master);
+        assert_ne!(pkg_head, c_epoch);
+
+        let snap_stage = dir.path().join("stage-epoch-snap");
+        dst_svc
+            .prepare_staged_import_repo(
+                &snap_stage,
+                &snap_refs.default_branch,
+                &snap_pack,
+                &snap_refs,
+            )
+            .await
+            .unwrap();
+        dst_svc
+            .commit_staged_import_repo("WS-EPOCH-SNAP", &snap_stage)
+            .await
+            .unwrap();
+        let snap_state = dst_svc
+            .read_file_at_commit("WS-EPOCH-SNAP", &pkg_head, "docs/state.md")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(String::from_utf8(snap_state).unwrap(), "rev2-epoch\n");
+        let snap_repo = dst_svc.repo_path("WS-EPOCH-SNAP").unwrap();
+        let (kind, snap_commit_bytes) = BuiltinGitService::read_object_with_depth(
+            &snap_repo,
+            &pkg_head,
+            MAX_PACKED_OBJECT_BYTES,
+            0,
+        )
+        .unwrap();
+        assert_eq!(kind, GitObjKind::Commit);
+        assert!(!String::from_utf8_lossy(&snap_commit_bytes).contains("\nparent "));
+
+        // Missing authoritative head SHA fails explicitly instead of falling back to stale master.
+        let missing = svc
+            .export_portability_pack_with_head(
+                ws_id,
+                "master",
+                Some(&epoch_branch),
+                Some(&"e".repeat(40)),
+                WorkspaceGitHistoryMode::FullHistory,
+            )
+            .await;
+        assert!(matches!(missing, Err(TaskFlowError::GitSyncFailed(_))));
     }
 }

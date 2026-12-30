@@ -824,8 +824,65 @@ impl PortabilityCoordinator {
         let redaction_hits = scrub_snapshot_secrets(&mut snapshot, &mut dep_manifest, &secrets);
 
         let default_branch = Self::ws_default_branch(&ws);
+        let head_commit_sha = ws
+            .head_commit_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let head_branch: Option<String> = snapshot
+            .authoritative_workspace_states
+            .iter()
+            .find(|row| {
+                ws.head_state_id.as_deref().is_some_and(|hid| {
+                    row.get("state_id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|sid| sid == hid)
+                })
+            })
+            .or_else(|| {
+                head_commit_sha.and_then(|sha| {
+                    snapshot.authoritative_workspace_states.iter().find(|row| {
+                        row.get("git_commit_sha")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|cs| cs.trim().eq_ignore_ascii_case(sha))
+                    })
+                })
+            })
+            .or_else(|| {
+                snapshot
+                    .authoritative_workspace_states
+                    .iter()
+                    .max_by_key(|row| {
+                        let ep = row
+                            .get("epoch")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(0);
+                        let rev = row
+                            .get("context_revision")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(0);
+                        (ep, rev)
+                    })
+            })
+            .and_then(|row| {
+                row.get("git_branch")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                (ws.current_epoch > 0)
+                    .then(|| format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch))
+            });
         let (pack_bytes, git_refs) = git
-            .export_portability_pack(ws_id, &default_branch, git_history_mode)
+            .export_portability_pack_with_head(
+                ws_id,
+                &default_branch,
+                head_branch.as_deref(),
+                head_commit_sha,
+                git_history_mode,
+            )
             .await?;
 
         let now_str = Utc::now().to_rfc3339();
@@ -1420,6 +1477,7 @@ impl PortabilityCoordinator {
 
         // Step 2 (Disk A): ONLY for BUILTIN_MANAGED repos, prepare and commit bare repo BEFORE SQLite
         // commit so AutoScheduler/HTTP never observe a workspace missing its Git repo (F-04).
+        let mut effective_git_refs = git_refs.clone();
         let staged_repo_dir = staging_dir.join("repo-staged.git");
         let mut committed_git_repo = false;
         if plan.is_builtin_git {
@@ -1447,6 +1505,109 @@ impl PortabilityCoordinator {
                 .await;
                 return Err(err);
             }
+
+            let snapshot_head_sha = snapshot
+                .workspace
+                .get("head_commit_sha")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let has_git_payload = !pack_bytes.is_empty() || !git_refs.branches.is_empty();
+            let head_verify_err: Option<TaskFlowError> = match manifest.git_history_mode {
+                WorkspaceGitHistoryMode::FullHistory => {
+                    if let Some(snap_sha) = snapshot_head_sha
+                        && has_git_payload
+                    {
+                        match git
+                            .staged_repo_contains_commit(&staged_repo_dir, snap_sha)
+                            .await
+                        {
+                            Ok(true) => {
+                                if effective_git_refs
+                                    .packaged_head_commit_sha
+                                    .as_deref()
+                                    .is_some_and(|p| !p.eq_ignore_ascii_case(snap_sha))
+                                {
+                                    tracing::warn!(
+                                        workspace_id = %plan.target_ws_id,
+                                        snapshot_head = %snap_sha,
+                                        packaged_head = ?effective_git_refs.packaged_head_commit_sha,
+                                        "preserving snapshot authoritative head_commit_sha over legacy FULL_HISTORY git/refs.json"
+                                    );
+                                }
+                                effective_git_refs.packaged_head_commit_sha =
+                                    Some(snap_sha.to_string());
+                                None
+                            }
+                            Ok(false) => Some(TaskFlowError::InvalidRequest(format!(
+                                "FULL_HISTORY bundle is missing authoritative head commit '{snap_sha}' in git/repo.pack"
+                            ))),
+                            Err(err) => Some(err),
+                        }
+                    } else if let Some(ref pkg_sha) = effective_git_refs.packaged_head_commit_sha
+                        && has_git_payload
+                    {
+                        match git
+                            .staged_repo_contains_commit(&staged_repo_dir, pkg_sha)
+                            .await
+                        {
+                            Ok(true) => None,
+                            Ok(false) => Some(TaskFlowError::InvalidRequest(format!(
+                                "FULL_HISTORY bundle is missing packaged head commit '{pkg_sha}' in git/repo.pack"
+                            ))),
+                            Err(err) => Some(err),
+                        }
+                    } else {
+                        None
+                    }
+                }
+                WorkspaceGitHistoryMode::HeadSnapshot => {
+                    let orig_sha = git_refs
+                        .original_head_commit_sha
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let (Some(snap_sha), Some(orig_sha)) = (snapshot_head_sha, orig_sha)
+                        && !orig_sha.eq_ignore_ascii_case(snap_sha)
+                    {
+                        Some(TaskFlowError::InvalidRequest(format!(
+                            "HEAD_SNAPSHOT bundle snapshotted commit '{orig_sha}' instead of workspace authoritative head '{snap_sha}'; upgrade source node or re-export with FULL_HISTORY"
+                        )))
+                    } else if let Some(ref pkg_sha) = effective_git_refs.packaged_head_commit_sha
+                        && has_git_payload
+                    {
+                        match git
+                            .staged_repo_contains_commit(&staged_repo_dir, pkg_sha)
+                            .await
+                        {
+                            Ok(true) => None,
+                            Ok(false) => Some(TaskFlowError::InvalidRequest(format!(
+                                "HEAD_SNAPSHOT bundle is missing packaged head commit '{pkg_sha}' in git/repo.pack"
+                            ))),
+                            Err(err) => Some(err),
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(err) = head_verify_err {
+                let rm_dir = staged_repo_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(&rm_dir)).await;
+                let _ = lease
+                    .finish_import_staging(staging_id, "FAILED", None)
+                    .await;
+                self.record_import_failure_audit(
+                    &lease,
+                    &plan.target_ws_id,
+                    &manifest,
+                    &staging,
+                    &err,
+                )
+                .await;
+                return Err(err);
+            }
+
             if let Err(err) = git
                 .commit_staged_import_repo(&plan.target_ws_id, &staged_repo_dir)
                 .await
@@ -1514,7 +1675,7 @@ impl PortabilityCoordinator {
             .apply_workspace_portability_import_atomic(
                 &snapshot,
                 &dep_manifest,
-                &git_refs,
+                &effective_git_refs,
                 &req,
                 Some(&plan),
                 false,
