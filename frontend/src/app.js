@@ -50152,6 +50152,9 @@ function getSiQuickNavSpec(finding) {
   if (act === 'OPEN_EXECUTION_LOGS') {
     return { kind: 'ws-console', label: '打开控制台/日志' };
   }
+  if (act === 'SUGGEST_SUBSESSION_SPLIT') {
+    return { kind: 'ws-console', label: '打开控制台拆分任务' };
+  }
   if (act === 'OPEN_TOPOLOGY') {
     return { kind: 'topology', label: '查看节点拓扑' };
   }
@@ -51083,6 +51086,18 @@ function renderSiFindingsTabHtml() {
   const autoActionsHtml = autoActionsList.length
     ? `<div class="px-3 py-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px] space-y-0.5">${autoActionsList.map(a => `<div>• ${esc(formatSiAutoActionLine(a))}</div>`).join('')}</div>`
     : '';
+  const emittedProposals = Array.isArray(run.stage1_metrics?.emitted_proposals)
+    ? run.stage1_metrics.emitted_proposals
+    : [];
+  const emittedProposalsHtml = emittedProposals.length
+    ? `<div class="px-3 py-2 rounded-lg border border-sky-200 bg-sky-50 text-sky-900 text-[11px] space-y-1">
+         <div class="flex flex-wrap items-center justify-between gap-2">
+           <span class="font-semibold">本轮生成/更新 ${esc(emittedProposals.length)} 条治理/知识提案</span>
+           <button type="button" data-si-action="open-proposals" class="px-2 py-0.5 rounded border border-sky-300 bg-white hover:bg-sky-100 text-sky-800 text-[10.5px] font-semibold">前往提案审批队列</button>
+         </div>
+         <div class="space-y-0.5">${emittedProposals.map(p => `<div class="truncate">• <span class="badge-mono">${esc(p?.proposal_id || '')}</span> ${esc(p?.title || '')} <span class="px-1 py-0.2 rounded bg-white border border-sky-200 text-[10px]">${esc(p?.status || '')}</span></div>`).join('')}</div>
+       </div>`
+    : '';
   const isViewingActiveRun = Boolean(
     state.selfInspectionSummary?.is_running &&
       state.selfInspectionSummary?.active_run_id &&
@@ -51217,6 +51232,7 @@ function renderSiFindingsTabHtml() {
     ${breakdownHtml}
     ${stage2BannerHtml}
     ${autoActionsHtml}
+    ${emittedProposalsHtml}
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex flex-wrap gap-1.5">${dimChips}</div>
       <div class="flex flex-wrap gap-1.5">${statusChips}</div>
@@ -51554,6 +51570,13 @@ document.addEventListener('click', async e => {
     if (state.selfInspection.saving) return;
     closeModal('self-inspection-modal');
     openTodoDrawer();
+    return;
+  }
+  if (action === 'open-proposals') {
+    if (state.selfInspection.saving) return;
+    closeModal('self-inspection-modal');
+    switchTab('resources', { updateHash: false });
+    setResourcesSubTab('proposals');
     return;
   }
   if (action === 'switch-tab') {

@@ -837,6 +837,7 @@ test('v2.20 Batch 1+2 UX: trigger directive, cancel button, quick-nav targets, b
     openLiveConsole: async wsId => calls.push(['ws-console', wsId]),
     openWsDetail: async wsId => calls.push(['ws-detail', wsId]),
     switchTab: tab => calls.push(['tab', tab]),
+    setResourcesSubTab: sub => calls.push(['res-subtab', sub]),
     closeModal: () => {},
     openModal: () => {},
     renderOverview: () => {},
@@ -866,11 +867,52 @@ test('v2.20 Batch 1+2 UX: trigger directive, cancel button, quick-nav targets, b
   assert.equal(sandbox.getSiQuickNavSpec({ recommended_action: 'OPEN_TOPOLOGY' })?.kind, 'topology');
   assert.equal(sandbox.getSiQuickNavSpec({ recommended_action: 'OPEN_WORKSPACES' })?.kind, 'workspaces');
   assert.equal(sandbox.getSiQuickNavSpec({ recommended_action: 'OPEN_SHARED_CONTEXT' })?.kind, 'ws-detail');
+  assert.deepEqual(
+    JSON.parse(
+      JSON.stringify(sandbox.getSiQuickNavSpec({ recommended_action: 'SUGGEST_SUBSESSION_SPLIT' }))
+    ),
+    { kind: 'ws-console', label: '打开控制台拆分任务' }
+  );
 
   // Render findings tab: cancel visible, breakdown, Stage 2 metrics, clickable links, evidence <details>, tmp clean, snooze 1/7/30.
   sandbox.renderSelfInspectionModal();
   assert.equal(domById.get('si-cancel-btn').classList.contains('hidden'), false);
   const bodyHtml = domById.get('si-modal-body').innerHTML;
+  assert.ok(!bodyHtml.includes('data-si-action="open-proposals"'));
+
+  // Emitted proposals banner renders escaped fields with zero inline handlers and routes to proposals subtab.
+  const prevMetrics = sandbox.state.selfInspection.selectedRun.stage1_metrics;
+  sandbox.state.selfInspection.selectedRun.stage1_metrics = {
+    ...(prevMetrics || {}),
+    emitted_proposals: [
+      {
+        proposal_id: 'GKP-TEST-1',
+        kind: 'SHARED_BINDING_AUTO_ATTACH',
+        status: 'PENDING',
+        target_id: 'WS-C',
+        title: '<script>bad</script>建议挂载',
+      },
+    ],
+  };
+  sandbox.renderSelfInspectionModal();
+  const propHtml = domById.get('si-modal-body').innerHTML;
+  assert.ok(propHtml.includes('data-si-action="open-proposals"'));
+  assert.ok(propHtml.includes('GKP-TEST-1'));
+  assert.ok(propHtml.includes('&lt;script&gt;bad&lt;/script&gt;建议挂载'));
+  assert.ok(!/\bon[a-z]+\s*=/i.test(propHtml));
+  sandbox.state.selfInspection.saving = true;
+  await listeners.click({
+    target: { closest: () => ({ getAttribute: k => (k === 'data-si-action' ? 'open-proposals' : null) }) },
+  });
+  assert.ok(!calls.some(c => c[0] === 'res-subtab'));
+  sandbox.state.selfInspection.saving = false;
+  await listeners.click({
+    target: { closest: () => ({ getAttribute: k => (k === 'data-si-action' ? 'open-proposals' : null) }) },
+  });
+  assert.ok(calls.some(c => c[0] === 'tab' && c[1] === 'resources'));
+  assert.ok(calls.some(c => c[0] === 'res-subtab' && c[1] === 'proposals'));
+  sandbox.state.selfInspection.selectedRun.stage1_metrics = prevMetrics;
+  sandbox.renderSelfInspectionModal();
   assert.ok(bodyHtml.includes('健康分拆解'));
   assert.ok(bodyHtml.includes('引用核验 2/3'));
   assert.ok(bodyHtml.includes('抢占让渡 1'));

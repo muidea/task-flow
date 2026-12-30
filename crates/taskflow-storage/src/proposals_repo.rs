@@ -507,6 +507,78 @@ impl TaskFlowRepo {
         Ok(Some(row.into_model()))
     }
 
+    /// Expires a stale `PENDING` proposal by exact `fingerprint` WITHOUT setting `cooldown_until`,
+    /// so once prerequisites are satisfied (e.g., upstream workspace enables context export),
+    /// a fresh appliable proposal can be created immediately on the next scan.
+    pub async fn expire_stale_pending_proposal_by_fingerprint(
+        &self,
+        fingerprint: &str,
+        reason: &str,
+    ) -> TaskFlowResult<Option<GovernanceKnowledgeProposal>> {
+        let fp = fingerprint.trim();
+        if fp.is_empty() {
+            return Ok(None);
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut tx = self.begin_write().await?;
+        let existing: Option<(String, String)> = sqlx::query_as(
+            r#"
+            SELECT proposal_id, reason_evidence_json
+            FROM governance_knowledge_proposals
+            WHERE fingerprint = ? AND status = 'PENDING'
+            ORDER BY updated_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(fp)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some((proposal_id, ev_str)) = existing else {
+            tx.rollback().await.map_err(db_err)?;
+            return Ok(None);
+        };
+        let mut ev_val: serde_json::Value =
+            serde_json::from_str(&ev_str).unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(obj) = ev_val.as_object_mut() {
+            let trimmed_reason = reason.trim();
+            if !trimmed_reason.is_empty() {
+                obj.insert(
+                    "reject_reason".to_string(),
+                    serde_json::json!(trimmed_reason),
+                );
+            }
+            obj.insert("auto_expired_stale".to_string(), serde_json::json!(true));
+        }
+        let next_ev = serde_json::to_string(&ev_val).map_err(json_err)?;
+        let res = sqlx::query(
+            r#"
+            UPDATE governance_knowledge_proposals
+            SET status = 'REJECTED', cooldown_until = NULL, reason_evidence_json = ?, updated_at = ?
+            WHERE proposal_id = ? AND status = 'PENDING'
+            "#,
+        )
+        .bind(&next_ev)
+        .bind(&now)
+        .bind(&proposal_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            tx.rollback().await.map_err(db_err)?;
+            return Ok(None);
+        }
+        let row = sqlx::query_as::<_, ProposalRow>(&format!(
+            "SELECT {PROPOSAL_SELECT_COLS} FROM governance_knowledge_proposals WHERE proposal_id = ?"
+        ))
+        .bind(&proposal_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(Some(row.into_model()))
+    }
+
     pub async fn mark_proposal_rolled_back(
         &self,
         proposal_id: &str,
@@ -1178,5 +1250,65 @@ mod tests {
             states_after[0].binding_health_status,
             SharedBindingSyncHealth::Ok
         );
+    }
+
+    #[tokio::test]
+    async fn expire_stale_pending_proposal_sets_no_cooldown_and_allows_immediate_recreate() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let inp = UpsertPendingProposalInput {
+            fingerprint: "si_repo_silo:WS-C:WS-O".into(),
+            kind: GovernanceKnowledgeProposalKind::SharedBindingAutoAttach,
+            autonomy_level: AutonomyLevel::L2HumanApprovalRequired,
+            target_kind: ProposalTargetKind::WorkspaceBinding,
+            target_id: "WS-C".into(),
+            title: "stale silo".into(),
+            summary: "needs export".into(),
+            diff_json: serde_json::json!({ "action": "ATTACH_WORKSPACE_EXPORT" }),
+            affected_workspace_ids: vec!["WS-C".into(), "WS-O".into()],
+            budget_impact_json: serde_json::json!({}),
+            reason_evidence_json: serde_json::json!({ "source": "SELF_INSPECTION" }),
+            base_revision: 0,
+        };
+        let (first, created) = repo
+            .upsert_pending_governance_knowledge_proposal(&inp)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(created);
+
+        let expired = repo
+            .expire_stale_pending_proposal_by_fingerprint(
+                "si_repo_silo:WS-C:WS-O",
+                "上游未开启导出",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(expired.proposal_id, first.proposal_id);
+        assert_eq!(expired.status, ProposalStatus::Rejected);
+        assert!(expired.cooldown_until.is_none());
+        assert_eq!(
+            expired
+                .reason_evidence_json
+                .get("auto_expired_stale")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            expired
+                .reason_evidence_json
+                .get("reject_reason")
+                .and_then(serde_json::Value::as_str),
+            Some("上游未开启导出")
+        );
+
+        let (recreated, is_new) = repo
+            .upsert_pending_governance_knowledge_proposal(&inp)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(is_new);
+        assert_ne!(recreated.proposal_id, first.proposal_id);
+        assert_eq!(recreated.status, ProposalStatus::Pending);
     }
 }

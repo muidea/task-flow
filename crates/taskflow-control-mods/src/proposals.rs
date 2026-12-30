@@ -496,14 +496,14 @@ pub async fn dry_run_proposal(
             }
         }
         ProposalTargetKind::WorkspaceBinding => {
-            if repo.get_workspace(&proposal.target_id).await.is_err() {
+            let Ok(consumer_ws) = repo.get_workspace(&proposal.target_id).await else {
                 out.ok = false;
                 out.errors.push(format!(
                     "target workspace '{}' not found",
                     proposal.target_id
                 ));
                 return Ok(out);
-            }
+            };
             if proposal.kind == GovernanceKnowledgeProposalKind::GovAutoBindWorkspace {
                 let pid = proposal
                     .diff_json
@@ -526,6 +526,234 @@ pub async fn dry_run_proposal(
                             .push("GovAutoBindWorkspace missing diff_json.profile_id".to_string());
                         return Ok(out);
                     }
+                }
+            } else if proposal.kind == GovernanceKnowledgeProposalKind::SharedBindingAutoAttach {
+                let Some(binding_val) = proposal.diff_json.get("binding").cloned() else {
+                    out.ok = false;
+                    out.errors
+                        .push("SharedBindingAutoAttach missing diff_json.binding".to_string());
+                    return Ok(out);
+                };
+                let new_b: WorkspaceSharedContextBindingInput =
+                    match serde_json::from_value(binding_val) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            out.ok = false;
+                            out.errors
+                                .push(format!("invalid SharedBindingAutoAttach binding: {e}"));
+                            return Ok(out);
+                        }
+                    };
+                let alias = match taskflow_proto::validate_shared_alias(&new_b.alias) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        out.ok = false;
+                        out.errors.push(e.to_string());
+                        return Ok(out);
+                    }
+                };
+                if let Err(e) =
+                    taskflow_proto::validate_and_normalize_match_keywords(&new_b.match_keywords)
+                {
+                    out.ok = false;
+                    out.errors.push(e.to_string());
+                    return Ok(out);
+                }
+                let cur_bindings = repo
+                    .list_workspace_shared_context_bindings(&proposal.target_id)
+                    .await?;
+                if cur_bindings
+                    .iter()
+                    .any(|b| b.alias.eq_ignore_ascii_case(&alias))
+                {
+                    out.warnings.push(format!(
+                        "工作区 '{}' 已存在同名共享绑定 '{}'，应用将保持幂等无变更",
+                        proposal.target_id, alias
+                    ));
+                } else if cur_bindings.len() + 1 > taskflow_proto::MAX_WORKSPACE_SHARED_BINDINGS {
+                    out.ok = false;
+                    out.errors.push(format!(
+                        "shared context bindings exceed limit ({} > {})",
+                        cur_bindings.len() + 1,
+                        taskflow_proto::MAX_WORKSPACE_SHARED_BINDINGS
+                    ));
+                    return Ok(out);
+                }
+                match &new_b.source {
+                    taskflow_proto::SharedContextBindingSource::WorkspaceExport {
+                        source_workspace_id,
+                        version_mode,
+                        pinned_commit_sha,
+                        selected_paths,
+                        ..
+                    } => {
+                        let clean_src = source_workspace_id.trim();
+                        if clean_src.is_empty() || clean_src == proposal.target_id {
+                            out.ok = false;
+                            out.errors.push(
+                                "workspace cannot bind to an empty or self context export"
+                                    .to_string(),
+                            );
+                            return Ok(out);
+                        }
+                        let Ok(src_ws) = repo.get_workspace(clean_src).await else {
+                            out.ok = false;
+                            out.errors
+                                .push(format!("source workspace '{clean_src}' not found"));
+                            return Ok(out);
+                        };
+                        let export_policy = repo.get_workspace_context_export(clean_src).await?;
+                        if !taskflow_proto::is_export_visible_to_workspace(
+                            export_policy.enabled,
+                            export_policy.visibility,
+                            clean_src,
+                            &src_ws.owner_group,
+                            &export_policy.allowed_consumer_workspace_ids,
+                            &proposal.target_id,
+                            &consumer_ws.owner_group,
+                        ) {
+                            out.ok = false;
+                            if !export_policy.enabled {
+                                out.errors.push(format!(
+                                    "SHARED_CONTEXT_ACCESS_DENIED: 上游工作区 '{clean_src}' 未开启上下文导出，请先在 '{clean_src}' 开启导出并授权给 '{}'",
+                                    proposal.target_id
+                                ));
+                            } else {
+                                out.errors.push(format!(
+                                    "SHARED_CONTEXT_ACCESS_DENIED: 上游工作区 '{clean_src}' 导出可见性 ({}) 未授权给目标工作区 '{}'",
+                                    export_policy.visibility.as_str(),
+                                    proposal.target_id
+                                ));
+                            }
+                            return Ok(out);
+                        }
+                        match version_mode {
+                            SharedVersionMode::FollowLatest => {}
+                            SharedVersionMode::PinnedCommit => {
+                                let Some(raw_sha) = pinned_commit_sha.as_deref() else {
+                                    out.ok = false;
+                                    out.errors.push(format!(
+                                        "binding '{alias}' requires pinned_commit_sha for PINNED_COMMIT"
+                                    ));
+                                    return Ok(out);
+                                };
+                                if let Err(e) = taskflow_proto::validate_pinned_commit_sha(raw_sha)
+                                {
+                                    out.ok = false;
+                                    out.errors.push(e.to_string());
+                                    return Ok(out);
+                                }
+                            }
+                            SharedVersionMode::PinnedRevision => {
+                                out.ok = false;
+                                out.errors.push(format!(
+                                    "binding '{alias}': WORKSPACE_EXPORT does not support PINNED_REVISION"
+                                ));
+                                return Ok(out);
+                            }
+                        }
+                        for raw_p in selected_paths {
+                            let p = raw_p.trim().replace('\\', "/");
+                            if p.is_empty() {
+                                continue;
+                            }
+                            if !taskflow_proto::is_exportable_workspace_path(&p) {
+                                out.ok = false;
+                                out.errors.push(format!(
+                                    "binding '{alias}': selected path '{raw_p}' is not exportable"
+                                ));
+                                return Ok(out);
+                            }
+                        }
+                    }
+                    taskflow_proto::SharedContextBindingSource::KnowledgePack {
+                        pack_id,
+                        version_mode,
+                        pinned_revision,
+                    } => {
+                        let clean_pack = pack_id.trim();
+                        let Some(pack) = repo.get_shared_knowledge_pack(clean_pack).await? else {
+                            out.ok = false;
+                            out.errors
+                                .push(format!("shared knowledge pack '{clean_pack}' not found"));
+                            return Ok(out);
+                        };
+                        if !taskflow_proto::is_pack_visible_to_workspace(
+                            pack.visibility,
+                            &pack.owner_group,
+                            &pack.allowed_workspace_ids,
+                            &proposal.target_id,
+                            &consumer_ws.owner_group,
+                        ) {
+                            out.ok = false;
+                            out.errors.push(format!(
+                                "SHARED_CONTEXT_ACCESS_DENIED: shared knowledge pack '{clean_pack}' is not visible to workspace '{}'",
+                                proposal.target_id
+                            ));
+                            return Ok(out);
+                        }
+                        match version_mode {
+                            SharedVersionMode::FollowLatest => {}
+                            SharedVersionMode::PinnedRevision => {
+                                let Some(rev) = *pinned_revision else {
+                                    out.ok = false;
+                                    out.errors.push(format!(
+                                        "binding '{alias}' requires pinned_revision for PINNED_REVISION"
+                                    ));
+                                    return Ok(out);
+                                };
+                                if repo
+                                    .get_shared_knowledge_pack_revision(clean_pack, rev)
+                                    .await?
+                                    .is_none()
+                                {
+                                    out.ok = false;
+                                    out.errors.push(format!(
+                                        "knowledge pack '{clean_pack}' revision {rev} not found"
+                                    ));
+                                    return Ok(out);
+                                }
+                            }
+                            SharedVersionMode::PinnedCommit => {
+                                out.ok = false;
+                                out.errors.push(format!(
+                                    "binding '{alias}': KNOWLEDGE_PACK does not support PINNED_COMMIT"
+                                ));
+                                return Ok(out);
+                            }
+                        }
+                    }
+                }
+            } else if matches!(
+                proposal.kind,
+                GovernanceKnowledgeProposalKind::SharedBindingColdCleanup
+                    | GovernanceKnowledgeProposalKind::SharedBindingUnpinUpgrade
+            ) {
+                let alias = proposal
+                    .diff_json
+                    .get("alias")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let Some(alias) = alias else {
+                    out.ok = false;
+                    out.errors.push(format!(
+                        "{} missing diff_json.alias",
+                        proposal.kind.as_str()
+                    ));
+                    return Ok(out);
+                };
+                let cur_bindings = repo
+                    .list_workspace_shared_context_bindings(&proposal.target_id)
+                    .await?;
+                if !cur_bindings
+                    .iter()
+                    .any(|b| b.alias.eq_ignore_ascii_case(alias))
+                {
+                    out.warnings.push(format!(
+                        "工作区 '{}' 当前已不存在共享绑定 '{}'，应用将保持幂等无变更",
+                        proposal.target_id, alias
+                    ));
                 }
             }
             if !out
@@ -1535,13 +1763,22 @@ async fn refresh_cached_profile(
 
 /// Best-effort conversion of Stage 1 self-inspection findings and governance/knowledge drift scans
 /// into deduped proposals across all 9 `GovernanceKnowledgeProposalKind` variants.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct EmittedSelfInspectionProposal {
+    pub proposal_id: String,
+    pub kind: String,
+    pub status: String,
+    pub target_id: String,
+    pub title: String,
+}
+
 pub async fn emit_proposals_from_self_inspection_findings(
     repo: &TaskFlowRepo,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     transport: Option<&AgentTransport>,
     inspected_workspace_ids: &[String],
     findings: &[SelfInspectionFinding],
-) {
+) -> Vec<EmittedSelfInspectionProposal> {
     let git_lease = git_handle.and_then(|gh| match gh.acquire() {
         Ok(l) => Some(l),
         Err(err) => {
@@ -1560,7 +1797,7 @@ pub async fn emit_proposals_from_self_inspection_findings(
         inspected_workspace_ids,
         findings,
     )
-    .await;
+    .await
 }
 
 async fn emit_proposals_from_self_inspection_findings_inner(
@@ -1570,7 +1807,8 @@ async fn emit_proposals_from_self_inspection_findings_inner(
     transport: Option<&AgentTransport>,
     inspected_workspace_ids: &[String],
     findings: &[SelfInspectionFinding],
-) {
+) -> Vec<EmittedSelfInspectionProposal> {
+    let mut emitted = Vec::new();
     let settings = repo
         .get_automation_policy_settings()
         .await
@@ -1616,51 +1854,210 @@ async fn emit_proposals_from_self_inspection_findings_inner(
                     .evidence
                     .get("consumer_ws_id")
                     .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
+                    .unwrap_or("")
+                    .trim();
                 let owner_ws = f
                     .evidence
                     .get("owner_ws_id")
                     .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
+                    .unwrap_or("")
+                    .trim();
                 if consumer_ws.is_empty() || owner_ws.is_empty() {
                     None
                 } else {
-                    let alias = sanitize_slug_fragment(owner_ws);
-                    let binding_input = WorkspaceSharedContextBindingInput {
-                        alias,
-                        source: taskflow_proto::SharedContextBindingSource::WorkspaceExport {
-                            source_workspace_id: owner_ws.to_string(),
-                            version_mode: SharedVersionMode::FollowLatest,
-                            pinned_commit_sha: None,
-                            selected_paths: Vec::new(),
-                            include_delivery_summary: true,
-                        },
-                        match_keywords: Vec::new(),
-                        sort_order: 0,
-                        read_only_notice: None,
+                    let fp = format!("si_repo_silo:{consumer_ws}:{owner_ws}");
+                    let consumer_rec = repo.get_workspace(consumer_ws).await.ok();
+                    let owner_rec = repo.get_workspace(owner_ws).await.ok();
+                    let export_policy = repo.get_workspace_context_export(owner_ws).await.ok();
+                    let visible = match (
+                        consumer_rec.as_ref(),
+                        owner_rec.as_ref(),
+                        export_policy.as_ref(),
+                    ) {
+                        (Some(c), Some(o), Some(pol)) => {
+                            taskflow_proto::is_export_visible_to_workspace(
+                                pol.enabled,
+                                pol.visibility,
+                                owner_ws,
+                                &o.owner_group,
+                                &pol.allowed_consumer_workspace_ids,
+                                consumer_ws,
+                                &c.owner_group,
+                            )
+                        }
+                        _ => false,
                     };
-                    let binding_json = serde_json::to_value(&binding_input).unwrap_or_default();
-                    Some(UpsertPendingProposalInput {
-                        fingerprint: format!("si_repo_silo:{consumer_ws}:{owner_ws}"),
-                        kind: GovernanceKnowledgeProposalKind::SharedBindingAutoAttach,
-                        autonomy_level: taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
-                        target_kind: ProposalTargetKind::WorkspaceBinding,
-                        target_id: consumer_ws.to_string(),
-                        title: f.title.clone(),
-                        summary: f.summary.clone(),
-                        diff_json: serde_json::json!({
-                            "action": "ATTACH_WORKSPACE_EXPORT",
-                            "binding": binding_json,
-                        }),
-                        affected_workspace_ids: f.affected_workspace_ids.clone(),
-                        budget_impact_json: serde_json::json!({}),
-                        reason_evidence_json: serde_json::json!({
-                            "source": "SELF_INSPECTION",
-                            "finding_code": f.code,
-                            "fingerprint": f.finding_fingerprint,
-                        }),
-                        base_revision: 0,
-                    })
+                    if !visible {
+                        if let Err(err) = repo
+                            .expire_stale_pending_proposal_by_fingerprint(
+                                &fp,
+                                "上游工作区未开启上下文导出或未授权当前工作区，暂不可直接挂载；请先在上游工作区配置导出权限",
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                fingerprint = %fp,
+                                error = %err,
+                                "failed expiring stale SharedBindingAutoAttach proposal"
+                            );
+                        }
+                        None
+                    } else {
+                        let owner_rec = owner_rec.unwrap();
+                        let export_policy = export_policy.unwrap();
+                        let cur_bindings = repo
+                            .list_workspace_shared_context_bindings(consumer_ws)
+                            .await
+                            .unwrap_or_default();
+                        let already_bound = cur_bindings.iter().any(|b| {
+                            matches!(
+                                &b.source,
+                                taskflow_proto::SharedContextBindingSource::WorkspaceExport {
+                                    source_workspace_id, ..
+                                } if source_workspace_id == owner_ws
+                            )
+                        });
+                        if already_bound {
+                            if let Err(err) = repo
+                                .expire_stale_pending_proposal_by_fingerprint(
+                                    &fp,
+                                    "目标工作区已挂载上游工作区只读共享上下文",
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    fingerprint = %fp,
+                                    error = %err,
+                                    "failed expiring stale SharedBindingAutoAttach proposal"
+                                );
+                            }
+                            None
+                        } else if cur_bindings.len()
+                            >= taskflow_proto::MAX_WORKSPACE_SHARED_BINDINGS
+                        {
+                            None
+                        } else {
+                            let mut match_keywords: Vec<String> = Vec::new();
+                            if let Some(arr) = f
+                                .evidence
+                                .get("shared_repo_urls")
+                                .and_then(serde_json::Value::as_array)
+                            {
+                                for u in arr {
+                                    if let Some(raw_u) = u.as_str()
+                                        && let Some(seg) = raw_u
+                                            .trim()
+                                            .trim_end_matches('/')
+                                            .trim_end_matches(".git")
+                                            .rsplit(['/', ':'])
+                                            .next()
+                                            .map(|s| s.trim().to_ascii_lowercase())
+                                        && !seg.is_empty()
+                                        && !match_keywords.contains(&seg)
+                                    {
+                                        match_keywords.push(seg);
+                                        if match_keywords.len() >= 8 {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let owner_ws_slug = sanitize_slug_fragment(owner_ws);
+                            let pick_base_alias = || {
+                                for raw in [owner_rec.name.as_str(), owner_rec.work_dir.as_str()] {
+                                    if raw.trim().eq_ignore_ascii_case(owner_ws) {
+                                        continue;
+                                    }
+                                    let cand = sanitize_slug_fragment(raw);
+                                    if cand == owner_ws_slug {
+                                        continue;
+                                    }
+                                    if cand.len() >= 2
+                                        && !matches!(cand.as_str(), "ws" | "item")
+                                        && taskflow_proto::validate_shared_alias(&cand).is_ok()
+                                    {
+                                        return cand;
+                                    }
+                                }
+                                if let Some(kw) = match_keywords.first() {
+                                    let cand = sanitize_slug_fragment(kw);
+                                    if cand.len() >= 2
+                                        && !matches!(cand.as_str(), "ws" | "item")
+                                        && taskflow_proto::validate_shared_alias(&cand).is_ok()
+                                    {
+                                        return cand;
+                                    }
+                                }
+                                owner_ws_slug.clone()
+                            };
+                            let base_alias = pick_base_alias();
+                            let existing_aliases: BTreeSet<String> = cur_bindings
+                                .iter()
+                                .map(|b| b.alias.to_ascii_lowercase())
+                                .collect();
+                            let mut alias = base_alias.clone();
+                            let mut seq = 2usize;
+                            while existing_aliases.contains(&alias.to_ascii_lowercase()) {
+                                let suff = format!("-{seq}");
+                                let max_base = 40usize.saturating_sub(suff.len());
+                                let prefix: String = base_alias.chars().take(max_base).collect();
+                                alias = format!("{}{suff}", prefix.trim_end_matches('-'));
+                                seq += 1;
+                            }
+                            if taskflow_proto::validate_shared_alias(&alias).is_err() {
+                                alias = owner_ws_slug;
+                            }
+                            let binding_bytes_after: u64 = export_policy
+                                .data_export_snapshots
+                                .iter()
+                                .flat_map(|s| s.files.iter())
+                                .map(|file| file.size_bytes)
+                                .sum();
+                            let binding_input = WorkspaceSharedContextBindingInput {
+                                alias,
+                                source:
+                                    taskflow_proto::SharedContextBindingSource::WorkspaceExport {
+                                        source_workspace_id: owner_ws.to_string(),
+                                        version_mode: SharedVersionMode::FollowLatest,
+                                        pinned_commit_sha: None,
+                                        selected_paths: Vec::new(),
+                                        include_delivery_summary: true,
+                                    },
+                                match_keywords,
+                                sort_order: 0,
+                                read_only_notice: None,
+                            };
+                            let binding_json =
+                                serde_json::to_value(&binding_input).unwrap_or_default();
+                            Some(UpsertPendingProposalInput {
+                                fingerprint: fp,
+                                kind: GovernanceKnowledgeProposalKind::SharedBindingAutoAttach,
+                                autonomy_level:
+                                    taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
+                                target_kind: ProposalTargetKind::WorkspaceBinding,
+                                target_id: consumer_ws.to_string(),
+                                title: f.title.clone(),
+                                summary: f.summary.clone(),
+                                diff_json: serde_json::json!({
+                                    "action": "ATTACH_WORKSPACE_EXPORT",
+                                    "binding": binding_json,
+                                }),
+                                affected_workspace_ids: f.affected_workspace_ids.clone(),
+                                budget_impact_json: serde_json::json!({
+                                    "binding_bytes_before": 0,
+                                    "binding_bytes_after": binding_bytes_after,
+                                    "per_binding_max_bytes": settings.per_binding_max_bytes,
+                                    "upstream_export_revision": export_policy.export_revision,
+                                }),
+                                reason_evidence_json: serde_json::json!({
+                                    "source": "SELF_INSPECTION",
+                                    "finding_code": f.code,
+                                    "fingerprint": f.finding_fingerprint,
+                                }),
+                                base_revision: 0,
+                            })
+                        }
+                    }
                 }
             }
             "SHARED_BINDING_ZERO_HIT_ZOMBIE" => {
@@ -1987,13 +2384,22 @@ async fn emit_proposals_from_self_inspection_findings_inner(
         };
         if let Some(inp) = inp_opt {
             match upsert_and_maybe_auto_apply_proposal(repo, git_handle, transport, inp).await {
-                Ok(Some(applied))
+                Ok(Some(applied)) => {
                     if applied.status == ProposalStatus::AutoApplied
-                        && applied.target_kind == ProposalTargetKind::GovernanceProfile =>
-                {
-                    refresh_cached_profile(repo, &mut enabled_profiles, &applied.target_id).await;
+                        && applied.target_kind == ProposalTargetKind::GovernanceProfile
+                    {
+                        refresh_cached_profile(repo, &mut enabled_profiles, &applied.target_id)
+                            .await;
+                    }
+                    emitted.push(EmittedSelfInspectionProposal {
+                        proposal_id: applied.proposal_id,
+                        kind: applied.kind.as_str().to_string(),
+                        status: applied.status.as_str().to_string(),
+                        target_id: applied.target_id,
+                        title: applied.title,
+                    });
                 }
-                Ok(_) => {}
+                Ok(None) => {}
                 Err(err) => {
                     tracing::warn!(
                         finding_code = %f.code,
@@ -2065,11 +2471,20 @@ async fn emit_proposals_from_self_inspection_findings_inner(
                     base_revision: current_rev,
                 };
                 match upsert_and_maybe_auto_apply_proposal(repo, git_handle, transport, inp).await {
-                    Ok(Some(applied)) if applied.status == ProposalStatus::AutoApplied => {
-                        refresh_cached_profile(repo, &mut enabled_profiles, &pid).await;
-                        current_rev = enabled_profiles[idx].revision;
+                    Ok(Some(applied)) => {
+                        if applied.status == ProposalStatus::AutoApplied {
+                            refresh_cached_profile(repo, &mut enabled_profiles, &pid).await;
+                            current_rev = enabled_profiles[idx].revision;
+                        }
+                        emitted.push(EmittedSelfInspectionProposal {
+                            proposal_id: applied.proposal_id,
+                            kind: applied.kind.as_str().to_string(),
+                            status: applied.status.as_str().to_string(),
+                            target_id: applied.target_id,
+                            title: applied.title,
+                        });
                     }
-                    Ok(_) => {}
+                    Ok(None) => {}
                     Err(err) => {
                         tracing::warn!(
                             profile_id = %prof.profile_id,
@@ -2168,18 +2583,30 @@ async fn emit_proposals_from_self_inspection_findings_inner(
                 },
                 _ => None,
             };
-            if let Some(inp) = inp_opt
-                && let Err(err) =
-                    upsert_and_maybe_auto_apply_proposal(repo, git_handle, transport, inp).await
-            {
-                tracing::warn!(
-                    workspace_id = %ws_id,
-                    error = %err,
-                    "failed emitting SharedBindingUnpinUpgrade proposal"
-                );
+            if let Some(inp) = inp_opt {
+                match upsert_and_maybe_auto_apply_proposal(repo, git_handle, transport, inp).await {
+                    Ok(Some(applied)) => {
+                        emitted.push(EmittedSelfInspectionProposal {
+                            proposal_id: applied.proposal_id,
+                            kind: applied.kind.as_str().to_string(),
+                            status: applied.status.as_str().to_string(),
+                            target_id: applied.target_id,
+                            title: applied.title,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            workspace_id = %ws_id,
+                            error = %err,
+                            "failed emitting SharedBindingUnpinUpgrade proposal"
+                        );
+                    }
+                }
             }
         }
     }
+    emitted
 }
 
 pub(crate) async fn list_proposals_http(
@@ -3190,5 +3617,286 @@ mod tests {
             .and_then(serde_json::Value::as_str)
             .unwrap();
         assert_eq!(promo_digest, expected_digest);
+    }
+
+    #[tokio::test]
+    async fn shared_binding_auto_attach_validates_export_visibility_and_self_heals_stale_pending() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let transport = AgentTransport::disconnected(String::new());
+        let mk_ws = |id: &str, name: &str, owner: &str, work_dir: &str| CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: Some(id.into()),
+            name: name.into(),
+            owner_group: owner.into(),
+            common_goal: "test".into(),
+            retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+            git_source: taskflow_proto::GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: taskflow_proto::TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some(work_dir.into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        };
+        repo.create_workspace(
+            mk_ws(
+                "WS-OWNER",
+                "magicDataHub模块开发和管理",
+                "team-a",
+                "WS-OWNER",
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        repo.create_workspace(
+            mk_ws("WS-CONS", "Magic Platform", "team-b", "magic-platform"),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Pre-seed a stale PENDING SharedBindingAutoAttach proposal while owner export is DISABLED.
+        let stale_inp = UpsertPendingProposalInput {
+            fingerprint: "si_repo_silo:WS-CONS:WS-OWNER".into(),
+            kind: GovernanceKnowledgeProposalKind::SharedBindingAutoAttach,
+            autonomy_level: taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
+            target_kind: ProposalTargetKind::WorkspaceBinding,
+            target_id: "WS-CONS".into(),
+            title: "stale".into(),
+            summary: "stale".into(),
+            diff_json: serde_json::json!({
+                "action": "ATTACH_WORKSPACE_EXPORT",
+                "binding": {
+                    "alias": "ws-owner",
+                    "source": {
+                        "kind": "WORKSPACE_EXPORT",
+                        "source_workspace_id": "WS-OWNER",
+                        "version_mode": "FOLLOW_LATEST",
+                        "include_delivery_summary": true
+                    },
+                    "match_keywords": [],
+                    "sort_order": 0
+                }
+            }),
+            affected_workspace_ids: vec!["WS-CONS".into(), "WS-OWNER".into()],
+            budget_impact_json: serde_json::json!({}),
+            reason_evidence_json: serde_json::json!({ "source": "SELF_INSPECTION" }),
+            base_revision: 0,
+        };
+        let (stale_prop, _) = repo
+            .upsert_pending_governance_knowledge_proposal(&stale_inp)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // dry_run MUST reject disabled upstream export.
+        let dry_disabled = dry_run_proposal(&repo, None, &stale_prop, None)
+            .await
+            .unwrap();
+        assert!(!dry_disabled.ok);
+        assert!(
+            dry_disabled
+                .errors
+                .iter()
+                .any(|e| e.contains("SHARED_CONTEXT_ACCESS_DENIED"))
+        );
+
+        // dry_run MUST reject self-binding and invalid alias.
+        let mut self_prop = stale_prop.clone();
+        self_prop.diff_json["binding"]["source"]["source_workspace_id"] =
+            serde_json::json!("WS-CONS");
+        assert!(
+            !dry_run_proposal(&repo, None, &self_prop, None)
+                .await
+                .unwrap()
+                .ok
+        );
+        let mut bad_alias = stale_prop.clone();
+        bad_alias.diff_json["binding"]["alias"] = serde_json::json!("bad/alias");
+        assert!(
+            !dry_run_proposal(&repo, None, &bad_alias, None)
+                .await
+                .unwrap()
+                .ok
+        );
+
+        // Emit while export is disabled: emits 0 and auto-expires stale PENDING with no cooldown.
+        let silo_finding = SelfInspectionFinding {
+            finding_fingerprint: "fp-silo".into(),
+            dimension: taskflow_proto::SelfInspectionDimension::Knowledge,
+            code: "SHARED_REPO_CONTEXT_SILO".into(),
+            severity: taskflow_proto::SelfInspectionSeverity::P2,
+            title: "silo".into(),
+            summary: "silo".into(),
+            affected_workspace_ids: vec!["WS-CONS".into(), "WS-OWNER".into()],
+            occurrences: 1,
+            classification: None,
+            confidence: None,
+            evidence_refs: vec![],
+            recommended_action: Some("OPEN_SHARED_CONTEXT".into()),
+            evidence: serde_json::json!({
+                "consumer_ws_id": "WS-CONS",
+                "owner_ws_id": "WS-OWNER",
+                "shared_repo_urls": ["github.com/muidea/magicdatahub"]
+            }),
+            status: taskflow_proto::SelfInspectionFindingStatus::default(),
+            snoozed_until: None,
+            note: None,
+            linked_draft_id: None,
+            linked_todo_id: None,
+            reopened_from_draft_id: None,
+            occurrence_count: 1,
+        };
+        let emitted_none = emit_proposals_from_self_inspection_findings_inner(
+            &repo,
+            None,
+            None,
+            Some(&transport),
+            &["WS-CONS".into()],
+            std::slice::from_ref(&silo_finding),
+        )
+        .await;
+        assert!(emitted_none.is_empty());
+        let expired = repo
+            .get_governance_knowledge_proposal(&stale_prop.proposal_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(expired.status, ProposalStatus::Rejected);
+        assert!(expired.cooldown_until.is_none());
+
+        // Enable export for EXPLICIT_WORKSPACES WITHOUT WS-CONS -> dry_run fails and emits 0.
+        repo.upsert_workspace_context_export(
+            "WS-OWNER",
+            taskflow_proto::UpdateWorkspaceContextExportRequest {
+                enabled: true,
+                visibility: taskflow_proto::WorkspaceExportVisibility::ExplicitWorkspaces,
+                allowed_consumer_workspace_ids: vec!["WS-OTHER".into()],
+                export_globs: vec!["artifacts/*.md".into()],
+                exclude_globs: vec![],
+                include_delivery_summary: true,
+                summary_max_entries: 5,
+                data_repo_exports: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let dry_unauth = dry_run_proposal(&repo, None, &stale_prop, None)
+            .await
+            .unwrap();
+        assert!(!dry_unauth.ok);
+        assert!(
+            dry_unauth
+                .errors
+                .iter()
+                .any(|e| e.contains("SHARED_CONTEXT_ACCESS_DENIED"))
+        );
+        let emitted_unauth = emit_proposals_from_self_inspection_findings_inner(
+            &repo,
+            None,
+            None,
+            Some(&transport),
+            &["WS-CONS".into()],
+            std::slice::from_ref(&silo_finding),
+        )
+        .await;
+        assert!(emitted_unauth.is_empty());
+
+        // Authorize WS-CONS -> re-emit immediately succeeds with readable alias, keywords & budget.
+        repo.upsert_workspace_context_export(
+            "WS-OWNER",
+            taskflow_proto::UpdateWorkspaceContextExportRequest {
+                enabled: true,
+                visibility: taskflow_proto::WorkspaceExportVisibility::ExplicitWorkspaces,
+                allowed_consumer_workspace_ids: vec!["WS-CONS".into()],
+                export_globs: vec!["artifacts/*.md".into()],
+                exclude_globs: vec![],
+                include_delivery_summary: true,
+                summary_max_entries: 5,
+                data_repo_exports: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let emitted_ok = emit_proposals_from_self_inspection_findings_inner(
+            &repo,
+            None,
+            None,
+            Some(&transport),
+            &["WS-CONS".into()],
+            std::slice::from_ref(&silo_finding),
+        )
+        .await;
+        assert_eq!(emitted_ok.len(), 1);
+        let prop = repo
+            .get_governance_knowledge_proposal(&emitted_ok[0].proposal_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prop.status, ProposalStatus::Pending);
+        assert_eq!(
+            prop.diff_json
+                .pointer("/binding/alias")
+                .and_then(serde_json::Value::as_str),
+            Some("magicdatahub")
+        );
+        assert_eq!(
+            prop.diff_json
+                .pointer("/binding/match_keywords")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| a.len()),
+            Some(1)
+        );
+        assert!(
+            prop.budget_impact_json
+                .get("per_binding_max_bytes")
+                .is_some()
+        );
+        let mut bad_ver = prop.clone();
+        bad_ver.diff_json["binding"]["source"]["version_mode"] =
+            serde_json::json!("PINNED_REVISION");
+        let dry_bad_ver = dry_run_proposal(&repo, None, &bad_ver, None).await.unwrap();
+        assert!(!dry_bad_ver.ok);
+        assert!(
+            dry_bad_ver
+                .errors
+                .iter()
+                .any(|e| e.contains("PINNED_REVISION"))
+        );
+        let mut bad_path = prop.clone();
+        bad_path.diff_json["binding"]["source"]["selected_paths"] =
+            serde_json::json!(["../secrets.env"]);
+        let dry_bad_path = dry_run_proposal(&repo, None, &bad_path, None)
+            .await
+            .unwrap();
+        assert!(!dry_bad_path.ok);
+        assert!(
+            dry_bad_path
+                .errors
+                .iter()
+                .any(|e| e.contains("not exportable"))
+        );
+        let dry_ok = dry_run_proposal(&repo, None, &prop, None).await.unwrap();
+        assert!(dry_ok.ok, "expected authorized dry-run ok, got {dry_ok:?}");
+        let applied = apply_proposal(&repo, None, &transport, &prop.proposal_id, None)
+            .await
+            .unwrap();
+        assert_eq!(applied.status, ProposalStatus::ApprovedApplied);
     }
 }

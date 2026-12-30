@@ -743,6 +743,30 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
         .iter()
         .map(|w| (w.workspace_id.as_str(), w))
         .collect();
+    let export_enabled_by_ws: BTreeMap<&str, bool> = inp
+        .exports
+        .iter()
+        .map(|e| (e.workspace_id.as_str(), e.enabled))
+        .collect();
+    let fmt_ws_ref = |ws_id: &str| -> String {
+        match ws_map
+            .get(ws_id)
+            .map(|w| w.name.trim())
+            .filter(|n| !n.is_empty() && *n != ws_id)
+        {
+            Some(name) => format!("{name} ({ws_id})"),
+            None => ws_id.to_string(),
+        }
+    };
+    let mut ws_multi_repo: BTreeSet<String> = inp
+        .workspaces
+        .iter()
+        .filter(|w| {
+            let (wr, ro) = parse_pds_repo_policies(w.process_data_store_json.as_deref());
+            wr.len() + ro.len() > 1
+        })
+        .map(|w| w.workspace_id.clone())
+        .collect();
 
     // =========================================================================
     // Dimension A: Active Workspace Task Execution & Platform Runtime
@@ -831,6 +855,9 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                 checkpoint_ms_samples.push(ev.telemetry.checkpoint_ms);
             }
             total_checkpoint_retries += ev.telemetry.checkpoint_retries;
+            if ev.telemetry.changed_repos_count > 1 {
+                ws_multi_repo.insert(ws_id.clone());
+            }
             if ev.telemetry.changed_repos_count > 5 || ev.telemetry.changed_lines_est > 2000 {
                 *oversized_turns_by_ws.entry(ws_id.clone()).or_insert(0) += 1;
             }
@@ -865,6 +892,23 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
 
     for (ws_id, count) in oversized_turns_by_ws {
         if count >= 3 {
+            let ws_label = fmt_ws_ref(&ws_id);
+            let is_multi = ws_multi_repo.contains(&ws_id);
+            let (title, summary) = if is_multi {
+                (
+                    format!("工作区 {ws_label} 存在多仓大变更轮次趋势"),
+                    format!(
+                        "单窗口内出现 {count} 轮大范围变更（>5 仓或 >2000 行），建议拆分为 sub-* 子会话。"
+                    ),
+                )
+            } else {
+                (
+                    format!("工作区 {ws_label} 存在单轮大变更趋势"),
+                    format!(
+                        "单窗口内出现 {count} 轮大范围变更（>2000 行），建议拆分为 sub-* 子会话。"
+                    ),
+                )
+            };
             push_finding(
                 &mut findings,
                 &mut seen_fps,
@@ -872,14 +916,12 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                 "OVERSIZED_MULTIREPO_TURN_TREND",
                 SelfInspectionSeverity::P2,
                 &ws_id,
-                format!("工作区 {ws_id} 存在多仓大变更轮次趋势"),
-                format!(
-                    "单窗口内出现 {count} 轮大范围变更（>5 仓或 >2000 行），建议拆分为 sub-* 子会话。"
-                ),
+                title,
+                summary,
                 vec![ws_id.clone()],
                 count,
                 "SUGGEST_SUBSESSION_SPLIT",
-                json!({ "oversized_turns": count }),
+                json!({ "oversized_turns": count, "is_multi_repo": is_multi }),
             );
         }
     }
@@ -1735,7 +1777,11 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
             }
         }
         let fold_hits = folding_pressure_by_ws.get(ws_id).copied().unwrap_or(0);
-        if fold_hits >= 3 {
+        let current_folded = inp
+            .compiled_gov_by_ws
+            .get(ws_id)
+            .map(|pol| taskflow_proto::extract_t0_policy_folded_count(&pol.t0_compiled_anchor));
+        if fold_hits >= 3 && current_folded.is_none_or(|c| c >= 10) {
             push_finding(
                 &mut findings,
                 &mut seen_fps,
@@ -1743,14 +1789,17 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                 "T0_POLICY_BUDGET_FOLDING_PRESSURE",
                 SelfInspectionSeverity::P2,
                 ws_id,
-                format!("工作区 {ws_id} T0 规程预算折叠压力偏高"),
+                format!("工作区 {} T0 规程预算折叠压力偏高", fmt_ws_ref(ws_id)),
                 format!(
                     "窗口内 {fold_hits} 轮出现 t0_policy_folded_count >= 10，建议精简合并重叠 SelfCheck 条目。"
                 ),
                 vec![ws_id.clone()],
                 fold_hits,
                 "OPEN_GOVERNANCE_SETTINGS",
-                json!({ "folded_pressure_turns": fold_hits }),
+                json!({
+                    "folded_pressure_turns": fold_hits,
+                    "current_folded_count": current_folded
+                }),
             );
         }
     }
@@ -1776,7 +1825,10 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                 "EMPTY_FILE_GLOBS_GUARD",
                 SelfInspectionSeverity::P2,
                 ws_id,
-                format!("工作区 {ws_id} 存在未限定 file_globs 的数据仓自动门禁"),
+                format!(
+                    "工作区 {} 存在未限定 file_globs 的数据仓自动门禁",
+                    fmt_ws_ref(ws_id)
+                ),
                 format!("以下规则未配置 file_globs，任意变动均可能误触发：{empty_glob_rules:?}。"),
                 vec![ws_id.clone()],
                 empty_glob_rules.len() as u32,
@@ -1797,7 +1849,7 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                 "DUPLICATE_GUARD_COMMAND",
                 SelfInspectionSeverity::P2,
                 ws_id,
-                format!("工作区 {ws_id} 存在重复执行的自动门禁命令"),
+                format!("工作区 {} 存在重复执行的自动门禁命令", fmt_ws_ref(ws_id)),
                 format!("以下规则规范化命令重复：{dup_groups:?}；建议去重合并降低耗时。"),
                 vec![ws_id.clone()],
                 dup_groups.len() as u32,
@@ -2072,6 +2124,15 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                 }
             }
             for (owner_ws, shared_urls) in missing_by_owner {
+                let owner_export_enabled = export_enabled_by_ws
+                    .get(owner_ws.as_str())
+                    .copied()
+                    .unwrap_or(false);
+                let prereq_note = if owner_export_enabled {
+                    ""
+                } else {
+                    "（注意：宿主工作区尚未开启上下文导出，需先在宿主工作区开启并授权导出后再挂载）"
+                };
                 push_finding(
                     &mut findings,
                     &mut seen_fps,
@@ -2080,11 +2141,16 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                     SelfInspectionSeverity::P2,
                     &format!("{consumer_ws}:{owner_ws}"),
                     format!(
-                        "工作区 {consumer_ws} 与宿主 {owner_ws} 共享代码仓但未启用只读上下文投影"
+                        "工作区 {} 与宿主 {} 共享代码仓但未启用只读上下文投影",
+                        fmt_ws_ref(consumer_ws),
+                        fmt_ws_ref(&owner_ws)
                     ),
                     format!(
-                        "工作区 {consumer_ws} 只读挂载了 {owner_ws} 维护的仓库 {:?}，建议启用 v2.13 跨工作区只读共享以自动同步契约与交付摘要。",
-                        shared_urls
+                        "工作区 {} 只读挂载了 {} 维护的仓库 {:?}，建议启用 v2.13 跨工作区只读共享以自动同步契约与交付摘要。{}",
+                        fmt_ws_ref(consumer_ws),
+                        fmt_ws_ref(&owner_ws),
+                        shared_urls,
+                        prereq_note
                     ),
                     vec![consumer_ws.to_string(), owner_ws.clone()],
                     shared_urls.len() as u32,
@@ -2092,6 +2158,7 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                     json!({
                         "consumer_ws_id": consumer_ws,
                         "owner_ws_id": owner_ws,
+                        "owner_export_enabled": owner_export_enabled,
                         "shared_repo_urls": shared_urls
                     }),
                 );
@@ -5220,6 +5287,7 @@ impl SelfInspectionCoordinator {
         }
 
         // Only SCHEDULED runs advance last_watermark_at and export_revisions_snapshot.
+        let mut effective_runs_since_deep = settings.stage1_runs_since_deep_review;
         if trigger_kind == SelfInspectionTriggerKind::Scheduled {
             repo.advance_self_inspection_watermark_and_snapshot(
                 &to_str,
@@ -5227,6 +5295,7 @@ impl SelfInspectionCoordinator {
                 true,
             )
             .await?;
+            effective_runs_since_deep = effective_runs_since_deep.saturating_add(1);
         }
 
         let mut metrics = output.metrics;
@@ -5264,7 +5333,7 @@ impl SelfInspectionCoordinator {
                 warnings: warnings.clone(),
             })
             .await?;
-        crate::proposals::emit_proposals_from_self_inspection_findings(
+        let emitted_proposals = crate::proposals::emit_proposals_from_self_inspection_findings(
             repo,
             git_handle,
             coord.map(|c| &c.transport),
@@ -5272,6 +5341,26 @@ impl SelfInspectionCoordinator {
             &output.findings,
         )
         .await;
+        if let Some(obj) = metrics.as_object_mut() {
+            obj.insert(
+                "emitted_proposals_count".to_string(),
+                json!(emitted_proposals.len()),
+            );
+            obj.insert("emitted_proposals".to_string(), json!(emitted_proposals));
+        }
+        if !emitted_proposals.is_empty() {
+            let _ = repo
+                .save_self_inspection_stage1_snapshot(SaveSelfInspectionStage1SnapshotInput {
+                    run_id: run_id.to_string(),
+                    inspected_workspace_ids: output.inspected_workspace_ids.clone(),
+                    active_turns_count: output.active_turns_count,
+                    stage1_health_score: health_score,
+                    stage1_metrics: metrics.clone(),
+                    findings: output.findings.clone(),
+                    warnings: warnings.clone(),
+                })
+                .await?;
+        }
         if let Some(c) = coord {
             let f_len = output.findings.len();
             c.update_live_progress(run_id, |p| {
@@ -5317,7 +5406,7 @@ impl SelfInspectionCoordinator {
             &settings,
             directive,
             &output.findings,
-            settings.stage1_runs_since_deep_review,
+            effective_runs_since_deep,
         );
         if let Some(obj) = metrics.as_object_mut() {
             obj.insert("stage2_trigger_reason".to_string(), json!(trigger_reason));
@@ -9048,5 +9137,317 @@ mod tests {
         );
 
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[test]
+    fn audit_p2_t0_folding_staleness_oversized_wording_and_silo_export_hint() {
+        let now = parse_rfc3339("2026-12-29T19:00:00.000Z").unwrap();
+        let from = now - ChronoDuration::hours(24);
+        let mk_ws =
+            |id: &str, name: &str, pds: Option<serde_json::Value>| SelfInspectionWorkspaceRow {
+                workspace_id: id.into(),
+                name: name.into(),
+                status: "IDLE".into(),
+                assigned_node_id: None,
+                head_commit_sha: None,
+                context_manifest_json: None,
+                last_harvest_audit_json: None,
+                process_data_store_json: pds.map(|v| v.to_string()),
+                last_diagnostic_snapshot: None,
+                last_error: None,
+            };
+        let workspaces = vec![
+            mk_ws("WS-SINGLE", "单仓服务", None),
+            mk_ws(
+                "WS-MULTI",
+                "多仓平台",
+                Some(json!({
+                    "enabled": true,
+                    "layout_mode": "MULTI_SUBDIR",
+                    "repos": [
+                        { "repo_id": "r1", "git_repo_url": "git@github.com:org/repo-a.git", "sync_policy": "AUTO_COMMIT_PUSH" },
+                        { "repo_id": "r2", "git_repo_url": "git@github.com:org/repo-b.git", "sync_policy": "READ_ONLY_PULL" }
+                    ]
+                })),
+            ),
+            mk_ws(
+                "WS-OWNER",
+                "宿主仓",
+                Some(json!({
+                    "enabled": true,
+                    "git_repo_url": "git@github.com:org/repo-b.git",
+                    "sync_policy": "AUTO_COMMIT_PUSH"
+                })),
+            ),
+        ];
+        let mk_ev = |ws_id: &str, idx: i64, folded: u32, lines: u32| TurnTelemetryEventRecord {
+            event_id: format!("EVT-{ws_id}-{idx}"),
+            workspace_id: ws_id.into(),
+            task_id: format!("TSK-{ws_id}"),
+            item_id: format!("ITM-{ws_id}-{idx}"),
+            turn_index: idx,
+            session_key: "main".into(),
+            outcome_status: "COMPLETED".into(),
+            error_class: None,
+            telemetry: taskflow_proto::TurnTelemetry {
+                t0_policy_folded_count: folded,
+                changed_lines_est: lines,
+                ..Default::default()
+            },
+            guard_summaries: vec![],
+            shared_ref_aliases: vec![],
+            recorded_at: "2026-12-29T12:00:00.000Z".into(),
+        };
+        let events = vec![
+            mk_ev("WS-SINGLE", 1, 11, 2500),
+            mk_ev("WS-SINGLE", 2, 11, 2500),
+            mk_ev("WS-SINGLE", 3, 11, 2500),
+            mk_ev("WS-SINGLE", 4, 11, 2500),
+            mk_ev("WS-SINGLE", 5, 11, 2500),
+            mk_ev("WS-MULTI", 6, 11, 2500),
+            mk_ev("WS-MULTI", 7, 11, 2500),
+            mk_ev("WS-MULTI", 8, 11, 2500),
+            mk_ev("WS-MULTI", 9, 11, 2500),
+            mk_ev("WS-MULTI", 10, 11, 2500),
+        ];
+        let mut compiled = BTreeMap::new();
+        // WS-SINGLE converged down to (+7) -> finding MUST be suppressed.
+        compiled.insert(
+            "WS-SINGLE".to_string(),
+            taskflow_proto::EffectiveGovernancePolicy {
+                t0_compiled_anchor: "[T0 Policy (rev=2)] SelfCheck: 1) a (+7)".into(),
+                ..Default::default()
+            },
+        );
+        // WS-MULTI still at (+11) -> finding MUST fire with display name.
+        compiled.insert(
+            "WS-MULTI".to_string(),
+            taskflow_proto::EffectiveGovernancePolicy {
+                t0_compiled_anchor: "[T0 Policy (rev=1)] SelfCheck: 1) a (+11)".into(),
+                ..Default::default()
+            },
+        );
+        let exports = vec![SelfInspectionExportRow {
+            workspace_id: "WS-OWNER".into(),
+            enabled: false,
+            files_export_revision: 0,
+        }];
+        let out = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &SelfInspectionSettings::default(),
+            workspaces: &workspaces,
+            events: &events,
+            all_recent_events: &events,
+            review_cycles: &[],
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &[],
+            exports: &exports,
+            packs: &[],
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &AnomalyWindowSnapshot::default(),
+            pack_origin_digests: &BTreeMap::new(),
+            existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &compiled,
+        });
+
+        let fold_ws: Vec<_> = out
+            .findings
+            .iter()
+            .filter(|f| f.code == "T0_POLICY_BUDGET_FOLDING_PRESSURE")
+            .collect();
+        assert_eq!(fold_ws.len(), 1);
+        assert_eq!(fold_ws[0].affected_workspace_ids, vec!["WS-MULTI"]);
+        assert!(fold_ws[0].title.contains("多仓平台 (WS-MULTI)"));
+
+        let single_ov = out
+            .findings
+            .iter()
+            .find(|f| {
+                f.code == "OVERSIZED_MULTIREPO_TURN_TREND"
+                    && f.affected_workspace_ids == vec!["WS-SINGLE"]
+            })
+            .unwrap();
+        assert!(single_ov.title.contains("单仓服务 (WS-SINGLE)"));
+        assert!(single_ov.title.contains("单轮大变更趋势"));
+        assert!(!single_ov.summary.contains(">5 仓"));
+
+        let multi_ov = out
+            .findings
+            .iter()
+            .find(|f| {
+                f.code == "OVERSIZED_MULTIREPO_TURN_TREND"
+                    && f.affected_workspace_ids == vec!["WS-MULTI"]
+            })
+            .unwrap();
+        assert!(multi_ov.title.contains("多仓平台 (WS-MULTI)"));
+        assert!(multi_ov.title.contains("多仓大变更轮次趋势"));
+
+        let silo = out
+            .findings
+            .iter()
+            .find(|f| f.code == "SHARED_REPO_CONTEXT_SILO")
+            .unwrap();
+        assert_eq!(silo.evidence["owner_export_enabled"], json!(false));
+        assert!(silo.title.contains("多仓平台 (WS-MULTI)"));
+        assert!(silo.title.contains("宿主仓 (WS-OWNER)"));
+        assert!(silo.summary.contains("尚未开启上下文导出"));
+    }
+
+    #[tokio::test]
+    async fn scheduled_deep_review_interval_triggers_on_nth_run_and_records_emitted_proposals() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let mk_ws = |id: &str, name: &str, pds: taskflow_proto::ProcessDataStoreConfig| {
+            taskflow_proto::CreateWorkspaceRequest {
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                workspace_id: Some(id.into()),
+                name: name.into(),
+                owner_group: "team".into(),
+                common_goal: "test".into(),
+                retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+                git_source: taskflow_proto::GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: taskflow_proto::TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: Some(id.to_lowercase()),
+                seed_files: vec![],
+                process_data_store: Some(pds),
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                governance_bindings: vec![],
+                auto_review_override: None,
+            }
+        };
+        let owner_pds = taskflow_proto::ProcessDataStoreConfig {
+            enabled: true,
+            git_repo_url: "git@github.com:org/shared-lib.git".into(),
+            base_ref: "main".into(),
+            sync_policy: taskflow_proto::DataRepoSyncPolicy::AutoCommitPush,
+            ..Default::default()
+        };
+        let cons_pds = taskflow_proto::ProcessDataStoreConfig {
+            enabled: true,
+            git_repo_url: "git@github.com:org/shared-lib.git".into(),
+            base_ref: "main".into(),
+            sync_policy: taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull,
+            ..Default::default()
+        };
+        repo.create_workspace(mk_ws("WS-O", "Owner", owner_pds), None)
+            .await
+            .unwrap();
+        repo.create_workspace(mk_ws("WS-C", "Consumer", cons_pds), None)
+            .await
+            .unwrap();
+        repo.upsert_workspace_context_export(
+            "WS-O",
+            taskflow_proto::UpdateWorkspaceContextExportRequest {
+                enabled: true,
+                visibility: taskflow_proto::WorkspaceExportVisibility::OwnerGroup,
+                allowed_consumer_workspace_ids: vec![],
+                export_globs: vec!["artifacts/*.md".into()],
+                exclude_globs: vec![],
+                include_delivery_summary: true,
+                summary_max_entries: 5,
+                data_repo_exports: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        repo.update_self_inspection_settings(taskflow_proto::UpdateSelfInspectionSettingsRequest {
+            enabled: Some(true),
+            stage2_mode: Some(SelfInspectionStage2Mode::LlmApi),
+            stage2_trigger_min_severity: Some(SelfInspectionSeverity::P1),
+            deep_full_review_interval_runs: Some(4),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let counters = ControlRuntimeAnomalyCounters::new();
+        let base_t = Utc::now() - ChronoDuration::hours(10);
+
+        let mut reasons = Vec::new();
+        let mut first_emitted_count = 0usize;
+        for step in 1..=4 {
+            let from = base_t + ChronoDuration::hours(step - 1);
+            let to = base_t + ChronoDuration::hours(step);
+            let run_row = repo
+                .create_self_inspection_run(
+                    SelfInspectionTriggerKind::Scheduled,
+                    &fmt_rfc3339_ms(from),
+                    &fmt_rfc3339_ms(to),
+                    SelfInspectionStage2Mode::LlmApi,
+                )
+                .await
+                .unwrap();
+            let settings = repo.get_or_init_self_inspection_settings().await.unwrap();
+            let cancel = CancellationToken::new();
+            SelfInspectionCoordinator::execute_stage1_run_inner(
+                None,
+                &repo,
+                None,
+                &counters,
+                &run_row.run_id,
+                SelfInspectionTriggerKind::Scheduled,
+                from,
+                to,
+                settings,
+                SelfInspectionRunStage2Directive::Auto,
+                &cancel,
+                Instant::now(),
+            )
+            .await
+            .unwrap();
+            let done = repo
+                .get_self_inspection_run(&run_row.run_id)
+                .await
+                .unwrap()
+                .unwrap();
+            if step == 1 {
+                first_emitted_count = done
+                    .stage1_metrics
+                    .get("emitted_proposals_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                assert!(
+                    done.stage1_metrics
+                        .get("emitted_proposals")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                );
+            }
+            reasons.push(
+                done.stage1_metrics
+                    .get("stage2_trigger_reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            );
+        }
+        assert!(first_emitted_count >= 1);
+        assert_eq!(
+            reasons,
+            vec![
+                "no_trigger_signal",
+                "no_trigger_signal",
+                "no_trigger_signal",
+                "deep_full_review_interval"
+            ]
+        );
     }
 }
