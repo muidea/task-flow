@@ -15786,19 +15786,62 @@ impl GitWorkspaceService {
         work_dir: Option<&str>,
         items: &[taskflow_proto::AgentVerifyPathItem],
     ) -> TaskFlowResult<taskflow_proto::AgentVerifyPathsResponse> {
+        self.verify_workspace_paths_with_scope(workspace_id, work_dir, items, None)
+    }
+
+    pub fn verify_workspace_paths_with_scope(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        items: &[taskflow_proto::AgentVerifyPathItem],
+        scope_filter: Option<&str>,
+    ) -> TaskFlowResult<taskflow_proto::AgentVerifyPathsResponse> {
         const MAX_ITEMS: usize = 256;
         if items.len() > MAX_ITEMS {
             return Err(TaskFlowError::InvalidRequest(format!(
                 "verify-paths batch exceeds max {MAX_ITEMS} items"
             )));
         }
-        let ws_dir_opt = self
-            .resolve_existing_workspace_dir(workspace_id, work_dir)
-            .ok();
-        let data_dir_opt = self.resolve_existing_data_dir(workspace_id, work_dir).ok();
+        let (check_ws, check_data) = match scope_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            None => (true, true),
+            Some("data") => (false, true),
+            Some("workspace") => (true, false),
+            Some(other) => {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "unsupported verify-paths scope_filter '{other}'; expected 'data' or 'workspace'"
+                )));
+            }
+        };
+        let ws_dir_opt = if check_ws {
+            self.resolve_existing_workspace_dir(workspace_id, work_dir)
+                .ok()
+        } else {
+            None
+        };
+        let data_dir_opt = if check_data {
+            self.resolve_existing_data_dir(workspace_id, work_dir).ok()
+        } else {
+            None
+        };
         let repo_mounts: Vec<(String, String)> = ws_dir_opt
             .as_ref()
             .and_then(|wd| fs::read_to_string(wd.join(".taskflow/data_repos.json")).ok())
+            .or_else(|| {
+                if check_data && !check_ws {
+                    self.resolve_existing_workspace_dir(workspace_id, work_dir)
+                        .ok()
+                        .and_then(|wd| {
+                            fs::read_to_string(wd.join(".taskflow/data_repos.json")).ok()
+                        })
+                } else {
+                    None
+                }
+            })
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
             .and_then(|val| val.get("repos").and_then(|v| v.as_array()).cloned())
             .map(|arr| {
@@ -15890,6 +15933,20 @@ impl GitWorkspaceService {
                     scope: None,
                     repo_id: None,
                     reason: Some(reason.to_string()),
+                });
+                continue;
+            }
+
+            let any_allowed_root_available =
+                (check_ws && ws_dir_opt.is_some()) || (check_data && data_dir_opt.is_some());
+            if !any_allowed_root_available {
+                results.push(taskflow_proto::AgentVerifyPathResult {
+                    path: item.path.clone(),
+                    exists: false,
+                    is_dir: false,
+                    scope: None,
+                    repo_id: None,
+                    reason: Some("root unavailable".to_string()),
                 });
                 continue;
             }
@@ -27090,6 +27147,42 @@ mod tests {
             assert!(!resp.results[11].exists);
             assert_eq!(resp.results[11].reason.as_deref(), Some("symlink rejected"));
         }
+
+        // F-01 regression: scope_filter = Some("data") prevents $WS shadowing and reports
+        // "root unavailable" when $DATA is missing.
+        let scoped_items = vec![
+            taskflow_proto::AgentVerifyPathItem {
+                path: "artifacts/spec.md".into(),
+                kind: taskflow_proto::AgentVerifyPathKind::File,
+            },
+            taskflow_proto::AgentVerifyPathItem {
+                path: "magicwebsite/src/content/docs/guide.md".into(),
+                kind: taskflow_proto::AgentVerifyPathKind::File,
+            },
+        ];
+        let scoped = svc
+            .verify_workspace_paths_with_scope(ws_id, None, &scoped_items, Some("data"))
+            .unwrap();
+        assert!(
+            !scoped.results[0].exists,
+            "workspace file must not shadow missing data file under scope_filter=data"
+        );
+        assert!(scoped.results[1].exists);
+        assert_eq!(scoped.results[1].scope.as_deref(), Some("data"));
+        assert_eq!(scoped.results[1].repo_id.as_deref(), Some("magicwebsite"));
+
+        std::fs::remove_dir_all(&data_dir).unwrap();
+        let missing_data = svc
+            .verify_workspace_paths_with_scope(ws_id, None, &scoped_items, Some("data"))
+            .unwrap();
+        assert!(
+            missing_data
+                .results
+                .iter()
+                .all(|r| !r.exists && r.reason.as_deref() == Some("root unavailable")),
+            "missing $DATA must report root unavailable under scope_filter=data: {:?}",
+            missing_data.results
+        );
     }
 
     #[test]

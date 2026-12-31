@@ -4946,6 +4946,7 @@ async fn verify_candidate_paths_via_agent(
         let req = AgentVerifyPathsRequest {
             work_dir: Some(work_dir.clone()),
             items: chunk,
+            scope_filter: None,
         };
         async move {
             let resp = transport

@@ -2304,6 +2304,8 @@ pub struct AgentVerifyPathsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_dir: Option<String>,
     pub items: Vec<AgentVerifyPathItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_filter: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

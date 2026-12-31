@@ -4147,7 +4147,13 @@ async fn v27_bind_time_marker_warnings_detects_frontend_mismatch_and_clears() {
         .unwrap();
     wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
 
-    // 1. Binding gov-frontend-web on a package.json-only repo emits non-blocking marker warning.
+    // 1. Same-named markers in $WS must NOT mask missing files in $DATA.
+    let ws_dir = node_ws.join("workspaces").join(&ws.work_dir);
+    std::fs::create_dir_all(ws_dir.join("frontend/tests")).unwrap();
+    std::fs::write(ws_dir.join("frontend/index.html"), "<html></html>").unwrap();
+    std::fs::write(ws_dir.join("frontend/tests/run.mjs"), "console.log('ws')").unwrap();
+
+    // Binding gov-frontend-web on a package.json-only repo emits non-blocking marker warning.
     let put_warn: PutWorkspaceGovernanceBindingsResponse = client
         .put(format!(
             "{ctrl_url}/api/v1/workspaces/{}/governance/bindings",
@@ -4183,7 +4189,7 @@ async fn v27_bind_time_marker_warnings_detects_frontend_mismatch_and_clears() {
         Some("gov-node-web-project")
     );
 
-    // 2. Adding frontend/index.html + frontend/tests/run.mjs clears marker_warnings on re-bind.
+    // 2. Adding frontend/index.html + frontend/tests/run.mjs in $DATA clears marker_warnings on re-bind.
     let data_dir = node_ws.join(".workdata").join(&ws.work_dir);
     std::fs::create_dir_all(data_dir.join("frontend/tests")).unwrap();
     std::fs::write(data_dir.join("frontend/index.html"), "<html></html>").unwrap();
@@ -4220,6 +4226,300 @@ async fn v27_bind_time_marker_warnings_detects_frontend_mismatch_and_clears() {
         put_clean.marker_warnings.is_empty(),
         "expected empty marker_warnings after seeding frontend markers: {:?}",
         put_clean.marker_warnings
+    );
+
+    // 3. Removing $DATA directory exempts bind-time probe via root unavailable (no false warning).
+    std::fs::remove_dir_all(&data_dir).unwrap();
+    let put_missing_data: PutWorkspaceGovernanceBindingsResponse = client
+        .put(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance/bindings",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&PutWorkspaceGovernanceBindingsRequest {
+            bindings: vec![WorkspaceGovernanceBindingInput {
+                profile_id: "gov-frontend-web".into(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
+                sort_order: 0,
+            }],
+            sync_if_online: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        put_missing_data.marker_warnings.is_empty(),
+        "expected unmaterialized $DATA dir to be exempt from marker_warnings: {:?}",
+        put_missing_data.marker_warnings
+    );
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v27_bind_time_marker_warnings_multisubdir_selector_and_data_root() {
+    let tmp = TempDir::new().unwrap();
+    let ctrl_root = tmp.path().join("ctrl");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    let seed_web = tmp.path().join("seed-web");
+    let seed_api = tmp.path().join("seed-api");
+    let bare_web = tmp.path().join("web.git");
+    let bare_api = tmp.path().join("api.git");
+    for d in [&ctrl_root, &node_ws, &node_scratch, &seed_web, &seed_api] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("git command failed");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    for (seed, bare, file, body) in [
+        (&seed_web, &bare_web, "package.json", r#"{"name":"web"}"#),
+        (&seed_api, &bare_api, "go.mod", "module example.com/api\n"),
+    ] {
+        run_git(tmp.path(), &["init", "--bare", bare.to_str().unwrap()]);
+        run_git(seed, &["init", "-b", "main"]);
+        run_git(seed, &["config", "user.email", "t@example.com"]);
+        run_git(seed, &["config", "user.name", "Test"]);
+        std::fs::write(seed.join(file), body).unwrap();
+        run_git(seed, &["add", "."]);
+        run_git(seed, &["commit", "-m", "init"]);
+        run_git(seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        run_git(seed, &["push", "-u", "origin", "main"]);
+    }
+
+    let adm = "adm-gov-ms-mw";
+    let cls = "cls-gov-ms-mw";
+    let (ctrl_h, ctrl_url) =
+        start_control_with_scheduler(&ctrl_root, Some(adm), Some(cls), false).await;
+    let (agent_h, _) = start_agent(
+        "node-ms-mw",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        "",
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-ms-mw").await;
+
+    let mut req = base_ws_req("ws-ms-marker-e2e", vec![]);
+    req.process_data_store = Some(taskflow_proto::ProcessDataStoreConfig {
+        enabled: true,
+        layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+        repos: vec![
+            taskflow_proto::DataRepoConfig {
+                repo_id: "web-app".into(),
+                mount_path: "web-app".into(),
+                git_repo_url: bare_web.to_string_lossy().to_string(),
+                base_ref: "main".into(),
+                work_branch: Some("main".into()),
+                sync_policy: taskflow_proto::DataRepoSyncPolicy::ManualPushOnly,
+                ..Default::default()
+            },
+            taskflow_proto::DataRepoConfig {
+                repo_id: "api-go".into(),
+                mount_path: "api-go".into(),
+                git_repo_url: bare_api.to_string_lossy().to_string(),
+                base_ref: "main".into(),
+                work_branch: Some("main".into()),
+                sync_policy: taskflow_proto::DataRepoSyncPolicy::ManualPushOnly,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-ms-mw".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "host multisubdir ws".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    let sel_prof: GovernanceProfile = client
+        .post(format!("{ctrl_url}/api/v1/governance/profiles"))
+        .bearer_auth(adm)
+        .json(&CreateGovernanceProfileRequest {
+            slug: "api-pkg-selector-mismatch".into(),
+            name: "API Selector Mismatch".into(),
+            category: GovernanceProfileCategory::Custom,
+            owner_group: "core".into(),
+            tags: vec![],
+            description: "Checks repo_selector=api-go does not match web-app/package.json".into(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "api-pkg-rule".into(),
+                    name: "API Pkg Rule".into(),
+                    file_globs: vec!["**/*.json".into()],
+                    cwd_scope: GuardCwdScope::DataRepo,
+                    repo_selector: Some("api-go".into()),
+                    repo_marker_files: vec!["package.json".into()],
+                    command: "echo ok".into(),
+                    enforcement: GuardEnforcementMode::Advisory,
+                    auto_run: true,
+                    timeout_secs: 30,
+                    platforms: vec![],
+                    required_tools: vec![],
+                    covers_rule_tags: vec![],
+                }],
+                ..Default::default()
+            },
+            auto_attach_rules: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let root_prof: GovernanceProfile = client
+        .post(format!("{ctrl_url}/api/v1/governance/profiles"))
+        .bearer_auth(adm)
+        .json(&CreateGovernanceProfileRequest {
+            slug: "data-root-only-marker".into(),
+            name: "Data Root Only Marker".into(),
+            category: GovernanceProfileCategory::Custom,
+            owner_group: "core".into(),
+            tags: vec![],
+            description: "Checks DataRoot marker checks $DATA root only".into(),
+            enabled: true,
+            spec: GovernanceProfileSpec {
+                guard_rules: vec![GovernanceGuardRule {
+                    rule_id: "root-pkg-rule".into(),
+                    name: "Root Pkg Rule".into(),
+                    file_globs: vec!["**/*.json".into()],
+                    cwd_scope: GuardCwdScope::DataRoot,
+                    repo_selector: None,
+                    repo_marker_files: vec!["package.json".into()],
+                    command: "echo ok".into(),
+                    enforcement: GuardEnforcementMode::Advisory,
+                    auto_run: true,
+                    timeout_secs: 30,
+                    platforms: vec![],
+                    required_tools: vec![],
+                    covers_rule_tags: vec![],
+                }],
+                ..Default::default()
+            },
+            auto_attach_rules: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let put_ms: PutWorkspaceGovernanceBindingsResponse = client
+        .put(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance/bindings",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&PutWorkspaceGovernanceBindingsRequest {
+            bindings: vec![
+                WorkspaceGovernanceBindingInput {
+                    profile_id: sel_prof.profile_id.clone(),
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    pinned_revision: None,
+                    enabled: true,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    guard_overrides: vec![],
+                    extra_guard_rules: vec![],
+                    sort_order: 0,
+                },
+                WorkspaceGovernanceBindingInput {
+                    profile_id: root_prof.profile_id.clone(),
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    pinned_revision: None,
+                    enabled: true,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    guard_overrides: vec![],
+                    extra_guard_rules: vec![],
+                    sort_order: 1,
+                },
+            ],
+            sync_if_online: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let warn_ids: Vec<&str> = put_ms
+        .marker_warnings
+        .iter()
+        .map(|w| w.profile_id.as_str())
+        .collect();
+    assert!(
+        warn_ids.contains(&sel_prof.profile_id.as_str()),
+        "repo_selector=api-go must not match web-app/package.json: {:?}",
+        put_ms.marker_warnings
+    );
+    assert!(
+        warn_ids.contains(&root_prof.profile_id.as_str()),
+        "DataRoot marker must check $DATA root only, not web-app/package.json: {:?}",
+        put_ms.marker_warnings
     );
 
     shutdown_app(agent_h).await;

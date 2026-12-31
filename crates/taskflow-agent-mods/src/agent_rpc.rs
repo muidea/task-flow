@@ -3140,11 +3140,17 @@ async fn post_workspace_verify_paths(
         .and_then(|raw| normalize_and_validate_work_dir(raw).ok());
     let git_handle = s.git_handle.clone();
     let items = req.items;
+    let scope_filter = req.scope_filter;
     let resp = tokio::task::spawn_blocking(move || {
         let git = git_handle
             .acquire()
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        git.verify_workspace_paths(&ws_id, safe_work_dir.as_deref(), &items)
+        git.verify_workspace_paths_with_scope(
+            &ws_id,
+            safe_work_dir.as_deref(),
+            &items,
+            scope_filter.as_deref(),
+        )
     })
     .await
     .map_err(|e| TaskFlowError::Internal(format!("verify-paths task join error: {e}")))??;

@@ -332,6 +332,33 @@ async fn v220_self_inspection_phase1_e2e() {
     let ws_b = ws_b_obj.workspace_id.clone();
     let tok_a = ws_a_obj.instance_token.clone().unwrap_or_default();
     let tok_b = ws_b_obj.instance_token.clone().unwrap_or_default();
+    let mut fp_clippy = "fp-clippy".to_string();
+    for wid in [&ws_a, &ws_b] {
+        let gov = repo
+            .put_workspace_governance_bindings(
+                wid,
+                &[taskflow_proto::WorkspaceGovernanceBindingInput {
+                    profile_id: "gov-rust-workspace".into(),
+                    version_mode: taskflow_proto::GovernanceVersionMode::FollowLatest,
+                    pinned_revision: None,
+                    enabled: true,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    guard_overrides: vec![],
+                    extra_guard_rules: vec![],
+                    sort_order: 0,
+                }],
+            )
+            .await
+            .unwrap();
+        if let Some(r) = gov.effective_policy.and_then(|p| {
+            p.guard_rules
+                .into_iter()
+                .find(|g| g.rule_id == "rust-clippy")
+        }) {
+            fp_clippy = r.spec_fingerprint();
+        }
+    }
     for rev in 1..=6i64 {
         let failed = rev >= 5;
         repo.commit_authoritative_state(
@@ -372,7 +399,7 @@ async fn v220_self_inspection_phase1_e2e() {
                     output_tail_redacted: String::new(),
                     executed_at: chrono::Utc::now()
                         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                    rule_fingerprint: Some("fp-clippy".into()),
+                    rule_fingerprint: Some(fp_clippy.clone()),
                     skip_reason: None,
                 }],
                 item_error: failed.then(|| "internal panic on WS-ALPHA:9000".into()),
@@ -435,7 +462,7 @@ async fn v220_self_inspection_phase1_e2e() {
                     output_tail_redacted: String::new(),
                     executed_at: chrono::Utc::now()
                         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                    rule_fingerprint: Some("fp-clippy".into()),
+                    rule_fingerprint: Some(fp_clippy.clone()),
                     skip_reason: None,
                 }],
                 item_error: Some("internal panic on WS-BETA:9001".into()),
@@ -1516,8 +1543,35 @@ async fn v220_self_inspection_skip_reason_convergence_e2e() {
 
     // Misbound workspaces: 3x MarkerMismatch.
     let mut mm_ws_ids = Vec::new();
+    let mut fp_mm = String::new();
     for name in ["ws-mm-1", "ws-mm-2"] {
         let (ws, t, i) = seed_ws_with_item(&repo, name).await;
+        let gov = repo
+            .put_workspace_governance_bindings(
+                &ws.workspace_id,
+                &[taskflow_proto::WorkspaceGovernanceBindingInput {
+                    profile_id: "gov-rust-workspace".into(),
+                    version_mode: taskflow_proto::GovernanceVersionMode::FollowLatest,
+                    pinned_revision: None,
+                    enabled: true,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    guard_overrides: vec![],
+                    extra_guard_rules: vec![],
+                    sort_order: 0,
+                }],
+            )
+            .await
+            .unwrap();
+        fp_mm = gov
+            .effective_policy
+            .and_then(|p| {
+                p.guard_rules
+                    .into_iter()
+                    .find(|g| g.rule_id == "rust-lib-unit")
+            })
+            .expect("gov-rust-workspace must contain rust-lib-unit")
+            .spec_fingerprint();
         mm_ws_ids.push(ws.workspace_id.clone());
         for rev in 1..=3i64 {
             commit_guard(
@@ -1526,7 +1580,7 @@ async fn v220_self_inspection_skip_reason_convergence_e2e() {
                 &i,
                 rev,
                 GuardRunStatus::SkippedNoMatch,
-                "fp-mm",
+                &fp_mm,
                 Some(taskflow_proto::GuardSkipReason::MarkerMismatch),
             )
             .await;
@@ -1579,7 +1633,7 @@ async fn v220_self_inspection_skip_reason_convergence_e2e() {
         .iter()
         .find(|f| {
             f.code == "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED"
-                && f.evidence["rule_fingerprint"] == "fp-mm"
+                && f.evidence["rule_fingerprint"] == fp_mm
         })
         .expect("misbound marker_mismatch workspaces must trigger finding");
     let ws1 = &mm_ws_ids[0];

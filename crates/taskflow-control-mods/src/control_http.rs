@@ -19547,26 +19547,28 @@ async fn probe_workspace_governance_marker_warnings(
     if !is_multi && pds.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
         return Vec::new();
     }
-    let writable_mounts: Vec<String> = if is_multi {
+    let writable_repos: Vec<(String, String)> = if is_multi {
         pds.effective_repos()
             .into_iter()
             .filter(|r| r.enabled && r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
-            .map(|r| {
-                r.effective_mount_path()
+            .filter_map(|r| {
+                let mount = r
+                    .effective_mount_path()
                     .replace('\\', "/")
                     .trim_matches('/')
-                    .to_string()
+                    .to_string();
+                (!mount.is_empty()).then(|| (r.repo_id.clone(), mount))
             })
-            .filter(|m| !m.is_empty())
             .collect()
     } else {
         Vec::new()
     };
-    if is_multi && writable_mounts.is_empty() {
+    if is_multi && writable_repos.is_empty() {
         return Vec::new();
     }
 
     let mut groups: BTreeMap<String, ProfileMarkerGroup> = BTreeMap::new();
+    let mut frontend_pkg_json_paths: BTreeSet<String> = BTreeSet::new();
     for rule in &eff.guard_rules {
         if !rule.auto_run
             || !matches!(
@@ -19596,16 +19598,43 @@ async fn probe_workspace_governance_marker_warnings(
         if !entry.rule_ids.contains(&rule.rule_id) {
             entry.rule_ids.push(rule.rule_id.clone());
         }
+        let selector = rule
+            .repo_selector
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "*");
+        if rule.source_profile_id == "gov-frontend-web" {
+            if is_multi {
+                if rule.cwd_scope == GuardCwdScope::DataRoot {
+                    frontend_pkg_json_paths.insert("package.json".to_string());
+                } else {
+                    for (repo_id, mount) in &writable_repos {
+                        if selector.is_none_or(|sel| {
+                            taskflow_proto::repo_selector_matches(sel, repo_id, mount)
+                        }) {
+                            frontend_pkg_json_paths.insert(format!("{mount}/package.json"));
+                        }
+                    }
+                }
+            } else {
+                frontend_pkg_json_paths.insert("package.json".to_string());
+            }
+        }
         for marker in norm_markers {
             if !entry.expected_markers.contains(&marker) {
                 entry.expected_markers.push(marker.clone());
             }
             if is_multi {
-                for mount in &writable_mounts {
-                    entry.probe_paths.insert(format!("{mount}/{marker}"));
-                }
                 if rule.cwd_scope == GuardCwdScope::DataRoot {
                     entry.probe_paths.insert(marker);
+                } else {
+                    for (repo_id, mount) in &writable_repos {
+                        if selector.is_none_or(|sel| {
+                            taskflow_proto::repo_selector_matches(sel, repo_id, mount)
+                        }) {
+                            entry.probe_paths.insert(format!("{mount}/{marker}"));
+                        }
+                    }
                 }
             } else {
                 entry.probe_paths.insert(marker);
@@ -19616,17 +19645,7 @@ async fn probe_workspace_governance_marker_warnings(
         return Vec::new();
     }
 
-    let has_gov_frontend_web = groups.contains_key("gov-frontend-web");
-    let mut pkg_json_paths: BTreeSet<String> = BTreeSet::new();
-    if has_gov_frontend_web {
-        if is_multi {
-            for mount in &writable_mounts {
-                pkg_json_paths.insert(format!("{mount}/package.json"));
-            }
-        } else {
-            pkg_json_paths.insert("package.json".to_string());
-        }
-    }
+    let pkg_json_paths = frontend_pkg_json_paths;
 
     const MAX_PROBE_ITEMS: usize = 256;
     let mut all_paths: BTreeSet<String> = BTreeSet::new();
@@ -19650,7 +19669,13 @@ async fn probe_workspace_governance_marker_warnings(
         all_paths.insert(p.clone());
     }
     if all_paths.is_empty() {
-        return Vec::new();
+        // Every profile's repo_selector matched 0 writable repos; still send one sentinel probe to
+        // preserve missing-$DATA exemption (`root unavailable`).
+        if let Some((_, first_mount)) = writable_repos.first() {
+            all_paths.insert(format!("{first_mount}/package.json"));
+        } else {
+            all_paths.insert("package.json".to_string());
+        }
     }
 
     let req = AgentVerifyPathsRequest {
@@ -19662,6 +19687,7 @@ async fn probe_workspace_governance_marker_warnings(
                 kind: AgentVerifyPathKind::FileOrDir,
             })
             .collect(),
+        scope_filter: Some("data".to_string()),
     };
     let rpc_path = format!(
         "/agent/v1/workspaces/{}/files/verify-paths",

@@ -418,6 +418,7 @@ pub struct Stage1Input<'a> {
     pub existing_finding_states: &'a [SelfInspectionFindingStateRecord],
     pub nodes: &'a [taskflow_proto::WorkerNodeView],
     pub compiled_gov_by_ws: &'a BTreeMap<String, taskflow_proto::EffectiveGovernancePolicy>,
+    pub compiled_gov_authoritative: bool,
 }
 
 const PACK_DRIFT_TS_PREFIX: &str = "__pack_drift_ts__:";
@@ -1422,7 +1423,7 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                     && (fp.is_empty() || r.spec_fingerprint() == fp)
             });
         }
-        if !inp.compiled_gov_by_ws.is_empty() {
+        if inp.compiled_gov_authoritative || !inp.compiled_gov_by_ws.is_empty() {
             return false;
         }
         if !inp.gov_bindings.is_empty()
@@ -1431,6 +1432,9 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                 .iter()
                 .any(|b| b.enabled && b.workspace_id == ws_id)
         {
+            return false;
+        }
+        if !inp.workspaces.is_empty() && inp.gov_bindings.is_empty() {
             return false;
         }
         true
@@ -1548,7 +1552,7 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
         .map(|b| b.profile_id.as_str())
         .collect();
     let is_builtin_rule = |rule_id: &str, fp: &str, ws_list: &[String]| -> bool {
-        if !inp.compiled_gov_by_ws.is_empty() {
+        if inp.compiled_gov_authoritative || !inp.compiled_gov_by_ws.is_empty() {
             return ws_list.iter().any(|w| {
                 inp.compiled_gov_by_ws.get(w).is_some_and(|pol| {
                     pol.guard_rules.iter().any(|r| {
@@ -3192,6 +3196,7 @@ pub async fn verify_stage2_evidence_refs(
                         kind: AgentVerifyPathKind::FileOrDir,
                     })
                     .collect(),
+                scope_filter: None,
             };
             match transport
                 .post_json(node_id, &rpc_path, &req, Some(StdDuration::from_secs(15)))
@@ -3745,11 +3750,9 @@ pub async fn apply_auto_actions_for_run_with_window(
                     .get(&code)
                     .map(|s| s.len() as u32)
                     .unwrap_or(direct_ws_cnt);
-                let use_merged = direct_ws_cnt < settings.auto_min_affected_workspaces
-                    && merged_ws_cnt >= settings.auto_min_affected_workspaces
+                let use_merged = merged_ws_cnt >= settings.auto_min_affected_workspaces
                     && merged_members.is_some_and(|m| m.len() >= 2);
-                if direct_ws_cnt < settings.auto_min_affected_workspaces
-                    && !use_merged
+                if !use_merged
                     && let Some(existing_draft_id) = repo
                         .find_and_link_active_self_inspection_draft_by_external_ref(
                             &format!("self-inspect:code:{code}"),
@@ -3775,7 +3778,19 @@ pub async fn apply_auto_actions_for_run_with_window(
                 }
 
                 if use_merged {
-                    let members = merged_members.expect("checked is_some_and").clone();
+                    let members: Vec<usize> = merged_members
+                        .expect("checked is_some_and")
+                        .iter()
+                        .copied()
+                        .filter(|&m_idx| {
+                            findings[m_idx].status != SelfInspectionFindingStatus::DraftCreated
+                                && findings[m_idx].linked_draft_id.is_none()
+                        })
+                        .collect();
+                    if members.is_empty() {
+                        handled_merged_codes.insert(code);
+                        continue;
+                    }
                     let all_fps: Vec<String> = members
                         .iter()
                         .map(|&m_idx| findings[m_idx].finding_fingerprint.clone())
@@ -3805,6 +3820,13 @@ pub async fn apply_auto_actions_for_run_with_window(
                         .get(&code)
                         .map(|s| s.iter().cloned().collect())
                         .unwrap_or_default();
+                    let mut secret_ws_ids = union_ws.clone();
+                    if !secret_ws_ids.iter().any(|w| w == target_ws) {
+                        secret_ws_ids.push(target_ws.to_string());
+                    }
+                    let secrets =
+                        collect_all_self_inspection_redaction_secrets(repo, &secret_ws_ids).await;
+
                     let mut merged_refs: Vec<String> = Vec::new();
                     let mut seen_refs: std::collections::HashSet<String> =
                         std::collections::HashSet::new();
@@ -3820,12 +3842,16 @@ pub async fn apply_auto_actions_for_run_with_window(
                             max_conf = Some(max_conf.map_or(c, |prev| prev.max(c)));
                         }
                         for r in &mf.evidence_refs {
-                            if seen_refs.insert(r.clone()) {
-                                merged_refs.push(r.clone());
+                            let safe_r = redact_self_inspection_text(r, &secrets);
+                            if seen_refs.insert(safe_r.clone()) {
+                                merged_refs.push(safe_r);
                             }
                         }
-                        details_lines
-                            .push(format!("- `{}`: {}", mf.finding_fingerprint, mf.summary));
+                        let safe_mf_summary = redact_self_inspection_text(&mf.summary, &secrets);
+                        details_lines.push(format!(
+                            "- `{}`: {}",
+                            mf.finding_fingerprint, safe_mf_summary
+                        ));
                     }
                     let raw_title = format!(
                         "跨工作区合并修复：{code}（影响 {} 个工作区）",
@@ -3844,8 +3870,8 @@ pub async fn apply_auto_actions_for_run_with_window(
                         &[],
                     )
                     .await;
-                    let title = redact_tfo_tokens(&title);
-                    let summary = redact_tfo_tokens(&summary);
+                    let title = redact_self_inspection_text(&title, &secrets);
+                    let summary = redact_self_inspection_text(&summary, &secrets);
                     let refs_md = if merged_refs.is_empty() {
                         "- （待源码核验）".to_string()
                     } else {
@@ -3855,7 +3881,7 @@ pub async fn apply_auto_actions_for_run_with_window(
                             .collect::<Vec<_>>()
                             .join("\n")
                     };
-                    let raw_content = format!(
+                    let raw_content_plain = format!(
                         "# 平台自检自动创建合并改进草案\n\n- 合并外部引用: `{merged_ext_ref}`\n- 维度: `{}`\n- 规则码: `{code}`\n- 影响工作区 ({}): {}\n- 最高置信度: `{}`\n\n## 合并指纹明细\n{}\n\n## 引用路径\n{refs_md}\n\n## 摘要\n{summary}\n",
                         findings[idx].dimension.as_str(),
                         union_ws.len(),
@@ -3865,6 +3891,7 @@ pub async fn apply_auto_actions_for_run_with_window(
                             .unwrap_or_else(|| "N/A".into()),
                         details_lines.join("\n")
                     );
+                    let raw_content = redact_self_inspection_text(&raw_content_plain, &secrets);
                     let priority = match best_severity {
                         SelfInspectionSeverity::P0 => TaskPriority::P0,
                         SelfInspectionSeverity::P1 => TaskPriority::P1,
@@ -3932,6 +3959,7 @@ pub async fn apply_auto_actions_for_run_with_window(
                                 "failed auto-creating merged self-inspection draft"
                             );
                             warnings.push(format!("自动创建合并平台草案失败 ({code}): {err}"));
+                            handled_merged_codes.insert(code);
                         }
                     }
                     continue;
@@ -3941,6 +3969,13 @@ pub async fn apply_auto_actions_for_run_with_window(
                     skip_draft_quota.push(short_title);
                     continue;
                 }
+                let mut single_secret_ws_ids = findings[idx].affected_workspace_ids.clone();
+                if !single_secret_ws_ids.iter().any(|w| w == target_ws) {
+                    single_secret_ws_ids.push(target_ws.to_string());
+                }
+                let single_secrets =
+                    collect_all_self_inspection_redaction_secrets(repo, &single_secret_ws_ids)
+                        .await;
                 let suggested_title = findings[idx]
                     .evidence
                     .get("stage2")
@@ -3963,19 +3998,19 @@ pub async fn apply_auto_actions_for_run_with_window(
                     &[],
                 )
                 .await;
-                let title = redact_tfo_tokens(&title);
-                let summary = redact_tfo_tokens(&summary);
+                let title = redact_self_inspection_text(&title, &single_secrets);
+                let summary = redact_self_inspection_text(&summary, &single_secrets);
                 let refs_md = if findings[idx].evidence_refs.is_empty() {
                     "- （待源码核验）".to_string()
                 } else {
                     findings[idx]
                         .evidence_refs
                         .iter()
-                        .map(|r| format!("- `{r}`"))
+                        .map(|r| format!("- `{}`", redact_self_inspection_text(r, &single_secrets)))
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
-                let raw_content = format!(
+                let raw_content_plain = format!(
                     "# 平台自检自动创建改进草案\n\n- 指纹: `{}`\n- 维度: `{}`\n- 规则码: `{}`\n- 置信度: `{}`\n\n## 引用路径\n{refs_md}\n\n## 摘要\n{summary}\n",
                     findings[idx].finding_fingerprint,
                     findings[idx].dimension.as_str(),
@@ -3985,6 +4020,7 @@ pub async fn apply_auto_actions_for_run_with_window(
                         .map(|c| format!("{c:.2}"))
                         .unwrap_or_else(|| "N/A".into())
                 );
+                let raw_content = redact_self_inspection_text(&raw_content_plain, &single_secrets);
                 let priority = match findings[idx].severity {
                     SelfInspectionSeverity::P0 => TaskPriority::P0,
                     SelfInspectionSeverity::P1 => TaskPriority::P1,
@@ -5847,11 +5883,21 @@ impl SelfInspectionCoordinator {
         let mut compiled_gov_by_ws: BTreeMap<String, taskflow_proto::EffectiveGovernancePolicy> =
             BTreeMap::new();
         for ws_row in &workspaces {
-            if let Ok(Some(pol)) = repo
+            match repo
                 .compile_effective_governance_policy(&ws_row.workspace_id)
                 .await
             {
-                compiled_gov_by_ws.insert(ws_row.workspace_id.clone(), pol);
+                Ok(Some(pol)) => {
+                    compiled_gov_by_ws.insert(ws_row.workspace_id.clone(), pol);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        workspace_id = %ws_row.workspace_id,
+                        error = %err,
+                        "failed compiling governance policy for Stage 1"
+                    );
+                }
             }
         }
 
@@ -5877,6 +5923,7 @@ impl SelfInspectionCoordinator {
             existing_finding_states: &existing_finding_states,
             nodes: &nodes,
             compiled_gov_by_ws: &compiled_gov_by_ws,
+            compiled_gov_authoritative: true,
         });
 
         if let Some(c) = coord
@@ -6959,6 +7006,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &BTreeMap::new(),
+            compiled_gov_authoritative: false,
         });
 
         let codes: BTreeSet<&str> = out.findings.iter().map(|f| f.code.as_str()).collect();
@@ -7048,6 +7096,7 @@ mod tests {
                 existing_finding_states: &[],
                 nodes: &[],
                 compiled_gov_by_ws: &BTreeMap::new(),
+                compiled_gov_authoritative: false,
             })
         };
 
@@ -7281,6 +7330,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &BTreeMap::new(),
+            compiled_gov_authoritative: false,
         });
         assert!(
             !benign_out
@@ -7326,6 +7376,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &BTreeMap::new(),
+            compiled_gov_authoritative: false,
         });
         let f = real_out
             .findings
@@ -7403,6 +7454,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &BTreeMap::new(),
+            compiled_gov_authoritative: false,
         });
         assert!(
             !dedup_out
@@ -7442,6 +7494,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &BTreeMap::new(),
+            compiled_gov_authoritative: false,
         });
         let f = third_out
             .findings
@@ -7612,6 +7665,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &BTreeMap::new(),
+            compiled_gov_authoritative: false,
         });
         assert!(
             !clean_out
@@ -7650,6 +7704,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &BTreeMap::new(),
+            compiled_gov_authoritative: false,
         });
         assert!(
             !first_drift_out
@@ -7753,6 +7808,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &BTreeMap::new(),
+            compiled_gov_authoritative: false,
         });
         assert!(
             aged_out
@@ -7816,6 +7872,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &BTreeMap::new(),
+            compiled_gov_authoritative: false,
         });
         assert!(
             !stale_out
@@ -8650,6 +8707,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &BTreeMap::new(),
+            compiled_gov_authoritative: false,
         });
         assert!(
             out_silo
@@ -8690,6 +8748,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &BTreeMap::new(),
+            compiled_gov_authoritative: false,
         });
         assert!(
             !out_bound
@@ -8849,6 +8908,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[bad_node],
             compiled_gov_by_ws: &gov,
+            compiled_gov_authoritative: false,
         });
         let codes: BTreeSet<&str> = out.findings.iter().map(|f| f.code.as_str()).collect();
         for expected in [
@@ -8916,6 +8976,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &BTreeMap::new(),
+            compiled_gov_authoritative: false,
         });
         assert!(
             !out1
@@ -8951,6 +9012,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &BTreeMap::new(),
+            compiled_gov_authoritative: false,
         });
         let f = out2
             .findings
@@ -9050,6 +9112,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &gov_disjoint,
+            compiled_gov_authoritative: false,
         });
         let codes: BTreeSet<&str> = out.findings.iter().map(|f| f.code.as_str()).collect();
         assert!(codes.contains("STORAGE_TMP_OR_GIT_BLOAT"));
@@ -9089,6 +9152,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &gov_overlap,
+            compiled_gov_authoritative: false,
         });
         assert!(
             out_ov
@@ -9373,6 +9437,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &BTreeMap::new(),
+            compiled_gov_authoritative: false,
         });
         assert!(
             !out_normal
@@ -9416,6 +9481,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &BTreeMap::new(),
+            compiled_gov_authoritative: false,
         });
         let f = out_abn
             .findings
@@ -9906,6 +9972,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &compiled,
+            compiled_gov_authoritative: false,
         });
 
         let fold_ws: Vec<_> = out
@@ -10523,6 +10590,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &compiled,
+            compiled_gov_authoritative: false,
         });
 
         assert_eq!(out.metrics["filtered_inactive_guard_events"], 12);
@@ -10647,6 +10715,7 @@ mod tests {
             existing_finding_states: &[],
             nodes: &[],
             compiled_gov_by_ws: &BTreeMap::new(),
+            compiled_gov_authoritative: false,
         });
 
         assert!(
@@ -10942,5 +11011,417 @@ mod tests {
         let trunc = truncate_utf8_with_ellipsis(&f_list[0].title, 72);
         assert!(trunc.ends_with('…'));
         assert!(trunc.len() <= 72);
+    }
+
+    #[tokio::test]
+    async fn rcy_f218_f02_mixed_multi_and_single_ws_merges_and_handles_err() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let mk_ws = |id: &str| taskflow_proto::CreateWorkspaceRequest {
+            workspace_id: Some(id.into()),
+            name: id.into(),
+            owner_group: "team".into(),
+            common_goal: "test".into(),
+            retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+            git_source: taskflow_proto::GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: taskflow_proto::TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some(id.into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        };
+        for id in ["WS-DEV", "WS-1", "WS-2", "WS-3"] {
+            repo.create_workspace(mk_ws(id), None).await.unwrap();
+        }
+        let mk_f = |fp: &str, ws_list: Vec<&str>| SelfInspectionFinding {
+            finding_fingerprint: fp.into(),
+            dimension: SelfInspectionDimension::PlatformCode,
+            code: "NODE_OFFLINE_OR_GIT_SYNC_STALLED".into(),
+            severity: SelfInspectionSeverity::P1,
+            title: format!("title {fp}"),
+            summary: format!("summary {fp}"),
+            affected_workspace_ids: ws_list.into_iter().map(str::to_string).collect(),
+            occurrences: 2,
+            classification: Some(SelfInspectionClassification::PlatformCodeImprovement),
+            confidence: Some(0.95),
+            evidence_refs: vec!["crates/taskflow-control-mods/src/self_inspection.rs".into()],
+            recommended_action: Some("CREATE_PLATFORM_DRAFT".into()),
+            evidence: json!({}),
+            status: SelfInspectionFindingStatus::Open,
+            snoozed_until: None,
+            note: None,
+            linked_draft_id: None,
+            linked_todo_id: None,
+            reopened_from_draft_id: None,
+            occurrence_count: 2,
+        };
+        let mut mixed = vec![
+            mk_f("fp-mix-multi", vec!["WS-1", "WS-2"]),
+            mk_f("fp-mix-single", vec!["WS-3"]),
+        ];
+        let run = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-30T00:00:00Z",
+                "2026-12-31T00:00:00Z",
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            )
+            .await
+            .unwrap();
+        repo.reconcile_self_inspection_finding_states_after_run(
+            &run.run_id,
+            SelfInspectionTriggerKind::Manual,
+            "2026-12-31T00:00:00Z",
+            &["WS-1".into(), "WS-2".into(), "WS-3".into()],
+            &mut mixed,
+        )
+        .await
+        .unwrap();
+
+        let settings = SelfInspectionSettings {
+            auto_action_mode: SelfInspectionAutoActionMode::AutoCreateDraftsAndTodos,
+            auto_target_dev_workspace_id: Some("WS-DEV".into()),
+            auto_min_affected_workspaces: 2,
+            auto_min_confidence: 0.8,
+            auto_require_stage2_for_code_draft: true,
+            auto_max_drafts_per_24h: 5,
+            ..Default::default()
+        };
+        let mut warnings = Vec::new();
+        let actions = apply_auto_actions_for_run_with_window(
+            &repo,
+            &settings,
+            &mut mixed,
+            true,
+            1440,
+            &mut warnings,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| a["action"] == "DRAFT_CREATED")
+                .count(),
+            1,
+            "mixed multi-ws + single-ws findings of same code must produce exactly one merged draft: {actions:?}"
+        );
+        let did = actions[0]["draft_id"].as_str().unwrap();
+        assert_eq!(mixed[0].linked_draft_id.as_deref(), Some(did));
+        assert_eq!(mixed[1].linked_draft_id.as_deref(), Some(did));
+        assert_eq!(mixed[0].status, SelfInspectionFindingStatus::DraftCreated);
+        assert_eq!(mixed[1].status, SelfInspectionFindingStatus::DraftCreated);
+        assert_eq!(
+            repo.list_drafts(&taskflow_proto::DraftListQuery::default())
+                .await
+                .unwrap()
+                .entries
+                .iter()
+                .filter(|d| d.source == taskflow_proto::DraftSource::SelfInspection)
+                .count(),
+            1
+        );
+
+        // Error branch must insert handled_merged_codes so sibling member is not retried.
+        let mut err_list = vec![
+            mk_f("fp-err-multi", vec!["WS-1", "WS-2"]),
+            mk_f("fp-err-single", vec!["WS-3"]),
+        ];
+        err_list[0].code = "PLATFORM_ERR_MERGE_ONCE".into();
+        err_list[1].code = "PLATFORM_ERR_MERGE_ONCE".into();
+        repo.reconcile_self_inspection_finding_states_after_run(
+            &run.run_id,
+            SelfInspectionTriggerKind::Manual,
+            "2026-12-31T00:10:00Z",
+            &["WS-1".into(), "WS-2".into(), "WS-3".into()],
+            &mut err_list,
+        )
+        .await
+        .unwrap();
+        let bad_settings = SelfInspectionSettings {
+            auto_target_dev_workspace_id: Some("WS-MISSING".into()),
+            ..settings
+        };
+        let mut err_warnings = Vec::new();
+        let err_actions = apply_auto_actions_for_run_with_window(
+            &repo,
+            &bad_settings,
+            &mut err_list,
+            true,
+            1440,
+            &mut err_warnings,
+        )
+        .await
+        .unwrap();
+        assert!(err_actions.is_empty());
+        assert_eq!(
+            err_warnings.len(),
+            1,
+            "merged error branch must record failure once per code: {err_warnings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rcy_f218_f03_merged_and_single_drafts_redact_source_ws_secrets_and_tfo_tokens() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let mk_ws = |id: &str| taskflow_proto::CreateWorkspaceRequest {
+            workspace_id: Some(id.into()),
+            name: id.into(),
+            owner_group: "team".into(),
+            common_goal: "test".into(),
+            retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+            git_source: taskflow_proto::GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: taskflow_proto::TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some(id.into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        };
+        for id in ["WS-DEV", "WS-SRC1", "WS-SRC2"] {
+            repo.create_workspace(mk_ws(id), None).await.unwrap();
+        }
+        let secret_val = "sk-src-secret-leak-77777";
+        let tfo_tok = "tfo_0123456789abcdef0123456789abcdef";
+        repo.create_credential(taskflow_proto::CreateCredentialRequest {
+            credential_id: None,
+            name: "src-secret".into(),
+            owner_group: "team".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: taskflow_proto::CredentialSecretPayload::ApiToken {
+                token: secret_val.into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+
+        let mk_f = |fp: &str, code: &str, ws_list: Vec<&str>| SelfInspectionFinding {
+            finding_fingerprint: fp.into(),
+            dimension: SelfInspectionDimension::PlatformCode,
+            code: code.into(),
+            severity: SelfInspectionSeverity::P1,
+            title: format!("leak {secret_val} {tfo_tok}"),
+            summary: format!("last_error leaked {secret_val} and {tfo_tok}"),
+            affected_workspace_ids: ws_list.into_iter().map(str::to_string).collect(),
+            occurrences: 2,
+            classification: Some(SelfInspectionClassification::PlatformCodeImprovement),
+            confidence: Some(0.95),
+            evidence_refs: vec![format!("logs/{secret_val}.txt")],
+            recommended_action: Some("CREATE_PLATFORM_DRAFT".into()),
+            evidence: json!({}),
+            status: SelfInspectionFindingStatus::Open,
+            snoozed_until: None,
+            note: None,
+            linked_draft_id: None,
+            linked_todo_id: None,
+            reopened_from_draft_id: None,
+            occurrence_count: 2,
+        };
+        let mut findings = vec![
+            mk_f("fp-red-m1", "PLATFORM_REDACT_MERGED", vec!["WS-SRC1"]),
+            mk_f("fp-red-m2", "PLATFORM_REDACT_MERGED", vec!["WS-SRC2"]),
+            mk_f(
+                "fp-red-s1",
+                "PLATFORM_REDACT_SINGLE",
+                vec!["WS-SRC1", "WS-SRC2"],
+            ),
+        ];
+        let run = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-30T00:00:00Z",
+                "2026-12-31T00:00:00Z",
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            )
+            .await
+            .unwrap();
+        repo.reconcile_self_inspection_finding_states_after_run(
+            &run.run_id,
+            SelfInspectionTriggerKind::Manual,
+            "2026-12-31T00:00:00Z",
+            &["WS-SRC1".into(), "WS-SRC2".into()],
+            &mut findings,
+        )
+        .await
+        .unwrap();
+
+        let settings = SelfInspectionSettings {
+            auto_action_mode: SelfInspectionAutoActionMode::AutoCreateDraftsAndTodos,
+            auto_target_dev_workspace_id: Some("WS-DEV".into()),
+            auto_min_affected_workspaces: 2,
+            auto_min_confidence: 0.8,
+            auto_require_stage2_for_code_draft: true,
+            auto_max_drafts_per_24h: 5,
+            ..Default::default()
+        };
+        let mut warnings = Vec::new();
+        let actions = apply_auto_actions_for_run_with_window(
+            &repo,
+            &settings,
+            &mut findings,
+            true,
+            1440,
+            &mut warnings,
+        )
+        .await
+        .unwrap();
+        assert_eq!(actions.len(), 2);
+        for act in actions {
+            let draft_id = act["draft_id"].as_str().unwrap();
+            let draft = repo.get_draft(draft_id).await.unwrap();
+            assert!(
+                !draft.raw_content.contains(secret_val),
+                "raw_content leaked secret: {}",
+                draft.raw_content
+            );
+            assert!(
+                !draft.raw_content.contains(tfo_tok),
+                "raw_content leaked tfo token: {}",
+                draft.raw_content
+            );
+            assert!(!draft.title.unwrap_or_default().contains(secret_val));
+            assert!(
+                !draft
+                    .organized_summary
+                    .unwrap_or_default()
+                    .contains(tfo_tok)
+            );
+        }
+    }
+
+    #[test]
+    fn rcy_f218_f04_all_workspaces_unbound_authoritative_filters_all_stale_guard_events() {
+        use taskflow_proto::GuardSkipReason;
+
+        let now = parse_rfc3339("2026-12-31T01:00:00.000Z").unwrap();
+        let from = now - ChronoDuration::hours(24);
+        let settings = SelfInspectionSettings::default();
+        let workspaces = vec![
+            SelfInspectionWorkspaceRow {
+                workspace_id: "WS-U1".into(),
+                name: "U1".into(),
+                status: "IDLE".into(),
+                assigned_node_id: None,
+                head_commit_sha: None,
+                context_manifest_json: None,
+                last_harvest_audit_json: None,
+                last_diagnostic_snapshot: None,
+                process_data_store_json: None,
+                last_error: None,
+            },
+            SelfInspectionWorkspaceRow {
+                workspace_id: "WS-U2".into(),
+                name: "U2".into(),
+                status: "IDLE".into(),
+                assigned_node_id: None,
+                head_commit_sha: None,
+                context_manifest_json: None,
+                last_harvest_audit_json: None,
+                last_diagnostic_snapshot: None,
+                process_data_store_json: None,
+                last_error: None,
+            },
+        ];
+        let mut events = Vec::new();
+        for ws in ["WS-U1", "WS-U2"] {
+            for i in 0..3 {
+                events.push(TurnTelemetryEventRecord {
+                    event_id: format!("ev-{ws}-{i}"),
+                    workspace_id: ws.into(),
+                    task_id: "TSK-1".into(),
+                    item_id: format!("ITM-{i}"),
+                    session_key: "main".into(),
+                    turn_index: i,
+                    outcome_status: "COMPLETED".into(),
+                    error_class: None,
+                    telemetry: TurnTelemetry::default(),
+                    guard_summaries: vec![TurnTelemetryGuardSummary {
+                        rule_id: "fe-csp-inline-scan".into(),
+                        rule_fingerprint: Some("old-fp".into()),
+                        status: if i == 2 {
+                            "TIMED_OUT".into()
+                        } else {
+                            "SKIPPED_NO_MATCH".into()
+                        },
+                        duration_ms: 10,
+                        missing_tool: (i == 2).then(|| "node".into()),
+                        skip_reason: (i != 2).then_some(GuardSkipReason::MarkerMismatch),
+                    }],
+                    shared_ref_aliases: vec![],
+                    recorded_at: "2026-12-30T12:00:00.000Z".into(),
+                });
+            }
+        }
+        let out = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &settings,
+            workspaces: &workspaces,
+            events: &events,
+            all_recent_events: &events,
+            review_cycles: &[],
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &[],
+            exports: &[],
+            packs: &[],
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &AnomalyWindowSnapshot::default(),
+            pack_origin_digests: &BTreeMap::new(),
+            existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &BTreeMap::new(),
+            compiled_gov_authoritative: true,
+        });
+        assert_eq!(out.metrics["filtered_inactive_guard_events"], 6);
+        assert!(
+            !out.findings.iter().any(|f| matches!(
+                f.code.as_str(),
+                "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED"
+                    | "GLOBAL_RULE_CROSS_WS_TIMEOUT_OR_MISSING_TOOL"
+                    | "PLATFORM_BUILTIN_PROFILE_MISMATCH_PATTERN"
+            )),
+            "all-unbound authoritative snapshot must filter all stale guard events: {:?}",
+            out.findings
+        );
     }
 }
