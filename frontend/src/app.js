@@ -246,6 +246,27 @@ const UPDATE_ROLLOUT_META = {
 const TERMINAL_UPDATE_JOB_STATUSES = ['SUCCEEDED', 'ROLLED_BACK', 'FAILED', 'CANCELLED'];
 const TERMINAL_UPDATE_ROLLOUT_STATUSES = ['SUCCEEDED', 'PARTIAL_FAILED', 'FAILED', 'CANCELLED'];
 
+function formatUpdateJobMeta(job) {
+  const status = String(job?.status || '').toUpperCase();
+  const base = UPDATE_JOB_META[status] || { label: job?.status || '', cls: 'bg-slate-100 text-slate-700 border-slate-200' };
+  if (String(job?.job_mode || '').toUpperCase() === 'PRESTAGE') {
+    if (status === 'DOWNLOADING') return { label: '预下载缓存中', cls: 'bg-sky-50 text-sky-700 border-sky-200' };
+    if (status === 'STAGING') return { label: '预下载至节点中', cls: 'bg-sky-50 text-sky-700 border-sky-200' };
+    if (status === 'SUCCEEDED') return { label: '预下载就绪', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' };
+    if (status === 'FAILED') return { label: '预下载失败', cls: 'bg-rose-50 text-rose-700 border-rose-200' };
+  }
+  return base;
+}
+
+function formatArtifactSourceBadge(source) {
+  const s = String(source || '').toUpperCase();
+  if (s === 'EXTERNAL_DOWNLOAD') return { label: '外部拉取', cls: 'bg-slate-100 text-slate-600 border-slate-200' };
+  if (s === 'CONTROL_CACHE_HIT') return { label: '复用控制面缓存', cls: 'bg-cyan-50 text-cyan-700 border-cyan-200' };
+  if (s === 'IN_FLIGHT_COALESCED') return { label: '合并并发下载', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' };
+  if (s === 'AGENT_PRESTAGED') return { label: '复用节点预下载', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' };
+  return null;
+}
+
 function normalizeVerStr(v) {
   return String(v || '').trim().replace(/^v/i, '');
 }
@@ -24179,11 +24200,22 @@ function renderUpdateDrawer() {
   );
 
   const liveNodeMap = new Map((state.nodes || []).map(x => [x.node_id, x]));
+  const cachedPlatformSet = new Set(Array.isArray(us.artifact_cache_stats?.cached_platforms) ? us.artifact_cache_stats.cached_platforms : []);
   const idleUpgradeable = (us.nodes || []).filter(n => {
     if (!n.update_available || !n.can_upgrade || n.active_job) return false;
     const live = liveNodeMap.get(n.node_id);
     return !(live && isNodeTunnelOffline(live));
   });
+  const prestageableNodes = (us.nodes || []).filter(n => {
+    if (!n.update_available || !n.can_prestage || n.prestaged_for_target || n.active_job) return false;
+    const live = liveNodeMap.get(n.node_id);
+    return !(live && isNodeTunnelOffline(live));
+  });
+  const cacheStats = us.artifact_cache_stats || {};
+  const cacheExtCount = Number(cacheStats.external_downloads || 0);
+  const cacheHitCount = Number(cacheStats.cache_hits || 0);
+  const cacheCoalescedCount = Number(cacheStats.coalesced_waits || 0);
+  const hasCacheTelemetry = cacheExtCount > 0 || cacheHitCount > 0 || cacheCoalescedCount > 0;
   const activeRollout = us.active_rollout && !isUpdateRolloutTerminal(us.active_rollout.status)
     ? us.active_rollout
     : null;
@@ -24267,6 +24299,9 @@ function renderUpdateDrawer() {
           <select id="upd-batch-concurrency" class="px-2 py-1 border border-slate-200 rounded-lg bg-white text-[11px]">
             ${[1, 2, 3, 5].map(c => `<option value="${c}" ${Number(state.updateBatchConcurrency) === c ? 'selected' : ''}>并发 ${c}</option>`).join('')}
           </select>
+          <button data-action="prestage-nodes" type="button" ${prestageableNodes.length > 0 && !state._updateActionInFlight?.batchPrestage ? '' : 'disabled'} class="px-3 py-1 rounded-lg font-medium ${prestageableNodes.length > 0 && !state._updateActionInFlight?.batchPrestage ? 'bg-cyan-600 text-white hover:bg-cyan-700' : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'}">
+            ${state._updateActionInFlight?.batchPrestage ? '预下载触发中...' : `预下载安装包 (${prestageableNodes.length})`}
+          </button>
           <button data-action="upgrade-idle-nodes" type="button" ${idleUpgradeable.length > 0 && !activeRollout && !state._updateActionInFlight?.batch ? '' : 'disabled'} class="px-3 py-1 rounded-lg font-medium ${idleUpgradeable.length > 0 && !activeRollout && !state._updateActionInFlight?.batch ? 'bg-emerald-600 text-white hover:bg-emerald-700' : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'}">
             ${state._updateActionInFlight?.batch ? '发布创建中...' : `批量升级可升级节点 (${idleUpgradeable.length})`}
           </button>
@@ -24274,9 +24309,10 @@ function renderUpdateDrawer() {
       </div>
       ${platformCounts.size ? `
         <div class="flex flex-wrap gap-1.5 text-[11px]">
-          ${Array.from(platformCounts.entries()).map(([plat, c]) => `<span class="px-2 py-0.5 rounded bg-slate-50 border border-slate-200 badge-mono text-slate-700">${esc(plat)}: 可升 ${c.ready}/${c.total}</span>`).join('')}
+          ${Array.from(platformCounts.entries()).map(([plat, c]) => `<span class="px-2 py-0.5 rounded bg-slate-50 border border-slate-200 badge-mono text-slate-700">${esc(plat)}: 可升 ${c.ready}/${c.total}${cachedPlatformSet.has(plat) ? ' · 已缓存' : ''}</span>`).join('')}
         </div>
       ` : ''}
+      ${hasCacheTelemetry ? `<div class="text-[11px] text-cyan-800 bg-cyan-50 border border-cyan-200 rounded-lg px-2.5 py-1">制品下载复用：外部拉取 ${cacheExtCount} · 缓存复用 ${cacheHitCount} · 并发合并 ${cacheCoalescedCount}</div>` : ''}
       ${displayRollout ? `
         <div class="p-2.5 rounded-lg border border-slate-200 bg-slate-50/70 space-y-1.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
@@ -24316,25 +24352,38 @@ function renderUpdateDrawer() {
       tunnelOff || (effectiveBlockReason && effectiveBlockReason.includes('隧道'))
     );
     const nj = n.active_job;
-    const njMeta = nj ? (UPDATE_JOB_META[nj.status] || { label: nj.status, cls: 'bg-slate-100 text-slate-700 border-slate-200' }) : null;
+    const njMeta = nj ? formatUpdateJobMeta(nj) : null;
     const njCancelBusy = Boolean(nj && state._updateActionInFlight?.[`cancel:${nj.job_id}`]);
     const lt = !nj ? n.last_terminal_job : null;
     const nodeBusy = Boolean(state._updateActionInFlight?.[`node:${n.node_id}`]);
+    const prestageBusy = Boolean(state._updateActionInFlight?.[`prestage:${n.node_id}`]);
+    const canPrestageHere = Boolean(n.update_available && !n.prestaged_for_target && n.can_prestage && !tunnelOff);
+    const upgradeLabel = nodeBusy
+      ? '下发中...'
+      : n.prestaged_for_target
+        ? '直接升级 (已预下载)'
+        : lt && ['FAILED', 'ROLLED_BACK'].includes(lt.status) && lt.job_mode !== 'PRESTAGE'
+          ? '重试升级'
+          : '单节点升级';
     const nodeRightStatusHtml = njMeta
       ? `<span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${njMeta.cls}">${esc(njMeta.label)}</span><button data-action="cancel-update-job" data-id="${esc(nj.job_id)}" type="button" ${njCancelBusy ? 'disabled' : ''} class="px-2 py-0.5 rounded border border-rose-200 bg-rose-50 text-rose-700 disabled:opacity-50 text-[10px]">${njCancelBusy ? '取消中...' : '取消'}</button>`
       : n.update_available && effectiveCanUpgrade
-        ? `<button data-action="upgrade-node" data-id="${esc(n.node_id)}" type="button" ${nodeBusy ? 'disabled' : ''} class="px-2.5 py-0.5 rounded bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 text-[11px] font-medium">${nodeBusy ? '下发中...' : lt && ['FAILED', 'ROLLED_BACK'].includes(lt.status) ? '重试升级' : '单节点升级'}</button>`
-        : n.update_available
-          ? `<span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold bg-amber-50 text-amber-800 border-amber-200">暂不可升级</span>`
-          : isSimNode
-            ? `<span class="text-[11px] text-slate-500">不支持升级</span>`
-            : isTunnelBlocked
-              ? `<span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold bg-amber-50 text-amber-800 border-amber-200">隧道未连接</span>`
-              : !n.current_version
-                ? `<span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold bg-amber-50 text-amber-800 border-amber-200">待同步版本</span>`
-                : !latest
-                  ? `<span class="text-[11px] text-slate-500">待检查更新</span>`
-                  : `<span class="text-[11px] text-slate-500">已是最新</span>`;
+        ? `<button data-action="upgrade-node" data-id="${esc(n.node_id)}" type="button" ${nodeBusy ? 'disabled' : ''} class="px-2.5 py-0.5 rounded bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 text-[11px] font-medium">${upgradeLabel}</button>`
+        : n.update_available && n.prestaged_for_target
+          ? `<span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold bg-emerald-50 text-emerald-700 border-emerald-200">已预下载（空闲后可升级）</span>`
+          : canPrestageHere
+            ? `<button data-action="prestage-node" data-id="${esc(n.node_id)}" type="button" ${prestageBusy ? 'disabled' : ''} class="px-2.5 py-0.5 rounded bg-cyan-600 text-white hover:bg-cyan-700 disabled:opacity-50 text-[11px] font-medium">${prestageBusy ? '预下载中...' : '预下载安装包'}</button>`
+            : n.update_available
+              ? `<span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold bg-amber-50 text-amber-800 border-amber-200">暂不可升级</span>`
+              : isSimNode
+                ? `<span class="text-[11px] text-slate-500">不支持升级</span>`
+                : isTunnelBlocked
+                  ? `<span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold bg-amber-50 text-amber-800 border-amber-200">隧道未连接</span>`
+                  : !n.current_version
+                    ? `<span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold bg-amber-50 text-amber-800 border-amber-200">待同步版本</span>`
+                    : !latest
+                      ? `<span class="text-[11px] text-slate-500">待检查更新</span>`
+                      : `<span class="text-[11px] text-slate-500">已是最新</span>`;
     return `
       <div class="p-2.5 rounded-lg border border-slate-200 bg-white space-y-1.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -24343,6 +24392,7 @@ function renderUpdateDrawer() {
             <span class="badge-mono text-[11px] text-slate-500">(${esc(n.node_id)})</span>
             <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] badge-mono">${esc(n.platform || 'unknown')}</span>
             <span class="px-1.5 py-0.5 rounded border text-[10px] ${n.supports_upgrade_prestage ? 'bg-cyan-50 text-cyan-700 border-cyan-200' : 'bg-slate-50 text-slate-500 border-slate-200'}">${n.supports_upgrade_prestage ? '支持后台预分发' : '直接切换'}</span>
+            ${n.prestaged_for_target && n.prestaged_version ? `<span class="px-1.5 py-0.5 rounded border text-[10px] font-medium bg-emerald-50 text-emerald-700 border-emerald-200">已预下载 v${esc(n.prestaged_version)}</span>` : n.artifact_cached_on_control && n.update_available ? `<span class="px-1.5 py-0.5 rounded border text-[10px] bg-cyan-50 text-cyan-700 border-cyan-200">控制面已缓存</span>` : ''}
             ${n.current_version ? `<span class="badge-mono text-[11px] text-slate-600">v${esc(n.current_version)}${n.update_available && latest ? ` -> v${esc(latest.version)}` : ''}</span>` : '<span class="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">待同步版本</span>'}
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
@@ -24371,8 +24421,10 @@ function renderUpdateDrawer() {
   });
 
   const jobsHtml = filteredJobs.map(j => {
-    const jm = UPDATE_JOB_META[j.status] || { label: j.status, cls: 'bg-slate-100 text-slate-700 border-slate-200' };
+    const jm = formatUpdateJobMeta(j);
+    const srcBadge = formatArtifactSourceBadge(j.artifact_source);
     const roleLabel = String(j.role || '').toLowerCase() === 'control' ? '控制面' : '节点';
+    const isPrestageJob = String(j.job_mode || '').toUpperCase() === 'PRESTAGE';
     const active = !isUpdateJobTerminal(j.status);
     const jobCancelBusy = Boolean(state._updateActionInFlight?.[`cancel:${j.job_id}`]);
     return `
@@ -24381,6 +24433,8 @@ function renderUpdateDrawer() {
           <div class="flex flex-wrap items-center gap-1.5">
             <span class="badge-mono font-bold text-slate-800">${esc(j.job_id)}</span>
             <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-semibold">${esc(roleLabel)}</span>
+            ${isPrestageJob ? `<span class="px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-700 border border-cyan-200 text-[10px] font-semibold">预下载</span>` : ''}
+            ${srcBadge ? `<span class="px-1.5 py-0.5 rounded border text-[10px] font-medium ${srcBadge.cls}">${esc(srcBadge.label)}</span>` : ''}
             <span class="badge-mono text-slate-700">${esc(j.target_id)}</span>
             ${hostingBadgeHtml(j.hosting_mode)}
             ${j.rollout_id ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 badge-mono text-[10px]">${esc(j.rollout_id)}</span>` : ''}
@@ -28504,6 +28558,32 @@ document.addEventListener('click', async e => {
       await withUpdateFlightLock(`node:${nodeId}`, async () => {
         const job = await api.triggerNodeUpdate(nodeId, payload);
         toast(`节点 ${nodeId} 升级已触发 (${job.job_id})`);
+        await refreshData();
+      });
+    } else if (action === 'prestage-node') {
+      const nodeId = btn.dataset.id;
+      if (!nodeId) return;
+      const targetVer = state.updateStatus?.latest_release?.version || '';
+      const payload = { allow_prerelease: resolveIncludePrereleases() };
+      if (targetVer) payload.target_version = targetVer;
+      await withUpdateFlightLock(`prestage:${nodeId}`, async () => {
+        const job = await api.prestageNodeUpdate(nodeId, payload);
+        toast(`节点 ${nodeId} 安装包预下载已启动 (${job.job_id})`);
+        await refreshData();
+      });
+    } else if (action === 'prestage-nodes') {
+      const targetVer = state.updateStatus?.latest_release?.version || '';
+      const payload = {
+        allow_prerelease: resolveIncludePrereleases(),
+        max_concurrency: Number(state.updateBatchConcurrency) || 3,
+      };
+      if (targetVer) payload.target_version = targetVer;
+      await withUpdateFlightLock('batchPrestage', async () => {
+        const res = await api.batchPrestageNodeUpdates(payload);
+        const trig = Array.isArray(res.triggered) ? res.triggered.length : 0;
+        const already = Array.isArray(res.already_staged) ? res.already_staged.length : 0;
+        const skipped = Array.isArray(res.skipped) ? res.skipped.length : 0;
+        toast(`已触发 ${trig} 台节点预下载（已就绪 ${already} 台，跳过 ${skipped} 台）`);
         await refreshData();
       });
     } else if (action === 'upgrade-idle-nodes') {

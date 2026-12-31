@@ -3,10 +3,11 @@ use crate::{
     messages::{
         AGENT_PROFILE_OPTIONS_LANE_PREFIX, AGENT_PROFILES_REFRESH_LANE, AgentProfilesRefreshMsg,
         AgentTriageRunMsg, ContextRefreshAuditCancelMsg, ContextRefreshAuditStartMsg,
-        ContextRefreshAuditStatusMsg, SelfInspectionAuditCancelMsg, SelfInspectionAuditStartMsg,
-        SelfInspectionAuditStatusMsg, UpgradeQuiesceMsg, WorkspaceAcpProfileOptionsMsg,
-        WorkspaceActionMsg, WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent,
-        WorkspaceGcMsg, WorkspaceGitStatusObservedMsg, WorkspaceInputMsg, WorkspacePrefetchMsg,
+        ContextRefreshAuditStatusMsg, HeartbeatTriggerMsg, SelfInspectionAuditCancelMsg,
+        SelfInspectionAuditStartMsg, SelfInspectionAuditStatusMsg, UpgradeQuiesceMsg,
+        WorkspaceAcpProfileOptionsMsg, WorkspaceActionMsg, WorkspaceActivateMsg,
+        WorkspaceExecuteItemMsg, WorkspaceFencedEvent, WorkspaceGcMsg,
+        WorkspaceGitStatusObservedMsg, WorkspaceInputMsg, WorkspacePrefetchMsg,
         WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg, WorkspaceRefreshDataRepoMsg,
         WorkspaceRunGuardsMsg, WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg,
         WorkspaceStreamSubscription, WorkspaceSyncDataRepoConfigMsg, WorkspaceSyncFilesMsg,
@@ -78,17 +79,18 @@ use taskflow_proto::{
     normalize_and_validate_dir_path, normalize_and_validate_work_dir,
     normalize_and_validate_workspace_file_path, normalize_version_str,
     topics::{
-        AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_REFRESH, AGENT_WORKSPACE_ACP_PROFILE_OPTIONS,
-        AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED,
-        AGENT_WORKSPACE_GC, AGENT_WORKSPACE_ITEM_EXECUTE, AGENT_WORKSPACE_PREFETCH,
-        AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACE_RUN_GUARDS, AGENT_WORKSPACE_SYNC_RESOURCES,
-        AGENT_WORKSPACE_SYNC_SHARED_CONTEXT, AGENT_WORKSPACES_SNAPSHOT,
+        AGENT_HEARTBEAT_TRIGGER, AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_REFRESH,
+        AGENT_WORKSPACE_ACP_PROFILE_OPTIONS, AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE,
+        AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_GC, AGENT_WORKSPACE_ITEM_EXECUTE,
+        AGENT_WORKSPACE_PREFETCH, AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACE_RUN_GUARDS,
+        AGENT_WORKSPACE_SYNC_RESOURCES, AGENT_WORKSPACE_SYNC_SHARED_CONTEXT,
+        AGENT_WORKSPACES_SNAPSHOT,
     },
     validate_workspace_id_segment,
 };
 use taskflow_updater::{
-    DownloadOptions, RestartTrigger, build_direct_streaming_http_client,
-    download_and_verify_with_progress, is_valid_sha256_hex,
+    DownloadOptions, RestartTrigger, build_direct_streaming_http_client_with_headers,
+    is_valid_sha256_hex, predownload_and_stage_binary, prune_obsolete_staged_binaries,
     prune_old_entries_keep_latest_protected, stage_and_swap_binary, verify_cached_file_fast,
 };
 use tokio::{io::AsyncReadExt, net::TcpSocket};
@@ -411,6 +413,14 @@ impl Module for AgentRpcModule {
         let local_addr = listener.local_addr().map_err(io_err)?;
         let local_health_url = format!("http://{local_addr}/healthz");
         let state_dir = PathBuf::from(&self.config.update_state_dir);
+        let state_dir_prune = state_dir.clone();
+        drop(tokio::task::spawn_blocking(move || {
+            prune_obsolete_staged_binaries(
+                &state_dir_prune,
+                "taskflow-agent",
+                env!("CARGO_PKG_VERSION"),
+            );
+        }));
         let has_pending_verify = state_dir.join("pending-verify.json").exists();
         let write_health_url_file =
             self.config.update_state_dir != default_update_state_dir() || has_pending_verify;
@@ -777,7 +787,10 @@ fn build_agent_tunnel_router(rpc_state: AgentRpcState) -> Router {
         .route("/agent/v1/preflight/tools", post(post_preflight_tools))
         .route("/agent/v1/profiles/refresh", post(post_refresh_profiles))
         .route("/agent/v1/upgrade/stage", post(post_upgrade_stage))
-        .route("/agent/v1/upgrade/stage/{job_id}", get(get_upgrade_stage))
+        .route(
+            "/agent/v1/upgrade/stage/{job_id}",
+            get(get_upgrade_stage).delete(delete_upgrade_stage),
+        )
         .route("/agent/v1/upgrade", post(post_upgrade))
         .with_state(rpc_state)
 }
@@ -1472,35 +1485,35 @@ fn staged_binary_path(
     state_dir: &std::path::Path,
     target_version: &str,
 ) -> Result<PathBuf, TaskFlowError> {
-    let clean = normalize_version_str(target_version);
-    if clean.is_empty()
-        || clean.len() > 64
-        || clean == "."
-        || clean == ".."
-        || clean.contains("..")
-        || !clean
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
-    {
-        return Err(TaskFlowError::InvalidRequest(format!(
-            "invalid target_version segment: {target_version}"
-        )));
-    }
-    let staged_name = if cfg!(windows) {
-        format!("taskflow-agent-{clean}.exe.staged")
-    } else {
-        format!("taskflow-agent-{clean}.staged")
-    };
-    Ok(state_dir.join("staging").join(staged_name))
+    taskflow_updater::staged_binary_path(state_dir, "taskflow-agent", target_version)
+        .map_err(TaskFlowError::InvalidRequest)
 }
 
-fn build_agent_package_client() -> Result<reqwest::Client, TaskFlowError> {
-    build_direct_streaming_http_client(
+fn build_agent_package_client(cluster_token: &str) -> Result<reqwest::Client, TaskFlowError> {
+    let mut headers = HeaderMap::new();
+    let tok = cluster_token.trim();
+    if !tok.is_empty()
+        && let Ok(val) = reqwest::header::HeaderValue::from_str(tok)
+    {
+        headers.insert("X-TaskFlow-Cluster-Token", val);
+    }
+    build_direct_streaming_http_client_with_headers(
         concat!("TaskFlow-Agent/", env!("CARGO_PKG_VERSION")),
         Duration::from_secs(15),
         Duration::from_secs(45),
+        headers,
     )
     .map_err(TaskFlowError::UpdateFailed)
+}
+
+fn trigger_staged_artifact_heartbeat(external: &ExternalEventHub) {
+    let _ = external.publish(
+        AGENT_HEARTBEAT_TRIGGER,
+        Destination::Component(ComponentRef::module("heartbeat-reporter")),
+        HeartbeatTriggerMsg,
+        MessageOptions::default(),
+        PublishPolicy::DropNewest,
+    );
 }
 
 async fn check_staged_binary_valid(
@@ -1525,18 +1538,21 @@ async fn check_staged_binary_valid(
 async fn download_and_finalize_stage<F>(
     http: &reqwest::Client,
     package_url: &str,
-    staged_path: &std::path::Path,
+    state_dir: &std::path::Path,
+    target_version: &str,
     expected_sha256: &str,
     expected_size: Option<u64>,
     on_progress: F,
-) -> Result<u64, TaskFlowError>
+) -> Result<(u64, bool), TaskFlowError>
 where
     F: FnMut(u64, u64) + Send,
 {
-    let size = download_and_verify_with_progress(
+    let (_staged_path, size, already_staged) = predownload_and_stage_binary(
         http,
         package_url,
-        staged_path,
+        state_dir,
+        "taskflow-agent",
+        target_version,
         expected_sha256,
         expected_size,
         DownloadOptions::default(),
@@ -1544,20 +1560,7 @@ where
     )
     .await
     .map_err(|e| TaskFlowError::UpdateFailed(format!("download/verify agent package: {e}")))?;
-
-    let staged_clone = staged_path.to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || {
-        if let Some(parent) = staged_clone.parent() {
-            prune_old_entries_keep_latest_protected(
-                parent,
-                2,
-                Some("taskflow-agent-"),
-                &[staged_clone.as_path()],
-            );
-        }
-    })
-    .await;
-    Ok(size)
+    Ok((size, already_staged))
 }
 
 async fn post_upgrade_stage(
@@ -1636,10 +1639,12 @@ async fn post_upgrade_stage(
         };
         let resp = rt.to_response(true);
         *st = Some(rt);
+        drop(st);
+        trigger_staged_artifact_heartbeat(&s.external);
         return Ok((StatusCode::OK, Json(resp)));
     }
 
-    let http = build_agent_package_client()?;
+    let http = build_agent_package_client(&s.cluster_token)?;
     let job_id_bg = req.job_id.clone();
     let expected_sha = req.sha256.clone();
     let job_cancel = s.shutdown_cancel.child_token();
@@ -1671,6 +1676,9 @@ async fn post_upgrade_stage(
     let stage_state_bg = s.stage_state.clone();
     let stage_io_lock = s.stage_io_lock.clone();
     let pkg_url_bg = req.package_url;
+    let state_dir_bg = s.update_state_dir.clone();
+    let target_ver_bg = req.target_version.clone();
+    let external_bg = s.external.clone();
     let expected_size = (req.expected_size_bytes > 0).then_some(req.expected_size_bytes);
     tokio::spawn(async move {
         let mut panic_guard = StagePanicGuard {
@@ -1705,7 +1713,8 @@ async fn post_upgrade_stage(
             dl = download_and_finalize_stage(
                 &http,
                 &pkg_url_bg,
-                &staged_path,
+                &state_dir_bg,
+                &target_ver_bg,
                 &expected_sha,
                 expected_size,
                 move |done, total| {
@@ -1728,28 +1737,58 @@ async fn post_upgrade_stage(
         };
         drop(io_guard);
 
-        let mut guard = stage_state_bg.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cur) = guard.as_mut()
-            && cur.job_id == job_id_bg
+        let mut notify_hb = false;
         {
-            match res {
-                Ok(written) => {
-                    cur.status = AgentUpgradeStageStatus::Staged;
-                    cur.downloaded_bytes = written;
-                    cur.total_bytes = written;
-                    cur.already_staged = false;
-                    cur.message = "binary pre-staged and verified".to_string();
-                }
-                Err(err) => {
-                    cur.status = AgentUpgradeStageStatus::Failed;
-                    cur.message = err.to_string();
+            let mut guard = stage_state_bg.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cur) = guard.as_mut()
+                && cur.job_id == job_id_bg
+            {
+                match res {
+                    Ok((written, already_staged)) => {
+                        cur.status = AgentUpgradeStageStatus::Staged;
+                        cur.downloaded_bytes = written;
+                        cur.total_bytes = written;
+                        cur.already_staged = already_staged;
+                        cur.message = "binary pre-staged and verified".to_string();
+                        notify_hb = true;
+                    }
+                    Err(err) => {
+                        cur.status = AgentUpgradeStageStatus::Failed;
+                        cur.message = err.to_string();
+                    }
                 }
             }
+        }
+        if notify_hb {
+            trigger_staged_artifact_heartbeat(&external_bg);
         }
         panic_guard.armed = false;
     });
 
     Ok((StatusCode::ACCEPTED, Json(initial_resp)))
+}
+
+async fn delete_upgrade_stage(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(job_id): AxumPath<String>,
+) -> Result<Json<Value>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let mut cancelled = false;
+    let mut st = s.stage_state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cur) = st.as_mut()
+        && cur.job_id == job_id
+        && cur.status == AgentUpgradeStageStatus::Downloading
+    {
+        cur.cancel_token.cancel();
+        cur.status = AgentUpgradeStageStatus::Failed;
+        cur.message = "pre-stage cancelled".to_string();
+        cancelled = true;
+    }
+    Ok(Json(serde_json::json!({
+        "cancelled": cancelled,
+        "job_id": job_id,
+    })))
 }
 
 async fn get_upgrade_stage(
@@ -1784,6 +1823,7 @@ async fn post_upgrade(
                 hosting_mode: s.hosting_mode,
                 message: "agent already running target version".to_string(),
                 already_at_target: true,
+                reused_prestaged: false,
             }),
         ));
     }
@@ -1884,15 +1924,16 @@ async fn post_upgrade(
     }
 
     let _stage_io_guard = s.stage_io_lock.lock().await;
-    if check_staged_binary_valid(staged_path.clone(), req.sha256.clone())
+    let reused_prestaged = check_staged_binary_valid(staged_path.clone(), req.sha256.clone())
         .await?
-        .is_none()
-    {
-        let http = build_agent_package_client()?;
-        download_and_finalize_stage(
+        .is_some();
+    if !reused_prestaged {
+        let http = build_agent_package_client(&s.cluster_token)?;
+        let _ = download_and_finalize_stage(
             &http,
             &req.package_url,
-            &staged_path,
+            &s.update_state_dir,
+            &req.target_version,
             &req.sha256,
             (req.expected_size_bytes > 0).then_some(req.expected_size_bytes),
             |_, _| {},
@@ -1976,6 +2017,7 @@ async fn post_upgrade(
             hosting_mode: s.hosting_mode,
             message: "upgrade staged; restarting agent".to_string(),
             already_at_target: false,
+            reused_prestaged,
         }),
     ))
 }
@@ -3984,6 +4026,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(retry_stage_resp.status(), reqwest::StatusCode::OK);
+
+        // 7. DELETE /agent/v1/upgrade/stage/{job_id} cancels an active Downloading job cleanly.
+        let cancel_tok = tokio_util::sync::CancellationToken::new();
+        {
+            let mut st = state.stage_state.lock().unwrap();
+            *st = Some(super::StageJobRuntime {
+                job_id: "UPD-DEL-CANCEL".into(),
+                sha256: pkg_sha.clone(),
+                status: AgentUpgradeStageStatus::Downloading,
+                downloaded_bytes: 10,
+                total_bytes: pkg_len as u64,
+                already_staged: false,
+                already_running_target: false,
+                message: "downloading".into(),
+                cancel_token: cancel_tok.clone(),
+            });
+        }
+        let del_resp = client
+            .delete(format!(
+                "http://{tunnel_addr}/agent/v1/upgrade/stage/UPD-DEL-CANCEL"
+            ))
+            .header("X-TaskFlow-Cluster-Token", "tok-v211")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+        let del_json: serde_json::Value = del_resp.json().await.unwrap();
+        assert_eq!(del_json["cancelled"], true);
+        assert!(cancel_tok.is_cancelled());
 
         tunnel_srv.abort();
         health_srv.abort();

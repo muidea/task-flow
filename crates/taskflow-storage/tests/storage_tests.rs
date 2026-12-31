@@ -19188,6 +19188,80 @@ async fn v211_update_jobs_rollouts_and_reconcile() {
 }
 
 #[tokio::test]
+async fn update_job_mode_prestage_and_artifact_source_roundtrip_and_frees_active_slot() {
+    use taskflow_proto::{ArtifactDownloadSource, UpdateJobMode};
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.create_update_job(&UpdateJob {
+        job_id: "UPD-PRE-1".into(),
+        role: UpdateRole::Agent,
+        target_id: "node-pre".into(),
+        from_version: "0.1.0".into(),
+        to_version: "0.2.0".into(),
+        platform: "linux-x86_64".into(),
+        hosting_mode: HostingMode::Systemd,
+        status: UpdateJobStatus::Downloading,
+        package_sha256: sha256_hex('a'),
+        started_at: "2026-12-31T00:00:00Z".into(),
+        updated_at: Some("2026-12-31T00:00:00Z".into()),
+        job_mode: UpdateJobMode::Prestage,
+        artifact_source: Some(ArtifactDownloadSource::ExternalDownload),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let fetched = repo.get_update_job("UPD-PRE-1").await.unwrap();
+    assert_eq!(fetched.job_mode, UpdateJobMode::Prestage);
+    assert_eq!(
+        fetched.artifact_source,
+        Some(ArtifactDownloadSource::ExternalDownload)
+    );
+
+    repo.update_job_artifact_source("UPD-PRE-1", ArtifactDownloadSource::InFlightCoalesced)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_update_job("UPD-PRE-1")
+            .await
+            .unwrap()
+            .artifact_source,
+        Some(ArtifactDownloadSource::InFlightCoalesced)
+    );
+
+    // Completing prestage as SUCCEEDED frees idx_update_jobs_single_active for a subsequent upgrade.
+    assert!(
+        repo.update_job_status_checked("UPD-PRE-1", UpdateJobStatus::Succeeded, None, None, true)
+            .await
+            .unwrap()
+    );
+    repo.create_update_job(&UpdateJob {
+        job_id: "UPD-UPG-1".into(),
+        role: UpdateRole::Agent,
+        target_id: "node-pre".into(),
+        from_version: "0.1.0".into(),
+        to_version: "0.2.0".into(),
+        platform: "linux-x86_64".into(),
+        hosting_mode: HostingMode::Systemd,
+        status: UpdateJobStatus::Applying,
+        package_sha256: sha256_hex('a'),
+        started_at: "2026-12-31T00:01:00Z".into(),
+        updated_at: Some("2026-12-31T00:01:00Z".into()),
+        job_mode: UpdateJobMode::Upgrade,
+        artifact_source: Some(ArtifactDownloadSource::AgentPrestaged),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let upg = repo.get_update_job("UPD-UPG-1").await.unwrap();
+    assert_eq!(upg.job_mode, UpdateJobMode::Upgrade);
+    assert_eq!(
+        upg.artifact_source,
+        Some(ArtifactDownloadSource::AgentPrestaged)
+    );
+}
+
+#[tokio::test]
 async fn migration_0025_deduplicates_preexisting_active_update_jobs() {
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     use std::str::FromStr;

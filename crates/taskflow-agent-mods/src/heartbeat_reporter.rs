@@ -49,6 +49,12 @@ pub struct HeartbeatReporterConfig {
     pub hosting_mode: Option<String>,
     #[serde(default)]
     pub cluster_token: String,
+    #[serde(default = "default_update_state_dir")]
+    pub update_state_dir: String,
+}
+
+fn default_update_state_dir() -> String {
+    "./data/update-state".to_string()
 }
 
 fn default_node_id() -> String {
@@ -94,6 +100,7 @@ impl Default for HeartbeatReporterConfig {
             workspace_root: default_workspace_root(),
             hosting_mode: None,
             cluster_token: String::new(),
+            update_state_dir: default_update_state_dir(),
         }
     }
 }
@@ -403,6 +410,27 @@ fn apply_agent_profiles_snapshot(
     }
 }
 
+async fn collect_staged_artifacts_for_host_info(
+    update_state_dir: &str,
+) -> Vec<taskflow_proto::StagedArtifactSummary> {
+    let dir = PathBuf::from(update_state_dir);
+    tokio::task::spawn_blocking(move || {
+        taskflow_updater::scan_verified_staged_binaries(&dir, "taskflow-agent")
+            .into_iter()
+            .filter(|item| {
+                taskflow_updater::is_newer_version(env!("CARGO_PKG_VERSION"), &item.version)
+            })
+            .map(|item| taskflow_proto::StagedArtifactSummary {
+                version: item.version,
+                sha256: item.sha256,
+                size_bytes: item.size_bytes,
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
 async fn register_self(
     http: &reqwest::Client,
     hub: &EventHub,
@@ -448,6 +476,8 @@ async fn register_self(
         );
     }
     apply_agent_profiles_snapshot(&mut host_info, snapshot);
+    host_info.staged_artifacts =
+        collect_staged_artifacts_for_host_info(&cfg.update_state_dir).await;
 
     let url = format!(
         "{}/internal/v1/nodes",
@@ -576,6 +606,8 @@ async fn send_heartbeat_once(
         );
     }
     apply_agent_profiles_snapshot(&mut host_info, snapshot);
+    host_info.staged_artifacts =
+        collect_staged_artifacts_for_host_info(&cfg.update_state_dir).await;
 
     let report_seq = seq.fetch_add(1, Ordering::SeqCst) + 1;
     let payload = NodeHeartbeatRequest {
@@ -819,5 +851,35 @@ mod tests {
         assert!(stalled.is_none(), "timed-out snapshot must return None");
 
         let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn collect_staged_artifacts_reports_only_verified_newer_versions() {
+        let dir = std::env::temp_dir().join(format!("tf-hb-staged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let payload = b"agent-binary-payload";
+        let sha = taskflow_updater::sha256_bytes(payload);
+        let p_old = taskflow_updater::staged_binary_path(&dir, "taskflow-agent", "0.0.1").unwrap();
+        let p_cur =
+            taskflow_updater::staged_binary_path(&dir, "taskflow-agent", env!("CARGO_PKG_VERSION"))
+                .unwrap();
+        let p_new = taskflow_updater::staged_binary_path(&dir, "taskflow-agent", "99.0.0").unwrap();
+        let p_bad = taskflow_updater::staged_binary_path(&dir, "taskflow-agent", "99.1.0").unwrap();
+        std::fs::create_dir_all(p_new.parent().unwrap()).unwrap();
+        for p in [&p_old, &p_cur, &p_new] {
+            std::fs::write(p, payload).unwrap();
+            taskflow_updater::write_sha256_sidecar(p, payload.len() as u64, &sha);
+        }
+        std::fs::write(&p_bad, b"unverified-no-sidecar").unwrap();
+
+        let reported = collect_staged_artifacts_for_host_info(dir.to_str().unwrap()).await;
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].version, "99.0.0");
+        assert_eq!(reported[0].sha256, sha);
+        assert_eq!(reported[0].size_bytes, payload.len() as u64);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

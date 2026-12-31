@@ -3226,6 +3226,8 @@ pub struct HostInfo {
     pub supports_idle_inplace_upgrade: bool,
     #[serde(default)]
     pub supports_upgrade_prestage: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_artifacts: Vec<crate::StagedArtifactSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

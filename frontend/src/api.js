@@ -379,8 +379,22 @@ export class TaskFlowApiClient {
     });
   }
 
+  prestageNodeUpdate(nodeId, payload = {}) {
+    return this._request(`/updates/nodes/${encodeURIComponent(nodeId)}/prestage`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
   triggerBatchNodeUpdate(payload = {}) {
     return this._request('/updates/nodes/batch-apply', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  batchPrestageNodeUpdates(payload = {}) {
+    return this._request('/updates/nodes/batch-prestage', {
       method: 'POST',
       body: JSON.stringify(payload),
     });

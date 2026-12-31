@@ -1485,8 +1485,16 @@ fn build_router(state: HttpState) -> Router {
             post(post_apply_node_update),
         )
         .route(
+            "/api/v1/updates/nodes/{node_id}/prestage",
+            post(post_prestage_node_update),
+        )
+        .route(
             "/api/v1/updates/nodes/batch-apply",
             post(post_batch_apply_nodes),
+        )
+        .route(
+            "/api/v1/updates/nodes/batch-prestage",
+            post(post_batch_prestage_nodes),
         )
         .route("/api/v1/updates/jobs", get(get_update_jobs))
         .route(
@@ -1916,6 +1924,22 @@ async fn post_apply_node_update(
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
+async fn post_prestage_node_update(
+    State(s): State<HttpState>,
+    Path(node_id): Path<String>,
+    headers: HeaderMap,
+    req_opt: Option<Json<taskflow_proto::PrestageNodeUpdateRequest>>,
+) -> Result<(StatusCode, Json<UpdateJob>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let base_url = resolve_control_base_url(&headers, &s.local_health_url);
+    let req = req_opt.map(|j| j.0).unwrap_or_default();
+    let job = s
+        .update_coord
+        .prestage_node_update_with_handle(&s.repo_handle, &node_id, req, &base_url)
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
 async fn post_batch_apply_nodes(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -1927,6 +1951,21 @@ async fn post_batch_apply_nodes(
     Ok(Json(
         s.update_coord
             .batch_apply_node_updates(&s.repo_handle, req, &base_url)
+            .await?,
+    ))
+}
+
+async fn post_batch_prestage_nodes(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    req_opt: Option<Json<taskflow_proto::BatchPrestageNodesRequest>>,
+) -> Result<Json<taskflow_proto::BatchPrestageNodesResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let base_url = resolve_control_base_url(&headers, &s.local_health_url);
+    let req = req_opt.map(|j| j.0).unwrap_or_default();
+    Ok(Json(
+        s.update_coord
+            .batch_prestage_nodes(&s.repo_handle, req, &base_url)
             .await?,
     ))
 }

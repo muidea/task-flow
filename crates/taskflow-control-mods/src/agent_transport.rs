@@ -531,6 +531,25 @@ impl AgentTransport {
         )
         .await
     }
+
+    pub async fn delete(
+        &self,
+        node_id: &str,
+        path: &str,
+        timeout: Option<Duration>,
+    ) -> Result<AgentHttpResponse, AgentTransportError> {
+        self.send_request(
+            node_id,
+            reqwest::Method::DELETE,
+            path,
+            &[],
+            &[],
+            Bytes::new(),
+            timeout,
+            false,
+        )
+        .await
+    }
 }
 
 fn build_path_and_query(path: &str, query: &[(&str, &str)]) -> String {

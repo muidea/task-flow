@@ -31,10 +31,12 @@ use taskflow_control_mods::{
 };
 use taskflow_proto::{
     AgentUpgradeRequest, AgentUpgradeResponse, AgentUpgradeStageRequest, AgentUpgradeStageResponse,
-    AgentUpgradeStageStatus, ArtifactEntry, BatchNodeUpdateResponse, CancelUpdateJobResponse,
-    HostInfo, HostingMode, NodeAdminStatus, NodeConnectionMode, NodeHealthStatus,
-    NodeHeartbeatRequest, PlatformArtifacts, ReleaseManifest, UpdateJob, UpdateJobStatus,
-    UpdateRollout, UpdateRolloutStatus, WorkerNodeView,
+    AgentUpgradeStageStatus, ArtifactDownloadSource, ArtifactEntry, BatchNodeUpdateResponse,
+    BatchPrestageNodesResponse, CancelUpdateJobResponse, CreateWorkspaceRequest, GitRepoSource,
+    HostInfo, HostingMode, MigrateWorkspaceRequest, MigrationMode, MigrationPhase, NodeAdminStatus,
+    NodeConnectionMode, NodeHealthStatus, NodeHeartbeatRequest, PlatformArtifacts, ReleaseManifest,
+    StagedArtifactSummary, UpdateJob, UpdateJobMode, UpdateJobStatus, UpdateRollout,
+    UpdateRolloutStatus, UpdateStatusResponse, WorkerNodeView, WorkspaceStatus,
 };
 use taskflow_storage::StorageFactory;
 use tempfile::TempDir;
@@ -125,6 +127,7 @@ struct MockGithubState {
     win_agent_sha: String,
     linux_hits: Arc<AtomicUsize>,
     win_hits: Arc<AtomicUsize>,
+    dl_delay_ms: Arc<AtomicUsize>,
     min_compat_control: Arc<AsyncMutex<String>>,
 }
 
@@ -146,6 +149,7 @@ async fn spawn_mock_github() -> (MockGithubState, tokio::task::JoinHandle<()>) {
         win_agent_sha,
         linux_hits: Arc::new(AtomicUsize::new(0)),
         win_hits: Arc::new(AtomicUsize::new(0)),
+        dl_delay_ms: Arc::new(AtomicUsize::new(0)),
         min_compat_control: Arc::new(AsyncMutex::new("0.1.0".to_string())),
     };
 
@@ -210,11 +214,19 @@ async fn spawn_mock_github() -> (MockGithubState, tokio::task::JoinHandle<()>) {
 
     async fn dl_linux(State(s): State<MockGithubState>) -> (StatusCode, Bytes) {
         s.linux_hits.fetch_add(1, Ordering::SeqCst);
+        let delay = s.dl_delay_ms.load(Ordering::Acquire);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+        }
         (StatusCode::OK, s.linux_agent_bytes.clone())
     }
 
     async fn dl_win(State(s): State<MockGithubState>) -> (StatusCode, Bytes) {
         s.win_hits.fetch_add(1, Ordering::SeqCst);
+        let delay = s.dl_delay_ms.load(Ordering::Acquire);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+        }
         (StatusCode::OK, s.win_agent_bytes.clone())
     }
 
@@ -378,6 +390,9 @@ struct MockAgentState {
     behavior: Arc<AsyncMutex<MockUpgradeBehavior>>,
     stage_called: Arc<AtomicUsize>,
     upgrade_called: Arc<AtomicUsize>,
+    package_downloads: Arc<AtomicUsize>,
+    download_pkg_on_stage: Arc<AtomicBool>,
+    staged_artifacts: Arc<AsyncMutex<Vec<StagedArtifactSummary>>>,
     staged_jobs: Arc<AsyncMutex<HashMap<String, AgentUpgradeStageResponse>>>,
     prestage_fail: Arc<AtomicBool>,
 }
@@ -458,6 +473,9 @@ async fn spawn_mock_tunnel_agent(
         behavior: Arc::new(AsyncMutex::new(initial_behavior)),
         stage_called: Arc::new(AtomicUsize::new(0)),
         upgrade_called: Arc::new(AtomicUsize::new(0)),
+        package_downloads: Arc::new(AtomicUsize::new(0)),
+        download_pkg_on_stage: Arc::new(AtomicBool::new(false)),
+        staged_artifacts: Arc::new(AsyncMutex::new(Vec::new())),
         staged_jobs: Arc::new(AsyncMutex::new(HashMap::new())),
         prestage_fail: Arc::new(AtomicBool::new(false)),
     };
@@ -482,19 +500,93 @@ async fn spawn_mock_tunnel_agent(
             );
         }
         s.stage_called.fetch_add(1, Ordering::SeqCst);
-        let status = if s.prestage_fail.load(Ordering::Acquire) {
-            AgentUpgradeStageStatus::Failed
-        } else {
-            AgentUpgradeStageStatus::Downloading
-        };
+        if s.prestage_fail.load(Ordering::Acquire) {
+            return (
+                StatusCode::ACCEPTED,
+                Json(AgentUpgradeStageResponse {
+                    accepted: true,
+                    job_id: req.job_id,
+                    status: AgentUpgradeStageStatus::Failed,
+                    downloaded_bytes: 0,
+                    total_bytes: req.expected_size_bytes,
+                    already_staged: false,
+                    already_running_target: false,
+                    message: "simulated prestage failure".into(),
+                }),
+            );
+        }
+        let mut actual_bytes = req.expected_size_bytes;
+        let mut already_staged = false;
+        if s.download_pkg_on_stage.load(Ordering::Acquire) {
+            let existing = s
+                .staged_artifacts
+                .lock()
+                .await
+                .iter()
+                .find(|a| {
+                    a.version == req.target_version && a.sha256.eq_ignore_ascii_case(&req.sha256)
+                })
+                .cloned();
+            if let Some(ex) = existing {
+                already_staged = true;
+                actual_bytes = ex.size_bytes;
+            } else {
+                let c = no_proxy_client();
+                let resp = c.get(&req.package_url).send().await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body = resp.bytes().await.unwrap();
+                assert_eq!(sha256_hex(&body), req.sha256.to_ascii_lowercase());
+                s.package_downloads.fetch_add(1, Ordering::SeqCst);
+                actual_bytes = body.len() as u64;
+                let summary = StagedArtifactSummary {
+                    version: req.target_version.clone(),
+                    sha256: req.sha256.to_ascii_lowercase(),
+                    size_bytes: actual_bytes,
+                };
+                {
+                    let mut st_arts = s.staged_artifacts.lock().await;
+                    st_arts.retain(|a| a.version != req.target_version);
+                    st_arts.push(summary.clone());
+                }
+                let staged_snapshot = s.staged_artifacts.lock().await.clone();
+                let _ = c
+                    .post(format!(
+                        "{}/internal/v1/nodes/{}/heartbeat",
+                        s.control_url, s.node_id
+                    ))
+                    .json(&NodeHeartbeatRequest {
+                        report_seq: 50,
+                        cpu_usage_pct: 5.0,
+                        mem_usage_pct: 10.0,
+                        disk_total_mb: 50_000,
+                        disk_used_mb: 1_000,
+                        hosted_workspaces: vec![],
+                        host_info: Some(HostInfo {
+                            hostname: format!("host-{}", s.node_id),
+                            os_name: s.os_family.clone(),
+                            os_family: s.os_family.clone(),
+                            arch: s.arch.clone(),
+                            agent_version: "0.1.0".to_string(),
+                            hosting_mode: "systemd".to_string(),
+                            supports_idle_inplace_upgrade: true,
+                            supports_upgrade_prestage: s.supports_prestage,
+                            staged_artifacts: staged_snapshot,
+                            ..Default::default()
+                        }),
+                        activating_workspace_ids: None,
+                    })
+                    .send()
+                    .await;
+            }
+        }
         let mut guard = s.staged_jobs.lock().await;
         let done_resp = AgentUpgradeStageResponse {
             accepted: true,
             job_id: req.job_id.clone(),
             status: AgentUpgradeStageStatus::Staged,
-            downloaded_bytes: req.expected_size_bytes,
-            total_bytes: req.expected_size_bytes,
-            already_staged: false,
+            downloaded_bytes: actual_bytes,
+            total_bytes: actual_bytes,
+            already_staged,
             already_running_target: false,
             message: "mock pre-staged".into(),
         };
@@ -504,10 +596,10 @@ async fn spawn_mock_tunnel_agent(
             Json(AgentUpgradeStageResponse {
                 accepted: true,
                 job_id: req.job_id,
-                status,
+                status: AgentUpgradeStageStatus::Downloading,
                 downloaded_bytes: 0,
-                total_bytes: req.expected_size_bytes,
-                already_staged: false,
+                total_bytes: actual_bytes,
+                already_staged,
                 already_running_target: false,
                 message: "mock pre-staging".into(),
             }),
@@ -576,11 +668,23 @@ async fn spawn_mock_tunnel_agent(
                         hosting_mode: HostingMode::Systemd,
                         message: "holding restarting for test".into(),
                         already_at_target: false,
+                        reused_prestaged: false,
                     })
                     .unwrap(),
                 ),
             ),
             MockUpgradeBehavior::DelayedSucceed => {
+                let reused_prestaged = s.staged_artifacts.lock().await.iter().any(|a| {
+                    a.version == req.target_version && a.sha256.eq_ignore_ascii_case(&req.sha256)
+                });
+                if !reused_prestaged && s.download_pkg_on_stage.load(Ordering::Acquire) {
+                    let c = no_proxy_client();
+                    let resp = c.get(&req.package_url).send().await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let body = resp.bytes().await.unwrap();
+                    assert_eq!(sha256_hex(&body), req.sha256.to_ascii_lowercase());
+                    s.package_downloads.fetch_add(1, Ordering::SeqCst);
+                }
                 let s_bg = s.clone();
                 let target_ver = req.target_version.clone();
                 tokio::spawn(async move {
@@ -623,6 +727,7 @@ async fn spawn_mock_tunnel_agent(
                             hosting_mode: HostingMode::Systemd,
                             message: "restarting into new version".into(),
                             already_at_target: false,
+                            reused_prestaged,
                         })
                         .unwrap(),
                     ),
@@ -1284,6 +1389,430 @@ async fn canary_prestage_failure_circuit_breaks_peers_and_unified_failed_from_ro
         c.cancel();
     }
     let _ = join_all([t1, t2]).await;
+    gh_task.abort();
+    ctrl.shutdown_checked(ShutdownOptions::default())
+        .await
+        .unwrap();
+}
+
+async fn bind_active_workspace(db_url: &str, ws_id: &str, name: &str, node_id: &str) {
+    let repo = taskflow_storage::TaskFlowRepo::connect(db_url)
+        .await
+        .unwrap();
+    let req: CreateWorkspaceRequest = serde_json::from_value(json!({
+        "workspace_id": ws_id,
+        "name": name,
+        "common_goal": "keep node busy",
+        "git_source": GitRepoSource::BuiltinManaged {
+            base_ref: "main".into(),
+        },
+    }))
+    .unwrap();
+    let (ws, _) = repo.create_workspace(req, None).await.unwrap();
+    let order = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some(node_id.into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "v211 e2e bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    repo.atomic_handover_epoch(
+        &ws.workspace_id,
+        &order.order_id,
+        Some(node_id),
+        WorkspaceStatus::Active,
+    )
+    .await
+    .unwrap();
+    repo.update_migration_phase(
+        &order.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    repo.close().await;
+}
+
+#[tokio::test]
+async fn busy_node_prestage_then_instant_upgrade_when_idle_reuses_staged_artifact() {
+    let tmp = TempDir::new().unwrap();
+    let (gh, gh_task) = spawn_mock_github().await;
+    let (ctrl, ctrl_url) = start_v211_control(tmp.path(), &gh.base_url).await;
+    let client = no_proxy_client();
+    let db_url = format!("sqlite://{}", toml_path(&tmp.path().join("control.db")));
+
+    assert_eq!(
+        client
+            .post(format!("{ctrl_url}/api/v1/updates/check"))
+            .json(&json!({"prerelease": true}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let (m_busy, c1, t1) = spawn_mock_tunnel_agent(
+        &ctrl_url,
+        "node-busy",
+        "linux",
+        "x86_64",
+        "0.1.0",
+        true,
+        MockUpgradeBehavior::DelayedSucceed,
+    )
+    .await;
+    m_busy.download_pkg_on_stage.store(true, Ordering::Release);
+
+    // Insert an ACTIVE workspace assigned to node-busy so busy_workspace_count > 0.
+    let ws_id = "WS-BUSY-PRESTAGE";
+    bind_active_workspace(&db_url, ws_id, "Busy Prestage WS", "node-busy").await;
+
+    let status_before: UpdateStatusResponse = client
+        .get(format!("{ctrl_url}/api/v1/updates/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nb_before = status_before
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "node-busy")
+        .unwrap();
+    assert!(!nb_before.can_upgrade);
+    assert!(nb_before.can_prestage);
+    assert!(!nb_before.prestaged_for_target);
+    assert!(nb_before.busy_task_count >= 1);
+
+    // Direct /apply must fail 409 ERR_NODE_BUSY with ZERO external download.
+    let apply_busy = client
+        .post(format!("{ctrl_url}/api/v1/updates/nodes/node-busy/apply"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(apply_busy.status(), StatusCode::CONFLICT);
+    assert_eq!(gh.linux_hits.load(Ordering::SeqCst), 0);
+
+    // Trigger busy-node prestage -> 202 Accepted (job_mode=Prestage), wait for SUCCEEDED.
+    let pre_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/updates/nodes/node-busy/prestage"
+        ))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pre_resp.status(), StatusCode::ACCEPTED);
+    let pre_job: UpdateJob = pre_resp.json().await.unwrap();
+    assert_eq!(pre_job.job_mode, UpdateJobMode::Prestage);
+
+    let mut settled_pre: Option<UpdateJob> = None;
+    for _ in 0..80 {
+        let jobs: Vec<UpdateJob> = client
+            .get(format!("{ctrl_url}/api/v1/updates/jobs"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(j) = jobs.into_iter().find(|j| j.job_id == pre_job.job_id)
+            && j.status.is_terminal()
+        {
+            settled_pre = Some(j);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let settled_pre = settled_pre.expect("prestage job did not terminate");
+    assert_eq!(settled_pre.status, UpdateJobStatus::Succeeded);
+    assert_eq!(settled_pre.job_mode, UpdateJobMode::Prestage);
+    assert_eq!(gh.linux_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(m_busy.stage_called.load(Ordering::SeqCst), 1);
+    assert_eq!(m_busy.upgrade_called.load(Ordering::SeqCst), 0);
+    assert_eq!(m_busy.package_downloads.load(Ordering::SeqCst), 1);
+
+    // Node must remain ONLINE (never entered DRAINING).
+    let status_staged: UpdateStatusResponse = client
+        .get(format!("{ctrl_url}/api/v1/updates/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nb_staged = status_staged
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "node-busy")
+        .unwrap();
+    assert_eq!(nb_staged.admin_status, "ONLINE");
+    assert!(nb_staged.prestaged_for_target);
+    assert_eq!(nb_staged.prestaged_version.as_deref(), Some("99.0.0"));
+    assert!(nb_staged.artifact_cached_on_control);
+    assert!(!nb_staged.can_upgrade);
+    assert!(!nb_staged.can_prestage);
+
+    // Transition workspace to PAUSED -> node becomes idle & ready for instant upgrade.
+    {
+        let repo = taskflow_storage::TaskFlowRepo::connect(&db_url)
+            .await
+            .unwrap();
+        repo.set_workspace_status(ws_id, WorkspaceStatus::Paused, None)
+            .await
+            .unwrap();
+        repo.close().await;
+    }
+
+    let status_idle: UpdateStatusResponse = client
+        .get(format!("{ctrl_url}/api/v1/updates/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nb_idle = status_idle
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "node-busy")
+        .unwrap();
+    assert!(nb_idle.can_upgrade);
+    assert!(nb_idle.prestaged_for_target);
+
+    // Trigger /apply -> instant reuse with ZERO extra GitHub download and ZERO extra Agent download!
+    let upg_resp = client
+        .post(format!("{ctrl_url}/api/v1/updates/nodes/node-busy/apply"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upg_resp.status(), StatusCode::ACCEPTED);
+    let upg_job: UpdateJob = upg_resp.json().await.unwrap();
+
+    let mut settled_upg: Option<UpdateJob> = None;
+    for _ in 0..80 {
+        let jobs: Vec<UpdateJob> = client
+            .get(format!("{ctrl_url}/api/v1/updates/jobs"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(j) = jobs.into_iter().find(|j| j.job_id == upg_job.job_id)
+            && j.status.is_terminal()
+        {
+            settled_upg = Some(j);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let settled_upg = settled_upg.expect("upgrade job did not terminate");
+    assert_eq!(settled_upg.status, UpdateJobStatus::Succeeded);
+    assert_eq!(
+        settled_upg.artifact_source,
+        Some(ArtifactDownloadSource::AgentPrestaged)
+    );
+    assert_eq!(gh.linux_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(m_busy.package_downloads.load(Ordering::SeqCst), 1);
+
+    c1.cancel();
+    let _ = t1.await;
+    gh_task.abort();
+    ctrl.shutdown_checked(ShutdownOptions::default())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn multi_node_concurrent_prestage_and_apply_coalesce_external_download_with_version_consistency()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (gh, gh_task) = spawn_mock_github().await;
+    gh.dl_delay_ms.store(180, Ordering::Release);
+    let (ctrl, ctrl_url) = start_v211_control(tmp.path(), &gh.base_url).await;
+    let client = no_proxy_client();
+    let db_url = format!("sqlite://{}", toml_path(&tmp.path().join("control.db")));
+
+    assert_eq!(
+        client
+            .post(format!("{ctrl_url}/api/v1/updates/check"))
+            .json(&json!({"prerelease": true}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let (m_l1, c1, t1) = spawn_mock_tunnel_agent(
+        &ctrl_url,
+        "lin-1",
+        "linux",
+        "x86_64",
+        "0.1.0",
+        true,
+        MockUpgradeBehavior::DelayedSucceed,
+    )
+    .await;
+    let (m_l2, c2, t2) = spawn_mock_tunnel_agent(
+        &ctrl_url,
+        "lin-2",
+        "linux",
+        "x86_64",
+        "0.1.0",
+        true,
+        MockUpgradeBehavior::DelayedSucceed,
+    )
+    .await;
+    let (m_l3, c3, t3) = spawn_mock_tunnel_agent(
+        &ctrl_url,
+        "lin-3",
+        "linux",
+        "x86_64",
+        "0.1.0",
+        true,
+        MockUpgradeBehavior::DelayedSucceed,
+    )
+    .await;
+    let (m_w1, c4, t4) = spawn_mock_tunnel_agent(
+        &ctrl_url,
+        "win-1",
+        "windows",
+        "x86_64",
+        "0.1.0",
+        true,
+        MockUpgradeBehavior::DelayedSucceed,
+    )
+    .await;
+    for m in [&m_l1, &m_l2, &m_l3, &m_w1] {
+        m.download_pkg_on_stage.store(true, Ordering::Release);
+    }
+
+    // Mark lin-1, lin-2, win-1 as busy with active workspaces; lin-3 remains idle.
+    for (ws_id, nid) in [("WS-L1", "lin-1"), ("WS-L2", "lin-2"), ("WS-W1", "win-1")] {
+        bind_active_workspace(&db_url, ws_id, &format!("Busy {nid}"), nid).await;
+    }
+
+    let bp_resp = client
+        .post(format!("{ctrl_url}/api/v1/updates/nodes/batch-prestage"))
+        .json(&json!({
+            "node_ids": ["lin-1", "lin-2", "lin-3", "win-1"],
+            "max_concurrency": 4
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bp_resp.status(), StatusCode::OK);
+    let bp: BatchPrestageNodesResponse = bp_resp.json().await.unwrap();
+    assert_eq!(bp.triggered.len(), 4);
+    assert!(bp.already_staged.is_empty());
+    assert!(bp.skipped.is_empty());
+
+    let job_ids: Vec<String> = bp.triggered.iter().map(|j| j.job_id.clone()).collect();
+    for _ in 0..120 {
+        let jobs: Vec<UpdateJob> = client
+            .get(format!("{ctrl_url}/api/v1/updates/jobs"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let all_done = job_ids.iter().all(|id| {
+            jobs.iter()
+                .any(|j| &j.job_id == id && j.status == UpdateJobStatus::Succeeded)
+        });
+        if all_done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    assert_eq!(gh.linux_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(gh.win_hits.load(Ordering::SeqCst), 1);
+
+    let status: UpdateStatusResponse = client
+        .get(format!("{ctrl_url}/api/v1/updates/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status.artifact_cache_stats.external_downloads, 2);
+    assert!(
+        status.artifact_cache_stats.coalesced_waits + status.artifact_cache_stats.cache_hits >= 2,
+        "expected reuse telemetry >= 2, got {:?}",
+        status.artifact_cache_stats
+    );
+    assert!(
+        status
+            .artifact_cache_stats
+            .cached_platforms
+            .contains(&"linux-x86_64".to_string())
+    );
+    assert!(
+        status
+            .artifact_cache_stats
+            .cached_platforms
+            .contains(&"windows-x86_64".to_string())
+    );
+
+    // Second batch-prestage detects all 4 nodes already staged -> zero new triggers, zero downloads.
+    let bp2_resp = client
+        .post(format!("{ctrl_url}/api/v1/updates/nodes/batch-prestage"))
+        .json(&json!({
+            "node_ids": ["lin-1", "lin-2", "lin-3", "win-1"],
+            "max_concurrency": 4
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bp2_resp.status(), StatusCode::OK);
+    let bp2: BatchPrestageNodesResponse = bp2_resp.json().await.unwrap();
+    assert!(bp2.triggered.is_empty());
+    assert_eq!(bp2.already_staged.len(), 4);
+    assert_eq!(gh.linux_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(gh.win_hits.load(Ordering::SeqCst), 1);
+
+    // Corrupt cached Linux artifact on disk -> internal package endpoint detects mismatch & re-downloads verified bytes.
+    gh.dl_delay_ms.store(0, Ordering::Release);
+    let cached_lin_path = tmp
+        .path()
+        .join("updates/cache/99.0.0/linux-x86_64/taskflow-agent-linux-x86_64");
+    assert!(cached_lin_path.is_file());
+    std::fs::write(&cached_lin_path, b"CORRUPTED-LINUX-PAYLOAD").unwrap();
+    let pkg_resp = client
+        .get(format!(
+            "{ctrl_url}/internal/v1/updates/packages/99.0.0/linux-x86_64/agent"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pkg_resp.status(), StatusCode::OK);
+    let pkg_bytes = pkg_resp.bytes().await.unwrap();
+    assert_eq!(pkg_bytes, gh.linux_agent_bytes);
+    assert_eq!(gh.linux_hits.load(Ordering::SeqCst), 2);
+
+    for c in [c1, c2, c3, c4] {
+        c.cancel();
+    }
+    let _ = join_all([t1, t2, t3, t4]).await;
     gh_task.abort();
     ctrl.shutdown_checked(ShutdownOptions::default())
         .await

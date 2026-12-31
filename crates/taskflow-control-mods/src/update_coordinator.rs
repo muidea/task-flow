@@ -17,22 +17,24 @@ use std::{
 };
 use taskflow_proto::{
     AgentUpgradeRequest, AgentUpgradeResponse, AgentUpgradeStageRequest, AgentUpgradeStageResponse,
-    AgentUpgradeStageStatus, ApiErrorBody, ArtifactEntry, BatchNodeUpdateRequest,
-    BatchNodeUpdateResponse, CancelUpdateJobResponse, HostingMode, NodeAdminStatus,
-    NodeHealthStatus, NodeUpdateOverview, PatchNodeRequest, PlatformArtifacts, ReleaseManifest,
-    RolloutStrategy, SkippedNodeUpdate, TaskFlowError, TaskFlowResult, TriggerControlUpdateRequest,
-    TriggerNodeUpdateRequest, UpdateJob, UpdateJobStatus, UpdateRole, UpdateRollout,
-    UpdateRolloutStatus, UpdateStatusResponse, WorkerNodeView, WorkspaceStatus, compare_semver_str,
+    AgentUpgradeStageStatus, ApiErrorBody, ArtifactCacheStats, ArtifactDownloadSource,
+    ArtifactEntry, BatchNodeUpdateRequest, BatchNodeUpdateResponse, BatchPrestageNodesRequest,
+    BatchPrestageNodesResponse, CancelUpdateJobResponse, HostingMode, NodeAdminStatus,
+    NodeHealthStatus, NodeUpdateOverview, PatchNodeRequest, PlatformArtifacts,
+    PrestageNodeUpdateRequest, ReleaseManifest, RolloutStrategy, SkippedNodeUpdate, TaskFlowError,
+    TaskFlowResult, TriggerControlUpdateRequest, TriggerNodeUpdateRequest, UpdateJob,
+    UpdateJobMode, UpdateJobStatus, UpdateRole, UpdateRollout, UpdateRolloutStatus,
+    UpdateStatusResponse, WorkerNodeView, WorkspaceStatus, compare_semver_str,
     normalize_version_str,
 };
 use taskflow_storage::{BusyWorkspaceSummary, TaskFlowRepo};
 use taskflow_updater::{
-    DownloadOptions, MAX_UPDATE_BINARY_BYTES, RestartTrigger, build_external_http_client_async,
-    build_streaming_http_client_async, compare_semver, current_platform,
-    download_and_verify_with_progress, is_newer_version, is_valid_sha256_hex,
+    ArtifactCacheKey, DownloadOptions, MAX_UPDATE_BINARY_BYTES, RestartTrigger,
+    SingleflightArtifactCache, build_external_http_client_async, build_streaming_http_client_async,
+    compare_semver, current_platform, is_newer_version, is_valid_sha256_hex,
     proxy::{is_local_or_private_host, normalize_http_proxy_url},
     prune_old_entries_keep_latest_protected, sha256_file, stage_and_swap_binary,
-    verify_cached_file_fast, write_sha256_sidecar,
+    verify_cached_file_fast,
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 use tokio::task::JoinHandle;
@@ -491,7 +493,8 @@ pub struct UpdateCoordinator {
     pub restart_trigger: Arc<RestartTrigger>,
     tunnel_hub: Arc<OnceLock<ServiceHandle<AgentTunnelHub>>>,
     target_locks: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
-    artifact_locks: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    manifest_fetch_locks: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    artifact_cache: SingleflightArtifactCache,
     rollout_create_lock: Arc<AsyncMutex<()>>,
     rollout_cancels: Arc<std::sync::Mutex<HashMap<String, RolloutCancelState>>>,
     job_cancels: Arc<AsyncMutex<HashMap<String, CancellationToken>>>,
@@ -527,7 +530,8 @@ impl UpdateCoordinator {
             restart_trigger,
             tunnel_hub: Arc::new(OnceLock::new()),
             target_locks: Arc::new(AsyncMutex::new(HashMap::new())),
-            artifact_locks: Arc::new(AsyncMutex::new(HashMap::new())),
+            manifest_fetch_locks: Arc::new(AsyncMutex::new(HashMap::new())),
+            artifact_cache: SingleflightArtifactCache::new(),
             rollout_create_lock: Arc::new(AsyncMutex::new(())),
             rollout_cancels: Arc::new(std::sync::Mutex::new(HashMap::new())),
             job_cancels: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -544,6 +548,7 @@ impl UpdateCoordinator {
 
     pub async fn begin_shutdown(&self) {
         self.shutdown_cancel.cancel();
+        self.artifact_cache.cancel_all();
         let rollouts: Vec<RolloutCancelState> = {
             let guard = self
                 .rollout_cancels
@@ -640,19 +645,19 @@ impl UpdateCoordinator {
         Self::acquire_lock_in_map(&self.target_locks, &key).await
     }
 
-    async fn acquire_artifact_lock(
+    async fn acquire_manifest_lock(
         &self,
-        version: &str,
-        platform: &str,
-        role: UpdateRole,
+        target_version: Option<&str>,
+        allow_prerelease: bool,
     ) -> OwnedMutexGuard<()> {
         let key = format!(
-            "{}/{}/{}",
-            normalize_version_str(version),
-            platform,
-            role.as_str()
+            "{}:{}",
+            target_version
+                .map(normalize_version_str)
+                .unwrap_or("__latest__"),
+            allow_prerelease
         );
-        Self::acquire_lock_in_map(&self.artifact_locks, &key).await
+        Self::acquire_lock_in_map(&self.manifest_fetch_locks, &key).await
     }
 
     async fn ext_http_for(&self, target_url: &str) -> TaskFlowResult<reqwest::Client> {
@@ -661,18 +666,6 @@ impl UpdateCoordinator {
             target_url.to_string(),
             concat!("TaskFlow-Control/", env!("CARGO_PKG_VERSION")),
             Duration::from_secs(30),
-        )
-        .await
-        .map_err(TaskFlowError::UpdateFailed)
-    }
-
-    async fn ext_streaming_http_for(&self, target_url: &str) -> TaskFlowResult<reqwest::Client> {
-        build_streaming_http_client_async(
-            self.config.update_http_proxy.clone(),
-            target_url.to_string(),
-            concat!("TaskFlow-Control/", env!("CARGO_PKG_VERSION")),
-            Duration::from_secs(15),
-            Duration::from_secs(45),
         )
         .await
         .map_err(TaskFlowError::UpdateFailed)
@@ -1222,6 +1215,53 @@ impl UpdateCoordinator {
             None
         };
 
+        let mut cached_platforms = Vec::new();
+        let mut cached_platforms_set = HashSet::new();
+        if let Some(ref rel) = latest_release {
+            let mut candidates = Vec::new();
+            for (plat, pa) in &rel.artifacts {
+                if let Some(entry) = pa.agent.as_ref().filter(|a| is_valid_artifact_entry(a))
+                    && let Ok((norm_entry, dest)) =
+                        self.extract_artifact_dest(rel, plat, UpdateRole::Agent)
+                {
+                    candidates.push((plat.clone(), dest, norm_entry.sha256, entry.size_bytes));
+                }
+            }
+            if !candidates.is_empty() {
+                let found = tokio::task::spawn_blocking(move || {
+                    let mut ok_plats = Vec::new();
+                    for (plat, dest, sha, exp_sz) in candidates {
+                        if !dest.is_file() {
+                            continue;
+                        }
+                        if exp_sz > 0
+                            && std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) != exp_sz
+                        {
+                            continue;
+                        }
+                        if verify_cached_file_fast(&dest, &sha).unwrap_or(false) {
+                            ok_plats.push(plat);
+                        }
+                    }
+                    ok_plats.sort();
+                    ok_plats
+                })
+                .await
+                .unwrap_or_default();
+                for p in &found {
+                    cached_platforms_set.insert(p.clone());
+                }
+                cached_platforms = found;
+            }
+        }
+        let cache_snap = self.artifact_cache.snapshot();
+        let artifact_cache_stats = ArtifactCacheStats {
+            external_downloads: cache_snap.external_downloads,
+            cache_hits: cache_snap.cache_hits,
+            coalesced_waits: cache_snap.coalesced_waits,
+            cached_platforms,
+        };
+
         let transport = self.transport();
         let mut nodes = Vec::with_capacity(node_views.len());
         for view in node_views {
@@ -1251,16 +1291,53 @@ impl UpdateCoordinator {
             let manifest_has_artifacts = latest_release
                 .as_ref()
                 .is_some_and(|m| !m.artifacts.is_empty());
+            let artifact_cached_on_control =
+                artifact_entry.is_some() && cached_platforms_set.contains(&platform);
+            let matched_staged =
+                latest_release
+                    .as_ref()
+                    .zip(artifact_entry)
+                    .and_then(|(rel, entry)| {
+                        let target_norm = normalize_version_str(&rel.version);
+                        let entry_sha = entry.sha256.trim().to_ascii_lowercase();
+                        hi.staged_artifacts.iter().find(|s| {
+                            normalize_version_str(&s.version) == target_norm
+                                && s.sha256.trim().eq_ignore_ascii_case(&entry_sha)
+                        })
+                    });
+            let prestaged_for_target = matched_staged.is_some();
+            let (prestaged_version, prestaged_sha256) = match matched_staged {
+                Some(s) => (
+                    Some(normalize_version_str(&s.version).to_string()),
+                    Some(s.sha256.trim().to_ascii_lowercase()),
+                ),
+                None => hi
+                    .staged_artifacts
+                    .first()
+                    .map(|s| {
+                        (
+                            Some(normalize_version_str(&s.version).to_string()),
+                            Some(s.sha256.trim().to_ascii_lowercase()),
+                        )
+                    })
+                    .unwrap_or((None, None)),
+            };
+            let is_sim = taskflow_proto::is_sim_endpoint(&n.endpoint);
+            let tunnel_connected = if is_sim {
+                false
+            } else {
+                transport.is_tunnel_connected(&n.node_id).await
+            };
 
             let mut can_upgrade = update_available && active_job.is_none();
             let mut block_reason = None;
             if active_job.is_some() {
                 can_upgrade = false;
                 block_reason = Some("升级正在执行中".to_string());
-            } else if taskflow_proto::is_sim_endpoint(&n.endpoint) {
+            } else if is_sim {
                 can_upgrade = false;
                 block_reason = Some("模拟节点不支持在线升级".to_string());
-            } else if !transport.is_tunnel_connected(&n.node_id).await {
+            } else if !tunnel_connected {
                 can_upgrade = false;
                 block_reason = Some("反向隧道未连接，暂无法下发升级指令".to_string());
             } else if view.busy_workspace_count > 0 {
@@ -1301,6 +1378,29 @@ impl UpdateCoordinator {
                 block_reason = Some(format!("发布清单缺少或损坏 {platform} 平台 Agent 安装包"));
             }
 
+            let mut can_prestage = false;
+            let mut prestage_block_reason = None;
+            if update_available && !prestaged_for_target && active_job.is_none() {
+                if is_sim {
+                    prestage_block_reason = Some("模拟节点不支持预下载安装包".to_string());
+                } else if !tunnel_connected {
+                    prestage_block_reason = Some("反向隧道未连接，暂无法预下载安装包".to_string());
+                } else if n.health_status != NodeHealthStatus::Healthy {
+                    prestage_block_reason = Some(format!("节点健康状态为 {:?}", n.health_status));
+                } else if platform.is_empty() || current_ver.is_empty() {
+                    prestage_block_reason =
+                        Some("等待节点上报 HostInfo 平台与版本信息".to_string());
+                } else if !hi.supports_upgrade_prestage {
+                    prestage_block_reason =
+                        Some("旧版 Agent 不支持后台预下载，请空闲后直接升级".to_string());
+                } else if manifest_has_artifacts && !artifact_available {
+                    prestage_block_reason =
+                        Some(format!("发布清单缺少或损坏 {platform} 平台 Agent 安装包"));
+                } else {
+                    can_prestage = true;
+                }
+            }
+
             nodes.push(NodeUpdateOverview {
                 node_id: n.node_id.clone(),
                 name: n.name.clone(),
@@ -1323,6 +1423,12 @@ impl UpdateCoordinator {
                 artifact_size_bytes,
                 supports_upgrade_prestage: hi.supports_upgrade_prestage,
                 last_terminal_job,
+                can_prestage,
+                prestage_block_reason,
+                prestaged_version,
+                prestaged_sha256,
+                prestaged_for_target,
+                artifact_cached_on_control,
             });
         }
 
@@ -1343,6 +1449,7 @@ impl UpdateCoordinator {
             active_rollout,
             recent_rollouts,
             min_compatible_control_satisfied,
+            artifact_cache_stats,
         })
     }
 
@@ -1365,6 +1472,19 @@ impl UpdateCoordinator {
                 )?;
                 return Ok((cached, true));
             }
+            let _mf_guard = self
+                .acquire_manifest_lock(Some(clean), allow_prerelease)
+                .await;
+            if let Some(cached) = repo.borrow()?.get_release_cache(clean).await? {
+                validate_release_manifest(
+                    &cached,
+                    &self.config.github_repo,
+                    Some(clean),
+                    &self.config.github_api_base,
+                    false,
+                )?;
+                return Ok((cached, true));
+            }
             if let Ok(fetched) = self
                 .check_latest_release_ref(repo, Some(allow_prerelease))
                 .await
@@ -1375,6 +1495,21 @@ impl UpdateCoordinator {
             let by_tag = self.fetch_release_by_tag_ref(repo, clean).await?;
             return Ok((by_tag, false));
         }
+        if let Some((cached, _)) = repo
+            .borrow()?
+            .get_latest_release_cache_filtered(allow_prerelease)
+            .await?
+        {
+            validate_release_manifest(
+                &cached,
+                &self.config.github_repo,
+                None,
+                &self.config.github_api_base,
+                false,
+            )?;
+            return Ok((cached, true));
+        }
+        let _mf_guard = self.acquire_manifest_lock(None, allow_prerelease).await;
         if let Some((cached, _)) = repo
             .borrow()?
             .get_latest_release_cache_filtered(allow_prerelease)
@@ -1537,43 +1672,47 @@ impl UpdateCoordinator {
         .map_err(|e| TaskFlowError::Internal(format!("verify cache task join error: {e}")))?
     }
 
-    async fn download_entry_to_dest<F>(
+    async fn download_entry_via_singleflight<F>(
         &self,
+        version: &str,
+        platform: &str,
+        role: UpdateRole,
         entry: &ArtifactEntry,
         dest: &Path,
         mut on_progress: F,
-    ) -> TaskFlowResult<u64>
+    ) -> TaskFlowResult<(u64, ArtifactDownloadSource)>
     where
         F: FnMut(u64, u64) + Send,
     {
-        let ext_http = self.ext_streaming_http_for(&entry.url).await?;
-        let size = download_and_verify_with_progress(
-            &ext_http,
-            &entry.url,
-            dest,
-            &entry.sha256,
-            (entry.size_bytes > 0).then_some(entry.size_bytes),
-            DownloadOptions::default(),
-            &mut on_progress,
-        )
-        .await
-        .map_err(TaskFlowError::UpdateFailed)?;
-
-        let dest_clone = dest.to_path_buf();
-        let sha_clone = entry.sha256.clone();
+        let key = ArtifactCacheKey::new(version, platform, role);
+        let url_for_client = entry.url.clone();
+        let proxy_for_client = self.config.update_http_proxy.clone();
         let cache_root = PathBuf::from(&self.config.cache_dir);
-        let _ = tokio::task::spawn_blocking(move || {
-            write_sha256_sidecar(&dest_clone, size, &sha_clone);
-            // Keep parent version dir mtime fresh before pruning old cached release versions.
-            if let Some(version_dir) = dest_clone.parent().and_then(Path::parent) {
-                let _ = std::fs::write(version_dir.join(".last_used"), b"");
-                prune_old_entries_keep_latest_protected(&cache_root, 3, None, &[version_dir]);
-            } else {
-                prune_old_entries_keep_latest_protected(&cache_root, 3, None, &[]);
-            }
-        })
-        .await;
-        Ok(size)
+        let outcome = self
+            .artifact_cache
+            .get_or_download_with_progress(
+                &key,
+                &entry.url,
+                dest,
+                &entry.sha256,
+                (entry.size_bytes > 0).then_some(entry.size_bytes),
+                Some(&cache_root),
+                DownloadOptions::default(),
+                move || async move {
+                    build_streaming_http_client_async(
+                        proxy_for_client,
+                        url_for_client,
+                        concat!("TaskFlow-Control/", env!("CARGO_PKG_VERSION")),
+                        Duration::from_secs(15),
+                        Duration::from_secs(45),
+                    )
+                    .await
+                },
+                &mut on_progress,
+            )
+            .await
+            .map_err(TaskFlowError::UpdateFailed)?;
+        Ok((outcome.size_bytes, outcome.source))
     }
 
     async fn ensure_cached_artifact_for_manifest_no_repo<F>(
@@ -1582,25 +1721,22 @@ impl UpdateCoordinator {
         platform: &str,
         role: UpdateRole,
         mut on_progress: F,
-    ) -> TaskFlowResult<(PathBuf, ArtifactEntry)>
+    ) -> TaskFlowResult<(PathBuf, ArtifactEntry, ArtifactDownloadSource)>
     where
         F: FnMut(u64, u64) + Send,
     {
         let (entry, dest) = self.extract_artifact_dest(manifest, platform, role)?;
-        let _art_guard = self
-            .acquire_artifact_lock(&manifest.version, platform, role)
-            .await;
-
-        if Self::fast_check_cached_dest(dest.clone(), entry.sha256.clone())
-            .await?
-            .is_some()
-        {
-            return Ok((dest, entry));
-        }
-
-        self.download_entry_to_dest(&entry, &dest, &mut on_progress)
+        let (_sz, source) = self
+            .download_entry_via_singleflight(
+                &manifest.version,
+                platform,
+                role,
+                &entry,
+                &dest,
+                &mut on_progress,
+            )
             .await?;
-        Ok((dest, entry))
+        Ok((dest, entry, source))
     }
 
     pub async fn ensure_cached_artifact(
@@ -1611,15 +1747,17 @@ impl UpdateCoordinator {
         platform: &str,
         role: UpdateRole,
     ) -> TaskFlowResult<(ReleaseManifest, PathBuf, ArtifactEntry)> {
-        self.ensure_cached_artifact_with_progress_ref(
-            RepoRef::Direct(repo),
-            version,
-            allow_prerelease,
-            platform,
-            role,
-            |_, _| {},
-        )
-        .await
+        let (m, p, e, _) = self
+            .ensure_cached_artifact_with_source_ref(
+                RepoRef::Direct(repo),
+                version,
+                allow_prerelease,
+                platform,
+                role,
+                |_, _| {},
+            )
+            .await?;
+        Ok((m, p, e))
     }
 
     pub async fn ensure_cached_artifact_with_progress<F>(
@@ -1634,18 +1772,20 @@ impl UpdateCoordinator {
     where
         F: FnMut(u64, u64) + Send,
     {
-        self.ensure_cached_artifact_with_progress_ref(
-            RepoRef::Direct(repo),
-            version,
-            allow_prerelease,
-            platform,
-            role,
-            on_progress,
-        )
-        .await
+        let (m, p, e, _) = self
+            .ensure_cached_artifact_with_source_ref(
+                RepoRef::Direct(repo),
+                version,
+                allow_prerelease,
+                platform,
+                role,
+                on_progress,
+            )
+            .await?;
+        Ok((m, p, e))
     }
 
-    async fn ensure_cached_artifact_with_progress_ref<F>(
+    async fn ensure_cached_artifact_with_source_ref<F>(
         &self,
         repo: RepoRef<'_>,
         version: Option<&str>,
@@ -1653,7 +1793,12 @@ impl UpdateCoordinator {
         platform: &str,
         role: UpdateRole,
         mut on_progress: F,
-    ) -> TaskFlowResult<(ReleaseManifest, PathBuf, ArtifactEntry)>
+    ) -> TaskFlowResult<(
+        ReleaseManifest,
+        PathBuf,
+        ArtifactEntry,
+        ArtifactDownloadSource,
+    )>
     where
         F: FnMut(u64, u64) + Send,
     {
@@ -1661,68 +1806,72 @@ impl UpdateCoordinator {
             .resolve_manifest_with_source_ref(repo, version, allow_prerelease)
             .await?;
         let (entry, dest) = self.extract_artifact_dest(&manifest, platform, role)?;
-        let _art_guard = self
-            .acquire_artifact_lock(&manifest.version, platform, role)
-            .await;
-
-        if Self::fast_check_cached_dest(dest.clone(), entry.sha256.clone())
-            .await?
-            .is_some()
-        {
-            return Ok((manifest, dest, entry));
-        }
 
         let download_res = self
-            .download_entry_to_dest(&entry, &dest, &mut on_progress)
+            .download_entry_via_singleflight(
+                &manifest.version,
+                platform,
+                role,
+                &entry,
+                &dest,
+                &mut on_progress,
+            )
             .await;
 
-        if let Err(first_err) = download_res {
-            let msg = first_err.to_string();
-            if from_cache && is_stale_manifest_download_error(&msg) {
-                tracing::warn!(
-                    version = %manifest.version,
-                    platform = %platform,
-                    role = ?role,
-                    error = %msg,
-                    "cached release artifact mismatch; refreshing manifest from GitHub once"
-                );
-                let fresh_manifest = match self
-                    .refresh_manifest_from_github_ref(repo, version, allow_prerelease)
-                    .await
-                {
-                    Ok(m) => m,
-                    Err(refresh_err) => {
-                        tracing::warn!(
-                            version = %manifest.version,
-                            error = %refresh_err,
-                            "failed refreshing release manifest after artifact mismatch"
-                        );
-                        return Err(TaskFlowError::UpdateFailed(format!(
-                            "{msg} (manifest refresh failed: {refresh_err})"
-                        )));
+        let (_sz, source) = match download_res {
+            Ok(v) => v,
+            Err(first_err) => {
+                let msg = first_err.to_string();
+                if from_cache && is_stale_manifest_download_error(&msg) {
+                    tracing::warn!(
+                        version = %manifest.version,
+                        platform = %platform,
+                        role = ?role,
+                        error = %msg,
+                        "cached release artifact mismatch; refreshing manifest from GitHub once"
+                    );
+                    let _mf_guard = self.acquire_manifest_lock(version, allow_prerelease).await;
+                    let fresh_manifest = match self
+                        .refresh_manifest_from_github_ref(repo, version, allow_prerelease)
+                        .await
+                    {
+                        Ok(m) => m,
+                        Err(refresh_err) => {
+                            tracing::warn!(
+                                version = %manifest.version,
+                                error = %refresh_err,
+                                "failed refreshing release manifest after artifact mismatch"
+                            );
+                            return Err(TaskFlowError::UpdateFailed(format!(
+                                "{msg} (manifest refresh failed: {refresh_err})"
+                            )));
+                        }
+                    };
+                    let (fresh_entry, fresh_dest) =
+                        self.extract_artifact_dest(&fresh_manifest, platform, role)?;
+                    if fresh_entry.url == entry.url
+                        && fresh_entry.sha256.eq_ignore_ascii_case(&entry.sha256)
+                        && fresh_entry.size_bytes == entry.size_bytes
+                    {
+                        return Err(first_err);
                     }
-                };
-                let (fresh_entry, fresh_dest) =
-                    self.extract_artifact_dest(&fresh_manifest, platform, role)?;
-                if fresh_entry.url == entry.url
-                    && fresh_entry.sha256.eq_ignore_ascii_case(&entry.sha256)
-                    && fresh_entry.size_bytes == entry.size_bytes
-                {
-                    return Err(first_err);
-                }
-                if Self::fast_check_cached_dest(fresh_dest.clone(), fresh_entry.sha256.clone())
-                    .await?
-                    .is_none()
-                {
-                    self.download_entry_to_dest(&fresh_entry, &fresh_dest, &mut on_progress)
+                    let (_fresh_sz, fresh_src) = self
+                        .download_entry_via_singleflight(
+                            &fresh_manifest.version,
+                            platform,
+                            role,
+                            &fresh_entry,
+                            &fresh_dest,
+                            &mut on_progress,
+                        )
                         .await?;
+                    return Ok((fresh_manifest, fresh_dest, fresh_entry, fresh_src));
                 }
-                return Ok((fresh_manifest, fresh_dest, fresh_entry));
+                return Err(first_err);
             }
-            return Err(first_err);
-        }
+        };
 
-        Ok((manifest, dest, entry))
+        Ok((manifest, dest, entry, source))
     }
 
     async fn try_find_disk_cached_package_file_ref(
@@ -1891,10 +2040,30 @@ impl UpdateCoordinator {
 
         if version.eq_ignore_ascii_case("current") {
             let current_ver = normalize_version_str(env!("CARGO_PKG_VERSION"));
+            if let Some(manifest) = repo.borrow()?.get_release_cache(current_ver).await?
+                && let Ok((entry, _dest)) = self.extract_artifact_dest(&manifest, platform, role)
+            {
+                let key = ArtifactCacheKey::new(&manifest.version, platform, role);
+                if let Some(res) = self
+                    .artifact_cache
+                    .wait_if_in_flight_matching(&key, &entry.sha256)
+                    .await
+                {
+                    let out = res.map_err(TaskFlowError::UpdateFailed)?;
+                    return Ok(CachedPackageFile {
+                        path: out.path,
+                        filename: entry.filename,
+                        sha256: out.sha256,
+                        version: manifest.version,
+                        size_bytes: out.size_bytes,
+                    });
+                }
+            }
             if let Some(pkg) = self
                 .try_find_disk_cached_package_file_ref(repo, current_ver, platform, role)
                 .await?
             {
+                self.artifact_cache.record_direct_cache_hit();
                 return Ok(pkg);
             }
 
@@ -1906,8 +2075,8 @@ impl UpdateCoordinator {
             }
 
             if allow_github_api_lookup {
-                let (m, path, entry) = self
-                    .ensure_cached_artifact_with_progress_ref(
+                let (m, path, entry, _src) = self
+                    .ensure_cached_artifact_with_source_ref(
                         repo,
                         Some(current_ver),
                         true,
@@ -1932,7 +2101,7 @@ impl UpdateCoordinator {
             if allow_cached_manifest_download
                 && let Some(manifest) = repo.borrow()?.get_release_cache(current_ver).await?
             {
-                let (path, entry) = self
+                let (path, entry, _src) = self
                     .ensure_cached_artifact_for_manifest_no_repo(
                         &manifest,
                         platform,
@@ -1960,16 +2129,36 @@ impl UpdateCoordinator {
         }
 
         let clean = normalize_version_str(version);
+        if let Some(manifest) = repo.borrow()?.get_release_cache(clean).await?
+            && let Ok((entry, _dest)) = self.extract_artifact_dest(&manifest, platform, role)
+        {
+            let key = ArtifactCacheKey::new(&manifest.version, platform, role);
+            if let Some(res) = self
+                .artifact_cache
+                .wait_if_in_flight_matching(&key, &entry.sha256)
+                .await
+            {
+                let out = res.map_err(TaskFlowError::UpdateFailed)?;
+                return Ok(CachedPackageFile {
+                    path: out.path,
+                    filename: entry.filename,
+                    sha256: out.sha256,
+                    version: manifest.version,
+                    size_bytes: out.size_bytes,
+                });
+            }
+        }
         if let Some(pkg) = self
             .try_find_disk_cached_package_file_ref(repo, clean, platform, role)
             .await?
         {
+            self.artifact_cache.record_direct_cache_hit();
             return Ok(pkg);
         }
 
         if allow_github_api_lookup {
-            let (m, path, entry) = self
-                .ensure_cached_artifact_with_progress_ref(
+            let (m, path, entry, _src) = self
+                .ensure_cached_artifact_with_source_ref(
                     repo,
                     Some(clean),
                     true,
@@ -1994,7 +2183,7 @@ impl UpdateCoordinator {
         if allow_cached_manifest_download
             && let Some(manifest) = repo.borrow()?.get_release_cache(clean).await?
         {
-            let (path, entry) = self
+            let (path, entry, _src) = self
                 .ensure_cached_artifact_for_manifest_no_repo(&manifest, platform, role, |_, _| {})
                 .await?;
             let size_bytes = tokio::fs::metadata(&path)
@@ -2132,6 +2321,8 @@ impl UpdateCoordinator {
                 downloaded_bytes: Some(0),
                 total_bytes: (entry.size_bytes > 0).then_some(entry.size_bytes),
                 updated_at: Some(now_str),
+                job_mode: UpdateJobMode::Upgrade,
+                artifact_source: None,
             })
             .await?;
 
@@ -2141,7 +2332,7 @@ impl UpdateCoordinator {
             let prog_total = Arc::new(AtomicU64::new(entry.size_bytes));
             let dl_done_cb = prog_done.clone();
             let dl_total_cb = prog_total.clone();
-            let dl_fut = self.ensure_cached_artifact_with_progress_ref(
+            let dl_fut = self.ensure_cached_artifact_with_source_ref(
                 repo,
                 Some(&manifest.version),
                 allow_pre,
@@ -2159,7 +2350,7 @@ impl UpdateCoordinator {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_reported = 0u64;
             let mut ticks_since_write = 0u32;
-            let (cached_manifest, staged_path, fresh_entry) = loop {
+            let (cached_manifest, staged_path, fresh_entry, artifact_source) = loop {
                 tokio::select! {
                     _ = job_cancel.cancelled() => {
                         let _ = repo.borrow()?.update_job_status_checked(
@@ -2221,6 +2412,10 @@ impl UpdateCoordinator {
                     .update_job_package_sha256(&job_id, &fresh_entry.sha256)
                     .await?;
             }
+            let _ = repo
+                .borrow()?
+                .update_job_artifact_source(&job_id, artifact_source)
+                .await;
 
             let entered_applying = repo
                 .borrow()?
@@ -2590,6 +2785,12 @@ impl UpdateCoordinator {
         match rpc_res {
             Ok(resp) if resp.status().is_success() => {
                 let parsed: Option<AgentUpgradeResponse> = resp.json().await.ok();
+                if parsed.as_ref().is_some_and(|r| r.reused_prestaged) {
+                    let _ = repo
+                        .borrow()?
+                        .update_job_artifact_source(job_id, ArtifactDownloadSource::AgentPrestaged)
+                        .await;
+                }
                 if parsed.as_ref().is_some_and(|r| r.already_at_target) {
                     let marked_done = repo
                         .borrow()?
@@ -2780,6 +2981,8 @@ impl UpdateCoordinator {
                 downloaded_bytes: Some(0),
                 total_bytes: (entry.size_bytes > 0).then_some(entry.size_bytes),
                 updated_at: Some(now_str),
+                job_mode: UpdateJobMode::Upgrade,
+                artifact_source: None,
             })
             .await?;
 
@@ -2789,7 +2992,7 @@ impl UpdateCoordinator {
             let prog_total = Arc::new(AtomicU64::new(entry.size_bytes));
             let dl_done_cb = prog_done.clone();
             let dl_total_cb = prog_total.clone();
-            let cache_fut = self.ensure_cached_artifact_with_progress_ref(
+            let cache_fut = self.ensure_cached_artifact_with_source_ref(
                 repo,
                 Some(&manifest.version),
                 allow_pre,
@@ -2807,7 +3010,7 @@ impl UpdateCoordinator {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_reported = 0u64;
             let mut ticks_since_write = 0u32;
-            let (cached_manifest, _cached_path, fresh_entry) = loop {
+            let (cached_manifest, _cached_path, fresh_entry, artifact_source) = loop {
                 tokio::select! {
                     _ = job_cancel.cancelled() => {
                         let _ = repo.borrow()?.update_job_status_checked(
@@ -2869,6 +3072,21 @@ impl UpdateCoordinator {
                     .update_job_package_sha256(&job_id, &fresh_entry.sha256)
                     .await?;
             }
+            let _ = repo
+                .borrow()?
+                .update_job_artifact_source(&job_id, artifact_source)
+                .await;
+            let _ = repo
+                .borrow()?
+                .update_job_progress(
+                    &job_id,
+                    Some(UpdateJobStatus::Downloading),
+                    Some(100),
+                    Some(fresh_entry.size_bytes),
+                    (fresh_entry.size_bytes > 0).then_some(fresh_entry.size_bytes),
+                    None,
+                )
+                .await;
 
             self.dispatch_node_upgrade_switchover(
                 repo,
@@ -2886,6 +3104,693 @@ impl UpdateCoordinator {
         .await;
         self.unregister_job_cancel(&job_id).await;
         res
+    }
+
+    async fn validate_node_prestage_eligible(
+        &self,
+        view: &WorkerNodeView,
+        tunnel_connected: bool,
+    ) -> TaskFlowResult<(String, HostingMode)> {
+        let node_id = &view.node.node_id;
+        if view.node.health_status != NodeHealthStatus::Healthy {
+            return Err(TaskFlowError::NodeNotSchedulable(format!(
+                "node {node_id} health is {:?}, expected HEALTHY",
+                view.node.health_status
+            )));
+        }
+        if taskflow_proto::is_sim_endpoint(&view.node.endpoint) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "node {node_id} uses simulated endpoint and cannot pre-download updates"
+            )));
+        }
+        if !tunnel_connected {
+            return Err(TaskFlowError::NodeNotSchedulable(format!(
+                "node {node_id} reverse tunnel is offline"
+            )));
+        }
+        let hi = &view.node.host_info;
+        if hi.os_family.is_empty() || hi.arch.is_empty() || hi.agent_version.trim().is_empty() {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "node {node_id} has not reported complete HostInfo (os_family/arch/agent_version) yet"
+            )));
+        }
+        if !hi.supports_upgrade_prestage {
+            return Err(TaskFlowError::Conflict(format!(
+                "node {node_id} does not support background upgrade pre-download"
+            )));
+        }
+        let platform = format!("{}-{}", hi.os_family, hi.arch);
+        let hosting_mode = HostingMode::parse(&hi.hosting_mode).unwrap_or(HostingMode::Manual);
+        Ok((platform, hosting_mode))
+    }
+
+    fn check_node_prestage_manifest_eligibility(
+        &self,
+        view: &WorkerNodeView,
+        platform: &str,
+        manifest: &ReleaseManifest,
+    ) -> TaskFlowResult<ArtifactEntry> {
+        let hi = &view.node.host_info;
+        let agent_ver = normalize_version_str(hi.agent_version.trim());
+        if !agent_ver.is_empty() && !is_newer_version(agent_ver, &manifest.version) {
+            return Err(TaskFlowError::Conflict(format!(
+                "node {} is already at version {} (target {})",
+                view.node.node_id, hi.agent_version, manifest.version
+            )));
+        }
+        let (entry, _dest) = self.extract_artifact_dest(manifest, platform, UpdateRole::Agent)?;
+        Ok(entry)
+    }
+
+    pub async fn prestage_node_update_with_handle(
+        &self,
+        repo_handle: &ServiceHandle<TaskFlowRepo>,
+        node_id: &str,
+        req: PrestageNodeUpdateRequest,
+        control_base_url: &str,
+    ) -> TaskFlowResult<UpdateJob> {
+        if self.shutdown_cancel.is_cancelled() {
+            return Err(TaskFlowError::Conflict(
+                "control is shutting down; cannot start node pre-download".into(),
+            ));
+        }
+        let _guard = self.acquire_target_lock(UpdateRole::Agent, node_id).await;
+        let view = {
+            let lease = repo_handle
+                .acquire()
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            lease.get_node(node_id).await?
+        };
+        let tunnel_ok = self.transport().is_tunnel_connected(node_id).await;
+        let (platform, hosting_mode) = self
+            .validate_node_prestage_eligible(&view, tunnel_ok)
+            .await?;
+        {
+            let lease = repo_handle
+                .acquire()
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            if let Some(active) = lease
+                .get_active_update_job(UpdateRole::Agent, node_id)
+                .await?
+            {
+                return Err(TaskFlowError::Conflict(format!(
+                    "node {node_id} already has active update job {} ({:?})",
+                    active.job_id, active.status
+                )));
+            }
+        }
+
+        let allow_pre = self.effective_include_prereleases(req.allow_prerelease);
+        let (manifest, _from_cache) = self
+            .resolve_manifest_with_source_ref(
+                RepoRef::Handle(repo_handle),
+                req.target_version.as_deref(),
+                allow_pre,
+            )
+            .await?;
+        let entry = self.check_node_prestage_manifest_eligibility(&view, &platform, &manifest)?;
+
+        let job_id = format!(
+            "UPD-{}-{}",
+            Utc::now().format("%Y%m%d"),
+            Uuid::new_v4().simple().to_string()[..6].to_uppercase()
+        );
+        let from_version =
+            normalize_version_str(view.node.host_info.agent_version.trim()).to_string();
+        let now_str = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let created_job = {
+            let lease = repo_handle
+                .acquire()
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            lease
+                .create_update_job(&UpdateJob {
+                    job_id: job_id.clone(),
+                    role: UpdateRole::Agent,
+                    target_id: node_id.to_string(),
+                    from_version,
+                    to_version: manifest.version.clone(),
+                    platform: platform.clone(),
+                    hosting_mode,
+                    status: UpdateJobStatus::Downloading,
+                    package_sha256: entry.sha256.clone(),
+                    backup_path: None,
+                    restore_admin_status: None,
+                    error_detail: None,
+                    started_at: now_str.clone(),
+                    finished_at: None,
+                    rollout_id: None,
+                    progress_pct: Some(0),
+                    downloaded_bytes: Some(0),
+                    total_bytes: (entry.size_bytes > 0).then_some(entry.size_bytes),
+                    updated_at: Some(now_str),
+                    job_mode: UpdateJobMode::Prestage,
+                    artifact_source: None,
+                })
+                .await?
+        };
+        let job_cancel = self.register_job_cancel(&job_id).await;
+
+        let coord = self.clone();
+        let rh = repo_handle.clone();
+        let nid = node_id.to_string();
+        let jid = job_id.clone();
+        let base_url = control_base_url.to_string();
+        let join = tokio::spawn(async move {
+            coord
+                .run_standalone_prestage_job(
+                    rh, nid, jid, platform, manifest, entry, allow_pre, base_url, job_cancel,
+                )
+                .await;
+        });
+        {
+            let mut guard = self.bg_tasks.lock().await;
+            guard.retain(|h| !h.is_finished());
+            guard.push(join);
+        }
+        Ok(created_job)
+    }
+
+    pub async fn batch_prestage_nodes(
+        &self,
+        repo_handle: &ServiceHandle<TaskFlowRepo>,
+        req: BatchPrestageNodesRequest,
+        control_base_url: &str,
+    ) -> TaskFlowResult<BatchPrestageNodesResponse> {
+        if self.shutdown_cancel.is_cancelled() {
+            return Err(TaskFlowError::Conflict(
+                "control is shutting down; cannot start batch pre-download".into(),
+            ));
+        }
+        let allow_pre = self.effective_include_prereleases(req.allow_prerelease);
+        let (manifest, _from_cache) = self
+            .resolve_manifest_with_source_ref(
+                RepoRef::Handle(repo_handle),
+                req.target_version.as_deref(),
+                allow_pre,
+            )
+            .await?;
+
+        let (all_nodes, active_jobs) = {
+            let lease = repo_handle
+                .acquire()
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            (
+                lease.list_nodes().await?,
+                lease.list_active_update_jobs().await?,
+            )
+        };
+        let node_map: HashMap<String, WorkerNodeView> = all_nodes
+            .into_iter()
+            .map(|v| (v.node.node_id.clone(), v))
+            .collect();
+        let active_agent_targets: HashSet<String> = active_jobs
+            .into_iter()
+            .filter(|j| j.role == UpdateRole::Agent)
+            .map(|j| j.target_id)
+            .collect();
+
+        let requested_ids: Vec<String> = if req.node_ids.is_empty() {
+            let mut keys: Vec<String> = node_map.keys().cloned().collect();
+            keys.sort();
+            keys
+        } else {
+            let mut seen = HashSet::new();
+            req.node_ids
+                .into_iter()
+                .filter(|id| seen.insert(id.clone()))
+                .collect()
+        };
+
+        let target_norm = normalize_version_str(&manifest.version);
+        let transport = self.transport();
+        let mut triggered = Vec::new();
+        let mut already_staged = Vec::new();
+        let mut skipped = Vec::new();
+        let mut plans = Vec::new();
+
+        for node_id in requested_ids {
+            let Some(view) = node_map.get(&node_id) else {
+                skipped.push(SkippedNodeUpdate {
+                    node_id,
+                    reason: "node not found".to_string(),
+                });
+                continue;
+            };
+            if active_agent_targets.contains(&node_id) {
+                skipped.push(SkippedNodeUpdate {
+                    node_id,
+                    reason: "node already has an active update job".to_string(),
+                });
+                continue;
+            }
+            let tunnel_ok = transport.is_tunnel_connected(&node_id).await;
+            let (platform, hosting_mode) =
+                match self.validate_node_prestage_eligible(view, tunnel_ok).await {
+                    Ok(v) => v,
+                    Err(err) => {
+                        skipped.push(SkippedNodeUpdate {
+                            node_id,
+                            reason: err.to_string(),
+                        });
+                        continue;
+                    }
+                };
+            let entry =
+                match self.check_node_prestage_manifest_eligibility(view, &platform, &manifest) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        skipped.push(SkippedNodeUpdate {
+                            node_id,
+                            reason: err.to_string(),
+                        });
+                        continue;
+                    }
+                };
+            let already_has_target = view.node.host_info.staged_artifacts.iter().any(|s| {
+                normalize_version_str(&s.version) == target_norm
+                    && s.sha256.trim().eq_ignore_ascii_case(&entry.sha256)
+            });
+            if already_has_target {
+                already_staged.push(node_id);
+                continue;
+            }
+
+            let job_id = format!(
+                "UPD-{}-{}",
+                Utc::now().format("%Y%m%d"),
+                Uuid::new_v4().simple().to_string()[..6].to_uppercase()
+            );
+            let from_version =
+                normalize_version_str(view.node.host_info.agent_version.trim()).to_string();
+            let now_str = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let job = UpdateJob {
+                job_id: job_id.clone(),
+                role: UpdateRole::Agent,
+                target_id: node_id.clone(),
+                from_version,
+                to_version: manifest.version.clone(),
+                platform: platform.clone(),
+                hosting_mode,
+                status: UpdateJobStatus::Downloading,
+                package_sha256: entry.sha256.clone(),
+                backup_path: None,
+                restore_admin_status: None,
+                error_detail: None,
+                started_at: now_str.clone(),
+                finished_at: None,
+                rollout_id: None,
+                progress_pct: Some(0),
+                downloaded_bytes: Some(0),
+                total_bytes: (entry.size_bytes > 0).then_some(entry.size_bytes),
+                updated_at: Some(now_str),
+                job_mode: UpdateJobMode::Prestage,
+                artifact_source: None,
+            };
+            let create_res = {
+                let lease = repo_handle
+                    .acquire()
+                    .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+                lease.create_update_job(&job).await
+            };
+            match create_res {
+                Ok(saved) => {
+                    let cancel = self.register_job_cancel(&job_id).await;
+                    triggered.push(saved);
+                    plans.push((node_id, job_id, platform, entry, cancel));
+                }
+                Err(err) => {
+                    skipped.push(SkippedNodeUpdate {
+                        node_id,
+                        reason: err.to_string(),
+                    });
+                }
+            }
+        }
+
+        if !plans.is_empty() {
+            let sem = Arc::new(Semaphore::new(
+                req.max_concurrency.unwrap_or(4).clamp(1, 8) as usize
+            ));
+            let coord = self.clone();
+            let rh = repo_handle.clone();
+            let mf = manifest;
+            let base_url = control_base_url.to_string();
+            let join = tokio::spawn(async move {
+                join_all(plans.into_iter().map(
+                    |(node_id, job_id, platform, entry, job_cancel)| {
+                        let coord = coord.clone();
+                        let rh = rh.clone();
+                        let mf = mf.clone();
+                        let base_url = base_url.clone();
+                        let sem = sem.clone();
+                        async move {
+                            let permit = tokio::select! {
+                                _ = job_cancel.cancelled() => None,
+                                p = sem.acquire_owned() => p.ok(),
+                            };
+                            let Some(_permit) = permit else {
+                                let _ =
+                                    repo_cancel_job(&rh, &job_id, "node pre-download cancelled")
+                                        .await;
+                                coord.unregister_job_cancel(&job_id).await;
+                                return;
+                            };
+                            coord
+                                .run_standalone_prestage_job(
+                                    rh, node_id, job_id, platform, mf, entry, allow_pre, base_url,
+                                    job_cancel,
+                                )
+                                .await;
+                        }
+                    },
+                ))
+                .await;
+            });
+            let mut guard = self.bg_tasks.lock().await;
+            guard.retain(|h| !h.is_finished());
+            guard.push(join);
+        }
+
+        Ok(BatchPrestageNodesResponse {
+            triggered,
+            already_staged,
+            skipped,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_standalone_prestage_job(
+        &self,
+        repo_handle: ServiceHandle<TaskFlowRepo>,
+        node_id: String,
+        job_id: String,
+        platform: String,
+        manifest: ReleaseManifest,
+        entry: ArtifactEntry,
+        allow_pre: bool,
+        control_base_url: String,
+        job_cancel: CancellationToken,
+    ) {
+        let _finish = async {
+            let prog_done = Arc::new(AtomicU64::new(0));
+            let prog_total = Arc::new(AtomicU64::new(entry.size_bytes));
+            let done_cb = prog_done.clone();
+            let total_cb = prog_total.clone();
+            let dl_fut = self.ensure_cached_artifact_with_source_ref(
+                RepoRef::Handle(&repo_handle),
+                Some(&manifest.version),
+                allow_pre,
+                &platform,
+                UpdateRole::Agent,
+                move |done, total| {
+                    done_cb.store(done, AtomicOrdering::Relaxed);
+                    if total > 0 {
+                        total_cb.store(total, AtomicOrdering::Relaxed);
+                    }
+                },
+            );
+            tokio::pin!(dl_fut);
+            let mut ticker = tokio::time::interval(Duration::from_millis(500));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_done = 0u64;
+            let mut ticks = 0u32;
+            let (cached_manifest, _cached_path, fresh_entry, artifact_source) = loop {
+                tokio::select! {
+                    _ = job_cancel.cancelled() => {
+                        let _ = repo_cancel_job(&repo_handle, &job_id, "node pre-download cancelled").await;
+                        return;
+                    }
+                    r = &mut dl_fut => match r {
+                        Ok(v) => break v,
+                        Err(err) => {
+                            let msg = err.to_string();
+                            let _ = repo_finish_job(&repo_handle, &job_id, UpdateJobStatus::Failed, Some(&msg)).await;
+                            return;
+                        }
+                    },
+                    _ = ticker.tick() => {
+                        ticks += 1;
+                        let done = prog_done.load(AtomicOrdering::Relaxed);
+                        let total = prog_total.load(AtomicOrdering::Relaxed);
+                        if done > last_done || ticks >= 6 {
+                            last_done = done;
+                            ticks = 0;
+                            let pct = compute_progress_pct(done, total);
+                            if !repo_update_progress(
+                                &repo_handle,
+                                &job_id,
+                                Some(UpdateJobStatus::Downloading),
+                                pct,
+                                Some(done),
+                                (total > 0).then_some(total),
+                                None,
+                            )
+                            .await
+                            .unwrap_or(false)
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            };
+
+            if !fresh_entry.sha256.eq_ignore_ascii_case(&entry.sha256) {
+                let _ = repo_update_job_sha256(&repo_handle, &job_id, &fresh_entry.sha256).await;
+            }
+            let _ = repo_update_job_source(&repo_handle, &job_id, artifact_source).await;
+            let _ = repo_update_progress(
+                &repo_handle,
+                &job_id,
+                Some(UpdateJobStatus::Staging),
+                Some(0),
+                Some(0),
+                (fresh_entry.size_bytes > 0).then_some(fresh_entry.size_bytes),
+                None,
+            )
+            .await;
+
+            match self
+                .execute_agent_prestage_strict(
+                    &repo_handle,
+                    &node_id,
+                    &job_id,
+                    &platform,
+                    &cached_manifest,
+                    &fresh_entry,
+                    &control_base_url,
+                    &job_cancel,
+                )
+                .await
+            {
+                Ok(PrestageStrictOutcome::Staged {
+                    downloaded_bytes,
+                    total_bytes,
+                    already_staged,
+                }) => {
+                    if already_staged && artifact_source != ArtifactDownloadSource::ExternalDownload
+                    {
+                        let _ = repo_update_job_source(
+                            &repo_handle,
+                            &job_id,
+                            ArtifactDownloadSource::AgentPrestaged,
+                        )
+                        .await;
+                    }
+                    let final_total = if total_bytes > 0 {
+                        total_bytes
+                    } else {
+                        fresh_entry.size_bytes
+                    };
+                    let _ = repo_update_progress(
+                        &repo_handle,
+                        &job_id,
+                        Some(UpdateJobStatus::Succeeded),
+                        Some(100),
+                        Some(downloaded_bytes),
+                        (final_total > 0).then_some(final_total),
+                        None,
+                    )
+                    .await;
+                }
+                Ok(PrestageStrictOutcome::AlreadyRunningTarget) => {
+                    let _ = repo_update_progress(
+                        &repo_handle,
+                        &job_id,
+                        Some(UpdateJobStatus::Succeeded),
+                        Some(100),
+                        None,
+                        None,
+                        Some("agent already running target version"),
+                    )
+                    .await;
+                }
+                Ok(PrestageStrictOutcome::Cancelled) => {
+                    self.send_best_effort_stage_cancel(&node_id, &job_id).await;
+                    let _ = repo_cancel_job(&repo_handle, &job_id, "node pre-download cancelled")
+                        .await;
+                }
+                Err(msg) => {
+                    let _ = repo_finish_job(
+                        &repo_handle,
+                        &job_id,
+                        UpdateJobStatus::Failed,
+                        Some(&msg),
+                    )
+                    .await;
+                }
+            }
+        }
+        .await;
+        self.unregister_job_cancel(&job_id).await;
+    }
+
+    async fn send_best_effort_stage_cancel(&self, node_id: &str, job_id: &str) {
+        let transport = self.transport();
+        let _ = transport
+            .delete(
+                node_id,
+                &format!("/agent/v1/upgrade/stage/{job_id}"),
+                Some(Duration::from_secs(5)),
+            )
+            .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_agent_prestage_strict(
+        &self,
+        repo_handle: &ServiceHandle<TaskFlowRepo>,
+        node_id: &str,
+        job_id: &str,
+        platform: &str,
+        manifest: &ReleaseManifest,
+        entry: &ArtifactEntry,
+        control_base_url: &str,
+        cancel_token: &CancellationToken,
+    ) -> Result<PrestageStrictOutcome, String> {
+        let transport = self.transport();
+        if !transport.is_tunnel_connected(node_id).await {
+            return Err(format!("node {node_id} reverse tunnel is offline"));
+        }
+        let pkg_url = self
+            .build_agent_pkg_url(node_id, &manifest.version, platform, control_base_url)
+            .await;
+        let stage_req = AgentUpgradeStageRequest {
+            job_id: job_id.to_string(),
+            target_version: manifest.version.clone(),
+            package_url: pkg_url,
+            sha256: entry.sha256.clone(),
+            expected_size_bytes: entry.size_bytes,
+        };
+        let resp = transport
+            .post_json(
+                node_id,
+                "/agent/v1/upgrade/stage",
+                &stage_req,
+                Some(Duration::from_secs(30)),
+            )
+            .await
+            .map_err(|e| format!("failed calling agent pre-stage endpoint: {e}"))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "agent pre-stage rejected with HTTP {status}: {body}"
+            ));
+        }
+        let parsed: AgentUpgradeStageResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("decode pre-stage response: {e}"))?;
+        if parsed.already_running_target {
+            return Ok(PrestageStrictOutcome::AlreadyRunningTarget);
+        }
+        if parsed.status == AgentUpgradeStageStatus::Staged {
+            return Ok(PrestageStrictOutcome::Staged {
+                downloaded_bytes: parsed.downloaded_bytes,
+                total_bytes: parsed.total_bytes,
+                already_staged: parsed.already_staged,
+            });
+        }
+        if parsed.status == AgentUpgradeStageStatus::Failed {
+            return Err(parsed.message);
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+        let mut last_pct: Option<u8> = None;
+        let mut last_bytes: u64 = 0;
+        let mut last_db_write = tokio::time::Instant::now();
+        loop {
+            if cancel_token.is_cancelled() {
+                return Ok(PrestageStrictOutcome::Cancelled);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("agent pre-stage timed out after 300s".into());
+            }
+            tokio::select! {
+                _ = cancel_token.cancelled() => return Ok(PrestageStrictOutcome::Cancelled),
+                _ = tokio::time::sleep(Duration::from_millis(400)) => {}
+            }
+            let Ok(poll_resp) = transport
+                .get(
+                    node_id,
+                    &format!("/agent/v1/upgrade/stage/{job_id}"),
+                    &[],
+                    Some(Duration::from_secs(15)),
+                )
+                .await
+            else {
+                continue;
+            };
+            if poll_resp.status().is_client_error() {
+                let status = poll_resp.status();
+                let body = poll_resp.text().await.unwrap_or_default();
+                return Err(format!(
+                    "agent pre-stage status check returned HTTP {status}: {body}"
+                ));
+            }
+            if !poll_resp.status().is_success() {
+                continue;
+            }
+            let Ok(st) = poll_resp.json::<AgentUpgradeStageResponse>().await else {
+                continue;
+            };
+            if st.already_running_target {
+                return Ok(PrestageStrictOutcome::AlreadyRunningTarget);
+            }
+            match st.status {
+                AgentUpgradeStageStatus::Staged => {
+                    return Ok(PrestageStrictOutcome::Staged {
+                        downloaded_bytes: st.downloaded_bytes,
+                        total_bytes: st.total_bytes,
+                        already_staged: st.already_staged,
+                    });
+                }
+                AgentUpgradeStageStatus::Failed => return Err(st.message),
+                AgentUpgradeStageStatus::Downloading | AgentUpgradeStageStatus::Idle => {
+                    let pct = compute_progress_pct(st.downloaded_bytes, st.total_bytes);
+                    let changed_pct = pct != last_pct;
+                    let delta_bytes = st.downloaded_bytes.saturating_sub(last_bytes) >= 128 * 1024;
+                    let elapsed_heartbeat = last_db_write.elapsed() >= Duration::from_secs(2);
+                    if changed_pct || delta_bytes || elapsed_heartbeat {
+                        last_pct = pct;
+                        last_bytes = st.downloaded_bytes;
+                        last_db_write = tokio::time::Instant::now();
+                        let _ = repo_update_progress(
+                            repo_handle,
+                            job_id,
+                            Some(UpdateJobStatus::Staging),
+                            pct,
+                            Some(st.downloaded_bytes),
+                            (st.total_bytes > 0).then_some(st.total_bytes),
+                            None,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
     }
 
     pub async fn cancel_job_with_handle(
@@ -2917,6 +3822,14 @@ impl UpdateCoordinator {
         let (job, restored_admin_status) = repo.borrow()?.cancel_update_job(job_id, reason).await?;
         if let Some(tok) = self.job_cancels.lock().await.get(job_id).cloned() {
             tok.cancel();
+        }
+        if job.role == UpdateRole::Agent {
+            let coord = self.clone();
+            let nid = job.target_id.clone();
+            let jid = job.job_id.clone();
+            tokio::spawn(async move {
+                coord.send_best_effort_stage_cancel(&nid, &jid).await;
+            });
         }
         Ok(CancelUpdateJobResponse {
             job,
@@ -3283,6 +4196,8 @@ impl UpdateCoordinator {
                     downloaded_bytes: Some(0),
                     total_bytes: (plan.entry.size_bytes > 0).then_some(plan.entry.size_bytes),
                     updated_at: Some(now_str.clone()),
+                    job_mode: UpdateJobMode::Upgrade,
+                    artifact_source: None,
                 };
                 match lease.create_update_job(&job).await {
                     Ok(saved) => {
@@ -3429,7 +4344,7 @@ impl UpdateCoordinator {
                 let done_cb = prog_done.clone();
                 let total_cb = prog_total.clone();
                 let dl_res = {
-                    let dl_fut = coord.ensure_cached_artifact_with_progress_ref(
+                    let dl_fut = coord.ensure_cached_artifact_with_source_ref(
                         RepoRef::Handle(&rh),
                         Some(&mf_ver),
                         allow_prerelease,
@@ -3453,7 +4368,7 @@ impl UpdateCoordinator {
                                 break Err(TaskFlowError::Conflict("rollout cancelled during prefetch".into()));
                             }
                             r = &mut dl_fut => {
-                                break r.map(|(fresh_mf, _p, entry)| (fresh_mf, entry));
+                                break r.map(|(fresh_mf, _p, entry, src)| (fresh_mf, entry, src));
                             }
                             _ = ticker.tick() => {
                                 ticks += 1;
@@ -3485,14 +4400,15 @@ impl UpdateCoordinator {
         .await;
 
         let mut failed_platforms: HashMap<String, String> = HashMap::new();
-        let mut fresh_entries: HashMap<String, ArtifactEntry> = HashMap::new();
+        let mut fresh_entries: HashMap<String, (ArtifactEntry, ArtifactDownloadSource)> =
+            HashMap::new();
         for (platform, res) in prefetch_results {
             match res {
-                Ok((fresh_mf, entry)) => {
+                Ok((fresh_mf, entry, src)) => {
                     if fresh_mf.published_at != manifest.published_at {
                         manifest = fresh_mf;
                     }
-                    fresh_entries.insert(platform, entry);
+                    fresh_entries.insert(platform, (entry, src));
                 }
                 Err(err) => {
                     failed_platforms.insert(platform, err.to_string());
@@ -3517,10 +4433,11 @@ impl UpdateCoordinator {
                 )
                 .await;
             } else {
-                if let Some(e) = fresh_entries.get(&plan.platform) {
+                if let Some((e, src)) = fresh_entries.get(&plan.platform) {
                     if !e.sha256.eq_ignore_ascii_case(&plan.entry.sha256) {
                         let _ = repo_update_job_sha256(&repo_handle, &plan.job_id, &e.sha256).await;
                     }
+                    let _ = repo_update_job_source(&repo_handle, &plan.job_id, *src).await;
                     plan.entry = e.clone();
                 }
                 let _ = repo_update_progress(
@@ -4142,6 +5059,27 @@ enum StagePhaseOutcome {
     AlreadyAtTarget,
     AlreadyTerminal,
     Failed(String),
+}
+
+enum PrestageStrictOutcome {
+    Staged {
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        already_staged: bool,
+    },
+    AlreadyRunningTarget,
+    Cancelled,
+}
+
+async fn repo_update_job_source(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    job_id: &str,
+    source: ArtifactDownloadSource,
+) -> TaskFlowResult<()> {
+    let lease = repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    lease.update_job_artifact_source(job_id, source).await
 }
 
 fn compute_progress_pct(done: u64, total: u64) -> Option<u8> {

@@ -1253,3 +1253,173 @@ test('v2.11 UI hardening: TUNNEL_OFFLINE drawer parity, shared batch lock, check
   assert.match(uncheckedSlot, /待检查更新/);
   assert.doesNotMatch(uncheckedSlot, /已是最新/);
 });
+
+test('TaskFlowApiClient serializes prestage endpoints and drawer handles busy-node pre-download and cache reuse telemetry', async () => {
+  const fetchCalls = [];
+  const apiSandbox = {
+    URLSearchParams,
+    JSON,
+    encodeURIComponent,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    fetch: async (url, init) => {
+      fetchCalls.push({ url, init });
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+  };
+  vm.createContext(apiSandbox);
+  vm.runInContext(
+    `${apiCodeRaw.replace(/\bexport\s+class\s+/, 'class ')}\n;globalThis.TaskFlowApiClient = TaskFlowApiClient;`,
+    apiSandbox,
+    { filename: 'api.js' }
+  );
+  const client = new apiSandbox.TaskFlowApiClient('http://127.0.0.1:19080/api/v1');
+  await client.prestageNodeUpdate('node-busy-1', { target_version: '0.2.0', allow_prerelease: true });
+  await client.batchPrestageNodeUpdates({ node_ids: ['n1', 'n2'], max_concurrency: 2 });
+
+  assert.equal(fetchCalls[0].url, 'http://127.0.0.1:19080/api/v1/updates/nodes/node-busy-1/prestage');
+  assert.equal(fetchCalls[0].init.method, 'POST');
+  assert.equal(fetchCalls[0].init.body, JSON.stringify({ target_version: '0.2.0', allow_prerelease: true }));
+  assert.equal(fetchCalls[1].url, 'http://127.0.0.1:19080/api/v1/updates/nodes/batch-prestage');
+  assert.equal(fetchCalls[1].init.method, 'POST');
+  assert.equal(fetchCalls[1].init.body, JSON.stringify({ node_ids: ['n1', 'n2'], max_concurrency: 2 }));
+
+  const prestageDeferred = createDeferred();
+  const batchDeferred = createDeferred();
+  let prestageCalls = 0;
+  let batchPrestageCalls = 0;
+  const { hooks, domById, dispatchAction } = createOnlineUpdateHarness({
+    apiOverrides: {
+      prestageNodeUpdate: async () => {
+        prestageCalls += 1;
+        return prestageDeferred.promise;
+      },
+      batchPrestageNodeUpdates: async () => {
+        batchPrestageCalls += 1;
+        return batchDeferred.promise;
+      },
+    },
+  });
+
+  const drawerBody = domById.get('update-drawer-body');
+  hooks.state.updateDrawerOpen = true;
+  hooks.state.nodes = [
+    { node_id: 'n-busy', connection_mode: 'TUNNEL', tunnel_connected: true, admin_status: 'ONLINE', health_status: 'HEALTHY' },
+    { node_id: 'n-staged-busy', connection_mode: 'TUNNEL', tunnel_connected: true, admin_status: 'ONLINE', health_status: 'HEALTHY' },
+    { node_id: 'n-staged-idle', connection_mode: 'TUNNEL', tunnel_connected: true, admin_status: 'ONLINE', health_status: 'HEALTHY' },
+  ];
+  hooks.state.updateStatus = {
+    control_version: '0.2.0-rc.96',
+    control_platform: 'linux-x86_64',
+    control_hosting_mode: 'systemd',
+    control_update_available: false,
+    control_active_migrations: 0,
+    control_active_job: null,
+    github_repo: 'muidea/task-flow',
+    latest_release: { tag: 'v0.2.0-rc.97', version: '0.2.0-rc.97', artifacts: {} },
+    last_checked_at: '2026-12-31T00:00:00Z',
+    artifact_cache_stats: {
+      external_downloads: 1,
+      cache_hits: 2,
+      coalesced_waits: 1,
+      cached_platforms: ['linux-x86_64'],
+    },
+    nodes: [
+      {
+        node_id: 'n-busy',
+        name: 'Busy Node',
+        platform: 'linux-x86_64',
+        current_version: '0.2.0-rc.96',
+        update_available: true,
+        can_upgrade: false,
+        can_prestage: true,
+        busy_task_count: 1,
+        supports_upgrade_prestage: true,
+        prestaged_for_target: false,
+        artifact_cached_on_control: true,
+        block_reason: '节点尚有 1 个执行中工作区',
+      },
+      {
+        node_id: 'n-staged-busy',
+        name: 'Staged Busy',
+        platform: 'linux-x86_64',
+        current_version: '0.2.0-rc.96',
+        update_available: true,
+        can_upgrade: false,
+        can_prestage: false,
+        busy_task_count: 1,
+        supports_upgrade_prestage: true,
+        prestaged_for_target: true,
+        prestaged_version: '0.2.0-rc.97',
+        artifact_cached_on_control: true,
+        block_reason: '节点尚有 1 个执行中工作区',
+      },
+      {
+        node_id: 'n-staged-idle',
+        name: 'Staged Idle',
+        platform: 'linux-x86_64',
+        current_version: '0.2.0-rc.96',
+        update_available: true,
+        can_upgrade: true,
+        can_prestage: false,
+        busy_task_count: 0,
+        supports_upgrade_prestage: true,
+        prestaged_for_target: true,
+        prestaged_version: '0.2.0-rc.97',
+        artifact_cached_on_control: true,
+        block_reason: null,
+      },
+    ],
+    recent_jobs: [
+      {
+        job_id: 'UPD-PRE-99',
+        role: 'AGENT',
+        target_id: 'n-staged-busy',
+        from_version: '0.2.0-rc.96',
+        to_version: '0.2.0-rc.97',
+        platform: 'linux-x86_64',
+        hosting_mode: 'systemd',
+        status: 'SUCCEEDED',
+        job_mode: 'PRESTAGE',
+        artifact_source: 'IN_FLIGHT_COALESCED',
+        started_at: '2026-12-31T00:00:00Z',
+        finished_at: '2026-12-31T00:00:10Z',
+      },
+    ],
+  };
+
+  hooks.renderUpdateDrawer();
+  const html = drawerBody.innerHTML;
+  assert.match(html, /预下载安装包 \(1\)/);
+  assert.match(html, /已缓存/);
+  assert.match(html, /制品下载复用：外部拉取 1 · 缓存复用 2 · 并发合并 1/);
+  assert.match(html, /data-action="prestage-node" data-id="n-busy"/);
+  assert.match(html, /已预下载（空闲后可升级）/);
+  assert.match(html, /直接升级 \(已预下载\)/);
+  assert.match(html, /控制面已缓存/);
+  assert.match(html, /已预下载 v0\.2\.0-rc\.97/);
+  assert.match(html, /预下载就绪/);
+  assert.match(html, /合并并发下载/);
+  const jobCardIdx = html.indexOf('UPD-PRE-99');
+  assert.ok(jobCardIdx >= 0);
+  const jobCardHtml = html.slice(jobCardIdx);
+  assert.doesNotMatch(jobCardHtml, /升级成功/);
+
+  // Single-flight lock on prestage-node prevents duplicate click dispatch while in flight.
+  const p1 = dispatchAction('prestage-node', 'n-busy');
+  const p2 = dispatchAction('prestage-node', 'n-busy');
+  assert.equal(prestageCalls, 1);
+  prestageDeferred.resolve({ job_id: 'UPD-PRE-1' });
+  await Promise.all([p1, p2]);
+
+  // Single-flight lock on batch prestage-nodes.
+  const b1 = dispatchAction('prestage-nodes');
+  const b2 = dispatchAction('prestage-nodes');
+  assert.equal(batchPrestageCalls, 1);
+  batchDeferred.resolve({ triggered: [{ job_id: 'UPD-PRE-2' }], already_staged: ['n-staged-busy'], skipped: [] });
+  await Promise.all([b1, b2]);
+
+  const inlineHandlerRe = /\son(click|change|input|submit|keydown|keyup|mouseover|mouseout|focus|blur|load|error)=/i;
+  assert.doesNotMatch(html, inlineHandlerRe);
+});

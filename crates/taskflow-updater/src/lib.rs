@@ -1,8 +1,13 @@
+pub mod cache;
 pub mod proxy;
 pub mod win_service;
 
+pub use cache::{
+    ArtifactCacheKey, ArtifactCacheSnapshot, ArtifactTransferOutcome, SingleflightArtifactCache,
+};
 pub use proxy::{
-    ResolvedOutboundProxy, build_direct_streaming_http_client, build_external_http_client,
+    ResolvedOutboundProxy, build_direct_streaming_http_client,
+    build_direct_streaming_http_client_with_headers, build_external_http_client,
     build_external_http_client_async, build_streaming_http_client_async, normalize_no_proxy_csv,
     redact_proxy_url, resolve_outbound_proxy, resolve_outbound_proxy_details,
 };
@@ -229,6 +234,224 @@ pub fn verify_cached_file_fast(path: &Path, expected_sha256: &str) -> Result<boo
         let _ = std::fs::remove_file(&sidecar);
         Ok(false)
     }
+}
+
+fn staged_binary_suffix() -> &'static str {
+    if cfg!(windows) {
+        ".exe.staged"
+    } else {
+        ".staged"
+    }
+}
+
+pub fn staged_binary_path(
+    state_dir: &Path,
+    role_prefix: &str,
+    target_version: &str,
+) -> Result<PathBuf, String> {
+    let prefix = role_prefix.trim();
+    if prefix.is_empty()
+        || !prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(format!("invalid staged role prefix: {role_prefix}"));
+    }
+    let clean = normalize_version_str(target_version);
+    if clean.is_empty()
+        || clean.len() > 64
+        || clean == "."
+        || clean == ".."
+        || clean.contains("..")
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+    {
+        return Err(format!("invalid target_version segment: {target_version}"));
+    }
+    let staged_name = format!("{prefix}-{clean}{}", staged_binary_suffix());
+    Ok(state_dir.join("staging").join(staged_name))
+}
+
+/// Reads a `.sha256` sidecar matching `path`'s current `(size, mtime_nanos)` without re-hashing.
+pub fn parse_sha256_sidecar_fast(path: &Path) -> Option<(u64, String)> {
+    if !path.is_file() {
+        return None;
+    }
+    let (actual_len, actual_nanos) = file_mtime_nanos(path)?;
+    if actual_nanos == 0 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(sha256_sidecar_path(path)).ok()?;
+    let mut parts = raw.trim().splitn(3, ':');
+    let (sz_s, ns_s, sha_s) = (parts.next()?, parts.next()?, parts.next()?);
+    if sz_s.parse::<u64>().ok() != Some(actual_len)
+        || ns_s.parse::<u128>().ok() != Some(actual_nanos)
+        || !is_valid_sha256_hex(sha_s)
+    {
+        return None;
+    }
+    Some((actual_len, sha_s.trim().to_ascii_lowercase()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedBinaryInfo {
+    pub version: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub path: PathBuf,
+}
+
+pub fn scan_verified_staged_binaries(state_dir: &Path, role_prefix: &str) -> Vec<StagedBinaryInfo> {
+    let staging_dir = state_dir.join("staging");
+    let Ok(entries) = std::fs::read_dir(&staging_dir) else {
+        return Vec::new();
+    };
+    let head = format!("{}-", role_prefix.trim());
+    let suffix = staged_binary_suffix();
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.contains(".part.") || name.ends_with(".sha256") || name.contains(".tmp.") {
+            continue;
+        }
+        let Some(rest) = name.strip_prefix(&head) else {
+            continue;
+        };
+        let Some(ver) = rest.strip_suffix(suffix) else {
+            continue;
+        };
+        if ver.is_empty() {
+            continue;
+        }
+        let path = entry.path();
+        if let Some((size_bytes, sha256)) = parse_sha256_sidecar_fast(&path) {
+            found.push(StagedBinaryInfo {
+                version: normalize_version_str(ver).to_string(),
+                sha256,
+                size_bytes,
+                path,
+            });
+        }
+    }
+    found.sort_by(|a, b| compare_semver(&b.version, &a.version));
+    found.truncate(8);
+    found
+}
+
+pub fn verify_staged_binary_for_version(
+    state_dir: &Path,
+    role_prefix: &str,
+    target_version: &str,
+    expected_sha256: &str,
+) -> Result<Option<(PathBuf, u64)>, String> {
+    let path = staged_binary_path(state_dir, role_prefix, target_version)?;
+    if !verify_cached_file_fast(&path, expected_sha256)? {
+        return Ok(None);
+    }
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    Ok(Some((path, size)))
+}
+
+pub fn prune_obsolete_staged_binaries(state_dir: &Path, role_prefix: &str, running_version: &str) {
+    let staging_dir = state_dir.join("staging");
+    let Ok(entries) = std::fs::read_dir(&staging_dir) else {
+        return;
+    };
+    let head = format!("{}-", role_prefix.trim());
+    let suffix = staged_binary_suffix();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".sha256") || name.contains(".tmp.") {
+            continue;
+        }
+        let Some(rest) = name.strip_prefix(&head) else {
+            continue;
+        };
+        let Some(ver) = rest.strip_suffix(suffix) else {
+            continue;
+        };
+        if ver.is_empty() {
+            continue;
+        }
+        if compare_semver(ver, running_version) != Ordering::Greater {
+            let path = entry.path();
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(sha256_sidecar_path(&path));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn predownload_and_stage_binary<F>(
+    client: &reqwest::Client,
+    url: &str,
+    state_dir: &Path,
+    role_prefix: &str,
+    target_version: &str,
+    expected_sha256: &str,
+    expected_size: Option<u64>,
+    opts: DownloadOptions,
+    mut on_progress: F,
+) -> Result<(PathBuf, u64, bool), String>
+where
+    F: FnMut(u64, u64) + Send,
+{
+    let staged_path = staged_binary_path(state_dir, role_prefix, target_version)?;
+    let expected_norm = expected_sha256.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&expected_norm) {
+        return Err(format!("invalid expected sha256 checksum for {url}"));
+    }
+    let exp_sz_opt = expected_size.filter(|&s| s > 0);
+    if staged_path.is_file() {
+        let chk_path = staged_path.clone();
+        let chk_sha = expected_norm.clone();
+        let existing_ok = tokio::task::spawn_blocking(move || {
+            if let Some(exp_sz) = exp_sz_opt
+                && std::fs::metadata(&chk_path).map(|m| m.len()).unwrap_or(0) != exp_sz
+            {
+                return Ok::<Option<u64>, String>(None);
+            }
+            if verify_cached_file_fast(&chk_path, &chk_sha)? {
+                let len = std::fs::metadata(&chk_path).map(|m| m.len()).unwrap_or(0);
+                Ok(Some(len))
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+        .map_err(|e| format!("verify staged binary task failed: {e}"))??;
+        if let Some(size) = existing_ok {
+            on_progress(size, size);
+            return Ok((staged_path, size, true));
+        }
+    }
+
+    let size = download_and_verify_with_progress(
+        client,
+        url,
+        &staged_path,
+        &expected_norm,
+        expected_size,
+        opts,
+        on_progress,
+    )
+    .await?;
+
+    let staged_clone = staged_path.clone();
+    let filter = format!("{}-", role_prefix.trim());
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(parent) = staged_clone.parent() {
+            prune_old_entries_keep_latest_protected(
+                parent,
+                2,
+                Some(&filter),
+                &[staged_clone.as_path()],
+            );
+        }
+    })
+    .await;
+    Ok((staged_path, size, false))
 }
 
 /// Best-effort cleanup pruning old backups, staged binaries, or versioned cache subdirectories
@@ -2177,6 +2400,440 @@ mod tests {
         assert!(v1.exists());
         assert!(!v2.exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn staged_binary_helpers_predownload_scan_verify_and_prune_obsolete() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering as AOrd},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!("tf-updater-staged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let payload = b"TASKFLOW-STAGED-BINARY-V020-".repeat(256);
+        let expected_sha = sha256_bytes(&payload);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let payload_srv = payload.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                hits_srv.fetch_add(1, AOrd::SeqCst);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&payload_srv).await;
+            }
+        });
+
+        let client = build_direct_streaming_http_client(
+            "TaskFlow-Test",
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let url = format!("http://{addr}/agent.bin");
+        let (p1, sz1, already1) = predownload_and_stage_binary(
+            &client,
+            &url,
+            &dir,
+            "taskflow-agent",
+            "v0.2.0",
+            &expected_sha,
+            Some(payload.len() as u64),
+            DownloadOptions::default(),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert!(!already1);
+        assert_eq!(sz1, payload.len() as u64);
+        assert_eq!(hits.load(AOrd::SeqCst), 1);
+
+        let (p2, sz2, already2) = predownload_and_stage_binary(
+            &client,
+            &url,
+            &dir,
+            "taskflow-agent",
+            "0.2.0",
+            &expected_sha,
+            Some(payload.len() as u64),
+            DownloadOptions::default(),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert!(already2);
+        assert_eq!(p1, p2);
+        assert_eq!(sz2, payload.len() as u64);
+        assert_eq!(hits.load(AOrd::SeqCst), 1);
+
+        let scanned = scan_verified_staged_binaries(&dir, "taskflow-agent");
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].version, "0.2.0");
+        assert_eq!(scanned[0].sha256, expected_sha);
+        assert_eq!(scanned[0].size_bytes, payload.len() as u64);
+
+        // Tamper with staged bytes -> verify_staged_binary_for_version detects mismatch & clears sidecar.
+        let mut tampered = payload.clone();
+        tampered[0] ^= 0xFF;
+        std::fs::write(&p1, &tampered).unwrap();
+        assert!(
+            verify_staged_binary_for_version(&dir, "taskflow-agent", "0.2.0", &expected_sha)
+                .unwrap()
+                .is_none()
+        );
+        assert!(scan_verified_staged_binaries(&dir, "taskflow-agent").is_empty());
+
+        // Create obsolete v0.1.9, current v0.2.0, and newer v0.3.0 staged files -> prune keeps only v0.3.0.
+        let p_old = staged_binary_path(&dir, "taskflow-agent", "0.1.9").unwrap();
+        let p_cur = staged_binary_path(&dir, "taskflow-agent", "0.2.0").unwrap();
+        let p_new = staged_binary_path(&dir, "taskflow-agent", "0.3.0").unwrap();
+        for p in [&p_old, &p_cur, &p_new] {
+            std::fs::write(p, &payload).unwrap();
+            write_sha256_sidecar(p, payload.len() as u64, &expected_sha);
+        }
+        prune_obsolete_staged_binaries(&dir, "taskflow-agent", "0.2.0");
+        assert!(!p_old.exists());
+        assert!(!p_cur.exists());
+        assert!(p_new.exists());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn singleflight_cache_coalesces_concurrent_waiters_and_survives_leader_cancel() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering as AOrd},
+        };
+        use taskflow_proto::ArtifactDownloadSource;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!("tf-updater-sf1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let payload = b"SINGLEFLIGHT-PAYLOAD-DATA-".repeat(1024);
+        let payload_len = payload.len() as u64;
+        let expected_sha = sha256_bytes(&payload);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let payload_srv = payload.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                hits_srv.fetch_add(1, AOrd::SeqCst);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let half = payload_srv.len() / 2;
+                let _ = sock.write_all(&payload_srv[..half]).await;
+                tokio::time::sleep(Duration::from_millis(220)).await;
+                let _ = sock.write_all(&payload_srv[half..]).await;
+            }
+        });
+
+        let cache = SingleflightArtifactCache::new();
+        let key = ArtifactCacheKey::new("99.0.0", "linux-x86_64", UpdateRole::Agent);
+        let dest = dir.join("99.0.0/linux-x86_64/taskflow-agent-linux-x86_64");
+        let url = format!("http://{addr}/agent");
+
+        // Leader task gets cancelled mid-flight while 3 followers stay attached.
+        let c0 = cache.clone();
+        let k0 = key.clone();
+        let d0 = dest.clone();
+        let root0 = dir.clone();
+        let u0 = url.clone();
+        let s0 = expected_sha.clone();
+        let leader = tokio::spawn(async move {
+            c0.get_or_download_with_progress(
+                &k0,
+                &u0,
+                &d0,
+                &s0,
+                Some(payload_len),
+                Some(&root0),
+                DownloadOptions::default(),
+                || async {
+                    build_direct_streaming_http_client(
+                        "TaskFlow-Test",
+                        Duration::from_secs(5),
+                        Duration::from_secs(5),
+                    )
+                },
+                |_, _| {},
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let mut followers = Vec::new();
+        for _ in 0..3 {
+            let cf = cache.clone();
+            let kf = key.clone();
+            let df = dest.clone();
+            let uf = url.clone();
+            let sf = expected_sha.clone();
+            let exp_len = payload.len() as u64;
+            let root = dir.clone();
+            followers.push(tokio::spawn(async move {
+                let prog_count = Arc::new(AtomicUsize::new(0));
+                let pc = prog_count.clone();
+                let res = cf
+                    .get_or_download_with_progress(
+                        &kf,
+                        &uf,
+                        &df,
+                        &sf,
+                        Some(exp_len),
+                        Some(&root),
+                        DownloadOptions::default(),
+                        || async {
+                            build_direct_streaming_http_client(
+                                "TaskFlow-Test",
+                                Duration::from_secs(5),
+                                Duration::from_secs(5),
+                            )
+                        },
+                        move |_, _| {
+                            pc.fetch_add(1, AOrd::Relaxed);
+                        },
+                    )
+                    .await
+                    .unwrap();
+                (res, prog_count.load(AOrd::Relaxed))
+            }));
+        }
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        leader.abort();
+        let _ = leader.await;
+
+        for f in followers {
+            let (out, prog_calls) = f.await.unwrap();
+            assert_eq!(out.source, ArtifactDownloadSource::InFlightCoalesced);
+            assert_eq!(out.sha256, expected_sha);
+            assert_eq!(out.size_bytes, payload_len);
+            assert!(prog_calls >= 1);
+        }
+        assert_eq!(hits.load(AOrd::SeqCst), 1);
+        let snap = cache.snapshot();
+        assert_eq!(snap.external_downloads, 1);
+        assert_eq!(snap.coalesced_waits, 3);
+
+        // Sequential caller hits disk cache cleanly without HTTP download.
+        let hit_out = cache
+            .get_or_download_with_progress(
+                &key,
+                &url,
+                &dest,
+                &expected_sha,
+                Some(payload_len),
+                Some(&dir),
+                DownloadOptions::default(),
+                || async {
+                    build_direct_streaming_http_client(
+                        "TaskFlow-Test",
+                        Duration::from_secs(5),
+                        Duration::from_secs(5),
+                    )
+                },
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(hit_out.source, ArtifactDownloadSource::ControlCacheHit);
+        assert_eq!(hits.load(AOrd::SeqCst), 1);
+        assert_eq!(cache.snapshot().cache_hits, 1);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn singleflight_cache_isolates_platforms_and_handles_sha_mismatch_and_disk_corruption() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering as AOrd},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!("tf-updater-sf2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p_lin = b"LINUX-ARTIFACT-A-".repeat(256);
+        let p_win = b"WIN-ARTIFACT-B---".repeat(256);
+        let p_lin_v2 = b"LINUX-ARTIFACT-C-".repeat(256);
+        let sha_lin = sha256_bytes(&p_lin);
+        let sha_win = sha256_bytes(&p_win);
+        let sha_lin_v2 = sha256_bytes(&p_lin_v2);
+
+        let lin_hits = Arc::new(AtomicUsize::new(0));
+        let win_hits = Arc::new(AtomicUsize::new(0));
+        let lin2_hits = Arc::new(AtomicUsize::new(0));
+        let lh = lin_hits.clone();
+        let wh = win_hits.clone();
+        let l2h = lin2_hits.clone();
+        let pl = p_lin.clone();
+        let pw = p_win.clone();
+        let pl2 = p_lin_v2.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("/lin-v2") {
+                    l2h.fetch_add(1, AOrd::SeqCst);
+                    pl2.clone()
+                } else if req.contains("/win") {
+                    wh.fetch_add(1, AOrd::SeqCst);
+                    pw.clone()
+                } else {
+                    lh.fetch_add(1, AOrd::SeqCst);
+                    pl.clone()
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                if req.contains("/lin ") {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                let _ = sock.write_all(&body).await;
+            }
+        });
+
+        let cache = SingleflightArtifactCache::new();
+        let k_lin = ArtifactCacheKey::new("99.0.0", "linux-x86_64", UpdateRole::Agent);
+        let k_win = ArtifactCacheKey::new("99.0.0", "windows-x86_64", UpdateRole::Agent);
+        let d_lin = dir.join("99.0.0/linux-x86_64/agent");
+        let d_win = dir.join("99.0.0/windows-x86_64/agent");
+
+        // Concurrent Linux (sha1) + Linux (sha2) + Windows (sha_win)
+        let u_lin = format!("http://{addr}/lin");
+        let u_lin2 = format!("http://{addr}/lin-v2");
+        let u_win = format!("http://{addr}/win");
+        let (r_lin1, r_lin2, r_win) = tokio::join!(
+            cache.get_or_download_with_progress(
+                &k_lin,
+                &u_lin,
+                &d_lin,
+                &sha_lin,
+                Some(p_lin.len() as u64),
+                Some(&dir),
+                DownloadOptions::default(),
+                || async {
+                    build_direct_streaming_http_client(
+                        "TaskFlow-Test",
+                        Duration::from_secs(5),
+                        Duration::from_secs(5),
+                    )
+                },
+                |_, _| {},
+            ),
+            cache.get_or_download_with_progress(
+                &k_lin,
+                &u_lin2,
+                &d_lin,
+                &sha_lin_v2,
+                Some(p_lin_v2.len() as u64),
+                Some(&dir),
+                DownloadOptions::default(),
+                || async {
+                    build_direct_streaming_http_client(
+                        "TaskFlow-Test",
+                        Duration::from_secs(5),
+                        Duration::from_secs(5),
+                    )
+                },
+                |_, _| {},
+            ),
+            cache.get_or_download_with_progress(
+                &k_win,
+                &u_win,
+                &d_win,
+                &sha_win,
+                Some(p_win.len() as u64),
+                Some(&dir),
+                DownloadOptions::default(),
+                || async {
+                    build_direct_streaming_http_client(
+                        "TaskFlow-Test",
+                        Duration::from_secs(5),
+                        Duration::from_secs(5),
+                    )
+                },
+                |_, _| {},
+            ),
+        );
+        let o_l1 = r_lin1.unwrap();
+        let o_l2 = r_lin2.unwrap();
+        let o_w = r_win.unwrap();
+        assert_eq!(o_l1.sha256, sha_lin);
+        assert_eq!(o_l2.sha256, sha_lin_v2);
+        assert_eq!(o_w.sha256, sha_win);
+        assert_eq!(lin_hits.load(AOrd::SeqCst), 1);
+        assert_eq!(lin2_hits.load(AOrd::SeqCst), 1);
+        assert_eq!(win_hits.load(AOrd::SeqCst), 1);
+
+        // Corrupt Windows file on disk -> re-downloads cleanly on next call.
+        std::fs::write(&d_win, b"CORRUPTED").unwrap();
+        let repaired = cache
+            .get_or_download_with_progress(
+                &k_win,
+                &format!("http://{addr}/win"),
+                &d_win,
+                &sha_win,
+                Some(p_win.len() as u64),
+                Some(&dir),
+                DownloadOptions::default(),
+                || async {
+                    build_direct_streaming_http_client(
+                        "TaskFlow-Test",
+                        Duration::from_secs(5),
+                        Duration::from_secs(5),
+                    )
+                },
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(repaired.sha256, sha_win);
+        assert_eq!(sha256_file(&d_win).unwrap(), sha_win);
+        assert_eq!(win_hits.load(AOrd::SeqCst), 2);
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

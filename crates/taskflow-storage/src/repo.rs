@@ -10,10 +10,10 @@ use std::{
     sync::Arc,
 };
 use taskflow_proto::{
-    AcpDriverConfig, AcpPermissionMode, AgentProfileInfo, AuthoritativeWorkspaceState,
-    CommitReason, CommitWorkspaceStateRequest, CreateNodeRequest, CreateTaskItemRequest,
-    CreateWorkTaskRequest, CreateWorkspaceRequest, DataRepoAnchor, DataRepoRole,
-    DataRepoRuntimeState, ExecutionDriverMode, GitRepoSource, HostInfo, HostingMode,
+    AcpDriverConfig, AcpPermissionMode, AgentProfileInfo, ArtifactDownloadSource,
+    AuthoritativeWorkspaceState, CommitReason, CommitWorkspaceStateRequest, CreateNodeRequest,
+    CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest, DataRepoAnchor,
+    DataRepoRole, DataRepoRuntimeState, ExecutionDriverMode, GitRepoSource, HostInfo, HostingMode,
     InteractionTimeoutPolicy, MAX_QUEUED_TURN_IDEMPOTENCY_KEY_BYTES, MAX_QUEUED_TURN_PROMPT_BYTES,
     MigrateWorkspaceRequest, MigratedOutMeta, MigrationActionType, MigrationMode, MigrationOrder,
     MigrationPhase, ModorchRuntimeSummary, NodeAdminStatus, NodeConnectionMode, NodeHealthStatus,
@@ -23,14 +23,15 @@ use taskflow_proto::{
     ReleaseManifest, ReportWorkspaceStatusRequest, ReviewAutoFixMeta, RolloutStrategy,
     SealedDataRepoRef, SessionMode, SkippedNodeUpdate, SubmitWorkspaceTurnResponse, TaskFlowError,
     TaskFlowResult, TaskItem, TaskItemAction, TaskItemStatus, TaskPriority, TaskStatus,
-    TurnAttachmentRef, TurnHarvestRecord, UpdateJob, UpdateJobStatus, UpdateRole, UpdateRollout,
-    UpdateRolloutStatus, WorkTask, WorkerNode, WorkerNodeView, Workspace, WorkspaceAction,
-    WorkspaceAutoReviewOverride, WorkspaceContextManifest, WorkspaceHarvestAuditReport,
-    WorkspaceListQuery, WorkspaceQueuedTurn, WorkspaceQueuedTurnStatus, WorkspaceRetentionPolicy,
-    WorkspaceReviewCycle, WorkspaceStatus, compare_semver_str,
-    normalize_and_validate_repo_mount_path, normalize_and_validate_work_dir, normalize_version_str,
-    sanitize_git_url_for_display, sanitize_session_key, validate_process_data_store_config,
-    validate_repo_id, validate_seed_files_batch, validate_turn_attachments,
+    TurnAttachmentRef, TurnHarvestRecord, UpdateJob, UpdateJobMode, UpdateJobStatus, UpdateRole,
+    UpdateRollout, UpdateRolloutStatus, WorkTask, WorkerNode, WorkerNodeView, Workspace,
+    WorkspaceAction, WorkspaceAutoReviewOverride, WorkspaceContextManifest,
+    WorkspaceHarvestAuditReport, WorkspaceListQuery, WorkspaceQueuedTurn,
+    WorkspaceQueuedTurnStatus, WorkspaceRetentionPolicy, WorkspaceReviewCycle, WorkspaceStatus,
+    compare_semver_str, normalize_and_validate_repo_mount_path, normalize_and_validate_work_dir,
+    normalize_version_str, sanitize_git_url_for_display, sanitize_session_key,
+    validate_process_data_store_config, validate_repo_id, validate_seed_files_batch,
+    validate_turn_attachments,
 };
 use tokio::sync::{Mutex, broadcast, watch};
 use uuid::Uuid;
@@ -657,6 +658,8 @@ struct UpdateJobRow {
     downloaded_bytes: Option<i64>,
     total_bytes: Option<i64>,
     updated_at: Option<String>,
+    job_mode: String,
+    artifact_source: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -766,6 +769,11 @@ impl UpdateJobRow {
             downloaded_bytes: self.downloaded_bytes.and_then(|v| u64::try_from(v).ok()),
             total_bytes: self.total_bytes.and_then(|v| u64::try_from(v).ok()),
             updated_at: self.updated_at,
+            job_mode: UpdateJobMode::parse(&self.job_mode).unwrap_or(UpdateJobMode::Upgrade),
+            artifact_source: self
+                .artifact_source
+                .as_deref()
+                .and_then(ArtifactDownloadSource::parse),
         })
     }
 }
@@ -12618,8 +12626,8 @@ impl TaskFlowRepo {
                 job_id, role, target_id, from_version, to_version, platform, hosting_mode,
                 status, package_sha256, backup_path, restore_admin_status, error_detail,
                 started_at, finished_at, rollout_id, progress_pct, downloaded_bytes,
-                total_bytes, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                total_bytes, updated_at, job_mode, artifact_source
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&job.job_id)
@@ -12641,6 +12649,8 @@ impl TaskFlowRepo {
         .bind(job.downloaded_bytes.and_then(|v| i64::try_from(v).ok()))
         .bind(job.total_bytes.and_then(|v| i64::try_from(v).ok()))
         .bind(updated_at)
+        .bind(job.job_mode.as_str())
+        .bind(job.artifact_source.map(|s| s.as_str()))
         .execute(&self.pool)
         .await;
 
@@ -12740,6 +12750,29 @@ impl TaskFlowRepo {
         Ok(())
     }
 
+    pub async fn update_job_artifact_source(
+        &self,
+        job_id: &str,
+        source: ArtifactDownloadSource,
+    ) -> TaskFlowResult<()> {
+        let now = now_utc_str();
+        sqlx::query(
+            r#"
+            UPDATE update_jobs
+            SET artifact_source = ?,
+                updated_at = ?
+            WHERE job_id = ?
+            "#,
+        )
+        .bind(source.as_str())
+        .bind(&now)
+        .bind(job_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     pub async fn restore_node_admin_from_draining(
         &self,
         node_id: &str,
@@ -12806,7 +12839,7 @@ impl TaskFlowRepo {
             SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
                    status, package_sha256, backup_path, restore_admin_status, error_detail,
                    started_at, finished_at, rollout_id, progress_pct, downloaded_bytes,
-                   total_bytes, updated_at
+                   total_bytes, updated_at, job_mode, artifact_source
             FROM update_jobs WHERE job_id = ?
             "#,
         )
@@ -12829,7 +12862,7 @@ impl TaskFlowRepo {
             SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
                    status, package_sha256, backup_path, restore_admin_status, error_detail,
                    started_at, finished_at, rollout_id, progress_pct, downloaded_bytes,
-                   total_bytes, updated_at
+                   total_bytes, updated_at, job_mode, artifact_source
             FROM update_jobs
             WHERE role = ? AND target_id = ?
               AND status NOT IN ('SUCCEEDED', 'ROLLED_BACK', 'FAILED', 'CANCELLED')
@@ -12855,7 +12888,7 @@ impl TaskFlowRepo {
             SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
                    status, package_sha256, backup_path, restore_admin_status, error_detail,
                    started_at, finished_at, rollout_id, progress_pct, downloaded_bytes,
-                   total_bytes, updated_at
+                   total_bytes, updated_at, job_mode, artifact_source
             FROM update_jobs
             WHERE status NOT IN ('SUCCEEDED', 'ROLLED_BACK', 'FAILED', 'CANCELLED')
             ORDER BY started_at DESC, job_id DESC
@@ -12875,12 +12908,12 @@ impl TaskFlowRepo {
             SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
                    status, package_sha256, backup_path, restore_admin_status, error_detail,
                    started_at, finished_at, rollout_id, progress_pct, downloaded_bytes,
-                   total_bytes, updated_at
+                   total_bytes, updated_at, job_mode, artifact_source
             FROM (
                 SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
                        status, package_sha256, backup_path, restore_admin_status, error_detail,
                        started_at, finished_at, rollout_id, progress_pct, downloaded_bytes,
-                       total_bytes, updated_at,
+                       total_bytes, updated_at, job_mode, artifact_source,
                        ROW_NUMBER() OVER (
                            PARTITION BY target_id
                            ORDER BY COALESCE(finished_at, updated_at, started_at) DESC, job_id DESC
@@ -12909,7 +12942,7 @@ impl TaskFlowRepo {
             SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
                    status, package_sha256, backup_path, restore_admin_status, error_detail,
                    started_at, finished_at, rollout_id, progress_pct, downloaded_bytes,
-                   total_bytes, updated_at
+                   total_bytes, updated_at, job_mode, artifact_source
             FROM update_jobs
             WHERE rollout_id = ?
             ORDER BY started_at ASC, job_id ASC
@@ -12928,7 +12961,7 @@ impl TaskFlowRepo {
             SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
                    status, package_sha256, backup_path, restore_admin_status, error_detail,
                    started_at, finished_at, rollout_id, progress_pct, downloaded_bytes,
-                   total_bytes, updated_at
+                   total_bytes, updated_at, job_mode, artifact_source
             FROM update_jobs
             ORDER BY started_at DESC, job_id DESC
             LIMIT ?
@@ -12984,7 +13017,7 @@ impl TaskFlowRepo {
             SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
                    status, package_sha256, backup_path, restore_admin_status, error_detail,
                    started_at, finished_at, rollout_id, progress_pct, downloaded_bytes,
-                   total_bytes, updated_at
+                   total_bytes, updated_at, job_mode, artifact_source
             FROM update_jobs
             WHERE role = 'CONTROL'
               AND status NOT IN ('SUCCEEDED', 'ROLLED_BACK', 'FAILED', 'CANCELLED')
@@ -13051,7 +13084,7 @@ impl TaskFlowRepo {
             SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
                    status, package_sha256, backup_path, restore_admin_status, error_detail,
                    started_at, finished_at, rollout_id, progress_pct, downloaded_bytes,
-                   total_bytes, updated_at
+                   total_bytes, updated_at, job_mode, artifact_source
             FROM update_jobs
             WHERE role = 'AGENT'
               AND status IN ('PENDING', 'DOWNLOADING', 'VERIFYING', 'STAGING', 'STAGED', 'DRAINING', 'APPLYING')
@@ -13249,7 +13282,7 @@ impl TaskFlowRepo {
             SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
                    status, package_sha256, backup_path, restore_admin_status, error_detail,
                    started_at, finished_at, rollout_id, progress_pct, downloaded_bytes,
-                   total_bytes, updated_at
+                   total_bytes, updated_at, job_mode, artifact_source
             FROM update_jobs
             WHERE role = 'AGENT'
               AND status NOT IN ('SUCCEEDED', 'ROLLED_BACK', 'FAILED', 'CANCELLED')
@@ -13358,7 +13391,7 @@ impl TaskFlowRepo {
             SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
                    status, package_sha256, backup_path, restore_admin_status, error_detail,
                    started_at, finished_at, rollout_id, progress_pct, downloaded_bytes,
-                   total_bytes, updated_at
+                   total_bytes, updated_at, job_mode, artifact_source
             FROM update_jobs WHERE job_id = ?
             "#,
         )

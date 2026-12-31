@@ -3365,6 +3365,7 @@ impl TaskFlowRepo {
             r#"
             SELECT COUNT(*) FROM update_jobs
             WHERE role = 'AGENT' AND target_id = ?
+              AND COALESCE(job_mode, 'UPGRADE') != 'PRESTAGE'
               AND status NOT IN ('SUCCEEDED', 'ROLLED_BACK', 'FAILED', 'CANCELLED')
             "#,
         )

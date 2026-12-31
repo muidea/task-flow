@@ -1727,13 +1727,31 @@ pub fn build_direct_streaming_http_client(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    build_direct_streaming_http_client_with_headers(
+        user_agent,
+        connect_timeout,
+        read_timeout,
+        reqwest::header::HeaderMap::new(),
+    )
+}
+
+pub fn build_direct_streaming_http_client_with_headers(
+    user_agent: &str,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    default_headers: reqwest::header::HeaderMap,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
         .user_agent(user_agent)
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
         .tcp_keepalive(Some(Duration::from_secs(30)))
         .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
+        .no_proxy();
+    if !default_headers.is_empty() {
+        builder = builder.default_headers(default_headers);
+    }
+    builder
         .build()
         .map_err(|e| format!("build direct streaming HTTP client failed: {e}"))
 }

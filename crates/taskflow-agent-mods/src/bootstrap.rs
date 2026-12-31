@@ -457,6 +457,12 @@ fn resolve_config_file_maps(
         "control_url".into(),
         Value::String(resolved_control_url.clone()),
     );
+    if non_empty_str(&hb_cfg, "update_state_dir").is_none() {
+        hb_cfg.insert(
+            "update_state_dir".into(),
+            Value::String(update_state_dir.to_string_lossy().to_string()),
+        );
+    }
     rpc_cfg.insert("node_id".into(), Value::String(resolved_node_id.clone()));
     if let Some(ref zone) = opts.zone {
         hb_cfg.insert("zone".into(), Value::String(zone.clone()));
@@ -670,6 +676,7 @@ pub fn build_agent_runtime_spec(opts: AgentBootstrapOptions) -> Result<AgentRunt
         "workspace_root": workspace_root,
         "hosting_mode": opts.hosting_mode,
         "cluster_token": cluster_tok,
+        "update_state_dir": "./data/update-state",
     });
     let mut rpc_map = serde_json::Map::new();
     rpc_map.insert("listen_addr".into(), Value::String(listen_addr.clone()));

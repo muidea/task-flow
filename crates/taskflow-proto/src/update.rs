@@ -135,7 +135,7 @@ impl HostingMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum UpdateRole {
     Control,
@@ -335,6 +335,81 @@ pub struct ReleaseManifest {
     pub artifacts: BTreeMap<String, PlatformArtifacts>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct StagedArtifactSummary {
+    pub version: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum UpdateJobMode {
+    #[default]
+    Upgrade,
+    Prestage,
+}
+
+impl UpdateJobMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Upgrade => "UPGRADE",
+            Self::Prestage => "PRESTAGE",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "UPGRADE" => Some(Self::Upgrade),
+            "PRESTAGE" | "PRE_STAGE" | "PRE_DOWNLOAD" => Some(Self::Prestage),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ArtifactDownloadSource {
+    ExternalDownload,
+    ControlCacheHit,
+    InFlightCoalesced,
+    AgentPrestaged,
+}
+
+impl ArtifactDownloadSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ExternalDownload => "EXTERNAL_DOWNLOAD",
+            Self::ControlCacheHit => "CONTROL_CACHE_HIT",
+            Self::InFlightCoalesced => "IN_FLIGHT_COALESCED",
+            Self::AgentPrestaged => "AGENT_PRESTAGED",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "EXTERNAL_DOWNLOAD" => Some(Self::ExternalDownload),
+            "CONTROL_CACHE_HIT" => Some(Self::ControlCacheHit),
+            "IN_FLIGHT_COALESCED" => Some(Self::InFlightCoalesced),
+            "AGENT_PRESTAGED" => Some(Self::AgentPrestaged),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ArtifactCacheStats {
+    #[serde(default)]
+    pub external_downloads: u64,
+    #[serde(default)]
+    pub cache_hits: u64,
+    #[serde(default)]
+    pub coalesced_waits: u64,
+    #[serde(default)]
+    pub cached_platforms: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateJob {
     pub job_id: String,
@@ -361,6 +436,10 @@ pub struct UpdateJob {
     pub total_bytes: Option<u64>,
     #[serde(default)]
     pub updated_at: Option<String>,
+    #[serde(default)]
+    pub job_mode: UpdateJobMode,
+    #[serde(default)]
+    pub artifact_source: Option<ArtifactDownloadSource>,
 }
 
 impl Default for UpdateJob {
@@ -385,6 +464,8 @@ impl Default for UpdateJob {
             downloaded_bytes: None,
             total_bytes: None,
             updated_at: None,
+            job_mode: UpdateJobMode::Upgrade,
+            artifact_source: None,
         }
     }
 }
@@ -445,6 +526,35 @@ pub struct TriggerNodeUpdateRequest {
     pub allow_prerelease: Option<bool>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PrestageNodeUpdateRequest {
+    #[serde(default)]
+    pub target_version: Option<String>,
+    #[serde(default)]
+    pub allow_prerelease: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BatchPrestageNodesRequest {
+    #[serde(default)]
+    pub node_ids: Vec<String>,
+    #[serde(default)]
+    pub target_version: Option<String>,
+    #[serde(default)]
+    pub allow_prerelease: Option<bool>,
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchPrestageNodesResponse {
+    pub triggered: Vec<UpdateJob>,
+    #[serde(default)]
+    pub already_staged: Vec<String>,
+    #[serde(default)]
+    pub skipped: Vec<SkippedNodeUpdate>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -510,6 +620,18 @@ pub struct NodeUpdateOverview {
     pub supports_upgrade_prestage: bool,
     #[serde(default)]
     pub last_terminal_job: Option<UpdateJob>,
+    #[serde(default)]
+    pub can_prestage: bool,
+    #[serde(default)]
+    pub prestage_block_reason: Option<String>,
+    #[serde(default)]
+    pub prestaged_version: Option<String>,
+    #[serde(default)]
+    pub prestaged_sha256: Option<String>,
+    #[serde(default)]
+    pub prestaged_for_target: bool,
+    #[serde(default)]
+    pub artifact_cached_on_control: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -535,6 +657,8 @@ pub struct UpdateStatusResponse {
     pub recent_rollouts: Vec<UpdateRollout>,
     #[serde(default = "default_true")]
     pub min_compatible_control_satisfied: bool,
+    #[serde(default)]
+    pub artifact_cache_stats: ArtifactCacheStats,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -592,6 +716,8 @@ pub struct AgentUpgradeResponse {
     pub message: String,
     #[serde(default)]
     pub already_at_target: bool,
+    #[serde(default)]
+    pub reused_prestaged: bool,
 }
 
 #[cfg(test)]
@@ -689,5 +815,66 @@ mod tests {
             r#"{"accepted":true,"job_id":"UPD-1","hosting_mode":"systemd","message":"ok"}"#;
         let resp: AgentUpgradeResponse = serde_json::from_str(legacy_resp_json).unwrap();
         assert!(!resp.already_at_target);
+        assert!(!resp.reused_prestaged);
+        assert_eq!(parsed.job_mode, UpdateJobMode::Upgrade);
+        assert_eq!(parsed.artifact_source, None);
+
+        for mode in [UpdateJobMode::Upgrade, UpdateJobMode::Prestage] {
+            assert_eq!(UpdateJobMode::parse(mode.as_str()), Some(mode));
+        }
+        assert_eq!(
+            UpdateJobMode::parse("PRE_DOWNLOAD"),
+            Some(UpdateJobMode::Prestage)
+        );
+        for src in [
+            ArtifactDownloadSource::ExternalDownload,
+            ArtifactDownloadSource::ControlCacheHit,
+            ArtifactDownloadSource::InFlightCoalesced,
+            ArtifactDownloadSource::AgentPrestaged,
+        ] {
+            assert_eq!(ArtifactDownloadSource::parse(src.as_str()), Some(src));
+        }
+
+        let legacy_overview_json = r#"{
+            "node_id": "n-1",
+            "name": "N1",
+            "platform": "linux-x86_64",
+            "hosting_mode": "systemd",
+            "current_version": "0.1.0",
+            "update_available": true,
+            "hosted_task_count": 1,
+            "admin_status": "ONLINE",
+            "health_status": "HEALTHY",
+            "can_upgrade": false,
+            "block_reason": "busy",
+            "active_job": null
+        }"#;
+        let overview: NodeUpdateOverview = serde_json::from_str(legacy_overview_json).unwrap();
+        assert!(!overview.can_prestage);
+        assert!(!overview.prestaged_for_target);
+        assert!(!overview.artifact_cached_on_control);
+        assert_eq!(overview.prestage_block_reason, None);
+        assert_eq!(overview.prestaged_version, None);
+        assert_eq!(overview.prestaged_sha256, None);
+
+        let legacy_host_json = r#"{"hostname":"h1"}"#;
+        let host: crate::HostInfo = serde_json::from_str(legacy_host_json).unwrap();
+        assert!(host.staged_artifacts.is_empty());
+
+        let legacy_status_json = r#"{
+            "control_version": "0.1.0",
+            "control_platform": "linux-x86_64",
+            "control_hosting_mode": "manual",
+            "control_update_available": false,
+            "control_active_migrations": 0,
+            "control_active_job": null,
+            "github_repo": "muidea/task-flow",
+            "latest_release": null,
+            "last_checked_at": null,
+            "nodes": [],
+            "recent_jobs": []
+        }"#;
+        let status: UpdateStatusResponse = serde_json::from_str(legacy_status_json).unwrap();
+        assert_eq!(status.artifact_cache_stats, ArtifactCacheStats::default());
     }
 }
