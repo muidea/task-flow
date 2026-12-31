@@ -2333,3 +2333,485 @@ test('SI create-draft/create-todo/patch-finding immediately patch in place, pres
   assert.ok(calls.some(c => c[0] === 'get-run' && c[1] === 'SIR-FAST'));
   assert.ok(calls.some(c => c[0] === 'refresh-drafts-badge'));
 });
+
+test('RCY-0F5CCE5A17A3 F-01 & F-02: tokenized actionInFlight lock resists stale finally release and preserves settings tab / saving state', async () => {
+  const start = appSrc.indexOf('const SI_FINDING_STATUS_LABELS =');
+  const end = appSrc.indexOf("document.addEventListener('submit', async e => {", start);
+  assert.ok(start > 0 && end > start);
+  const snippet = appSrc.slice(start, end);
+
+  const domById = new Map();
+  const makeEl = (id, props = {}) => {
+    const cls = new Set();
+    const el = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      disabled: false,
+      scrollTop: 0,
+      classList: {
+        add: (...c) => c.forEach(x => cls.add(x)),
+        remove: (...c) => c.forEach(x => cls.delete(x)),
+        contains: c => cls.has(c),
+      },
+      querySelectorAll: () => [],
+      ...props,
+    };
+    domById.set(id, el);
+    return el;
+  };
+  const bodyEl = makeEl('si-modal-body', { scrollTop: 150 });
+  makeEl('si-modal-error');
+  makeEl('si-modal-tabs');
+  makeEl('si-modal-health-badge');
+  makeEl('si-modal-stage2-badge');
+  makeEl('si-modal-live-banner');
+  makeEl('si-trigger-btn');
+  makeEl('si-trigger-stage2-select');
+  makeEl('si-cancel-btn');
+
+  const listeners = {};
+  let summaryResolve1;
+  let todoResolve2;
+  let todoCalls = 0;
+  let patchFail = false;
+
+  const mkRun = () => ({
+    run_id: 'SIR-RACE',
+    trigger_kind: 'MANUAL',
+    active_turns_count: 1,
+    duration_ms: 50,
+    stage1_health_score: 90,
+    stage2_status: 'SKIPPED',
+    stage1_metrics: {},
+    findings: [
+      {
+        finding_fingerprint: 'fp-race',
+        dimension: 'PLATFORM_CODE',
+        code: 'CODE_R',
+        severity: 'P1',
+        title: 'Race item',
+        summary: 's',
+        affected_workspace_ids: ['WS-1'],
+        occurrences: 1,
+        status: 'OPEN',
+        linked_draft_id: null,
+        linked_todo_id: null,
+        evidence: {},
+      },
+    ],
+  });
+
+  const sandbox = {
+    state: {
+      activeTab: 'overview',
+      allWorkspaces: [],
+      nodes: [],
+      resources: [],
+      todoDrawer: { open: false },
+      selfInspectionSummary: { is_running: false, health_score: 90, open_findings_total: 1 },
+      selfInspection: {
+        open: true,
+        tab: 'findings',
+        dimFilter: 'all',
+        statusFilter: 'open',
+        classFilter: 'all',
+        loading: false,
+        triggering: false,
+        cancelling: false,
+        saving: false,
+        error: null,
+        runs: [],
+        selectedRun: mkRun(),
+        settings: { enabled: true },
+        loadSeq: 0,
+        summarySeq: 0,
+        actionInFlight: new Set(),
+      },
+    },
+    api: {
+      createSelfInspectionDraft: async () => ({ draft_id: 'DRF-RACE-1' }),
+      createSelfInspectionTodo: () => {
+        todoCalls++;
+        return new Promise(res => {
+          todoResolve2 = res;
+        });
+      },
+      patchSelfInspectionFinding: async () => {
+        if (patchFail) throw new Error('boom');
+        return { status: 'ACKNOWLEDGED', snoozed_until: null, note: null };
+      },
+      getSelfInspectionSummary: () =>
+        new Promise(res => {
+          summaryResolve1 = res;
+        }),
+      getSelfInspectionRun: async () => mkRun(),
+    },
+    draftsMod: { refreshDraftsBadge: async () => {} },
+    loadOverviewTodosSummary: async () => {},
+    renderOverview: () => {},
+    closeModal: () => {},
+    openModal: () => {},
+    switchTab: () => {},
+    setResourcesSubTab: () => {},
+    toast: () => {},
+    esc: s =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;'),
+    getSiHealthBadgeMeta: score => ({ text: `${score}`, cls: 'x' }),
+    SI_DIM_LABELS: { PLATFORM_CODE: '平台代码' },
+    SI_STAGE2_LABELS: { SKIPPED: '已跳过' },
+    document: {
+      getElementById: id => domById.get(id) || null,
+      addEventListener: (ev, fn) => {
+        listeners[ev] = fn;
+      },
+    },
+    window: { confirm: () => true, prompt: () => '' },
+    setTimeout,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(snippet, sandbox);
+
+  // [F-01] Handler 1 (create-draft) finishes write, releases lock #1, awaits summaryResolve1.
+  const p1 = listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: k =>
+          k === 'data-si-action' ? 'create-draft' : k === 'data-si-fp' ? 'fp-race' : null,
+      }),
+    },
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(sandbox.state.selfInspection.actionInFlight.has('fp-race'), false);
+
+  // Handler 2 (create-todo) acquires lock #2 on the SAME fp-race while handler 1 is still awaiting refresh.
+  const p2 = listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: k =>
+          k === 'data-si-action' ? 'create-todo' : k === 'data-si-fp' ? 'fp-race' : null,
+      }),
+    },
+  });
+  await Promise.resolve();
+  assert.equal(todoCalls, 1);
+  assert.equal(sandbox.state.selfInspection.actionInFlight.has('fp-race'), true);
+
+  // Handler 1 finishes its silent refresh & exits finally: MUST NOT clear handler 2's lock!
+  summaryResolve1({ is_running: false, health_score: 90, open_findings_total: 1 });
+  await p1;
+  assert.equal(
+    sandbox.state.selfInspection.actionInFlight.has('fp-race'),
+    true,
+    'stale handler 1 finally must not delete lock #2 held by handler 2'
+  );
+  // 3rd duplicate click while handler 2 is active must be rejected.
+  await listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: k =>
+          k === 'data-si-action' ? 'create-todo' : k === 'data-si-fp' ? 'fp-race' : null,
+      }),
+    },
+  });
+  assert.equal(todoCalls, 1);
+
+  // resetSelfInspectionModalState() must not clear in-flight token entry.
+  assert.ok(sandbox.state.selfInspection.actionInFlightKinds.has('fp-race'));
+  sandbox.resetSelfInspectionModalState();
+  assert.ok(sandbox.state.selfInspection.actionInFlightKinds.has('fp-race'));
+
+  // Release handler 2 and ensure lock clears cleanly.
+  todoResolve2({ todo_id: 'TD-RACE-2' });
+  await p2;
+  assert.equal(sandbox.state.selfInspection.actionInFlight.has('fp-race'), false);
+  assert.equal(sandbox.state.selfInspection.actionInFlightKinds.has('fp-race'), false);
+
+  // [F-02] Background silent refresh & action finally must NOT wipe settings tab or saving state.
+  sandbox.state.selfInspection.open = true;
+  sandbox.state.selfInspection.tab = 'settings';
+  sandbox.state.selfInspection.saving = false;
+  sandbox.state.selfInspection.selectedRun = mkRun();
+  const sentinelHtml = '<form id="si-settings-form"><input id="unsaved-sentinel" value="dirty"></form>';
+  bodyEl.innerHTML = sentinelHtml;
+
+  const pDraftSettings = listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: k =>
+          k === 'data-si-action' ? 'create-draft' : k === 'data-si-fp' ? 'fp-race' : null,
+      }),
+    },
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(bodyEl.innerHTML, sentinelHtml, 'early create-draft rerender must spare settings form');
+  summaryResolve1({ is_running: false, health_score: 77, open_findings_total: 1 });
+  await pDraftSettings;
+  assert.equal(bodyEl.innerHTML, sentinelHtml, 'silent refresh finally must spare settings form');
+  assert.equal(domById.get('si-modal-health-badge').textContent, '关注 77');
+
+  // Action failure finally while on settings tab also spares bodyEl.
+  patchFail = true;
+  await listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: k =>
+          k === 'data-si-action'
+            ? 'patch-finding'
+            : k === 'data-si-patch'
+              ? 'ACK'
+              : k === 'data-si-fp'
+                ? 'fp-race'
+                : null,
+      }),
+    },
+  });
+  assert.equal(bodyEl.innerHTML, sentinelHtml, 'failure finally must spare settings form');
+
+  // saving=true on findings tab also skips rewriting #si-modal-body.
+  sandbox.state.selfInspection.tab = 'findings';
+  sandbox.state.selfInspection.saving = true;
+  bodyEl.innerHTML = '<div id="saving-sentinel">keep</div>';
+  const pSaving = sandbox.refreshSelfInspectionModalData({
+    silent: true,
+    preserveScroll: true,
+    findingMutationOnly: true,
+  });
+  summaryResolve1({ is_running: false, health_score: 66, open_findings_total: 1 });
+  await pSaving;
+  assert.equal(bodyEl.innerHTML, '<div id="saving-sentinel">keep</div>');
+  assert.equal(domById.get('si-modal-health-badge').textContent, '关注 66');
+});
+
+test('RCY-0F5CCE5A17A3 F-03: initDraftsModule openDraftDetail(syncInbox) maps CAPTURED/TRIAGED/DISPATCHED, resets filters & pagination, resets scrollTop, and highlights card', async () => {
+  const domById = new Map();
+  const cardHighlights = new Map();
+  let scrolledCard = null;
+  const makeEl = (id, props = {}) => {
+    const cls = new Set();
+    const el = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      className: '',
+      scrollTop: 0,
+      attrs: {},
+      setAttribute(k, v) {
+        this.attrs[k] = String(v);
+      },
+      getAttribute(k) {
+        return this.attrs[k] ?? null;
+      },
+      classList: {
+        add: (...c) => c.forEach(x => cls.add(x)),
+        remove: (...c) => c.forEach(x => cls.delete(x)),
+        toggle: (c, force) => (force === undefined ? (cls.has(c) ? cls.delete(c) : cls.add(c)) : force ? cls.add(c) : cls.delete(c)),
+        contains: c => cls.has(c),
+      },
+      addEventListener: () => {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      ...props,
+    };
+    domById.set(id, el);
+    return el;
+  };
+  makeEl('draft-detail-drawer');
+  const detailBody = makeEl('draft-detail-body', { scrollTop: 240 });
+  makeEl('draft-detail-foot');
+  makeEl('dd-id');
+  makeEl('dd-heading');
+  makeEl('draft-filter-domain', { value: 'WORK' });
+  makeEl('draft-filter-kind', { value: 'ISSUE' });
+  makeEl('draft-filter-workspace', { value: 'WS-1' });
+  makeEl('draft-filter-search', { value: 'needle' });
+  makeEl('draft-filter-att-btn');
+  makeEl('draft-subtabs');
+  const listEl = makeEl('draft-list', {
+    querySelector: sel => {
+      const m = /^\[data-draft-card="([^"]+)"\]$/.exec(sel);
+      if (!m) return null;
+      const did = m[1];
+      const set = cardHighlights.get(did) || new Set();
+      cardHighlights.set(did, set);
+      return {
+        classList: {
+          add: c => set.add(c),
+          remove: c => set.delete(c),
+          contains: c => set.has(c),
+        },
+        scrollIntoView: () => {
+          scrolledCard = did;
+        },
+      };
+    },
+  });
+  makeEl('draft-kpis');
+  makeEl('draft-empty');
+  makeEl('nav-drafts-badge');
+
+  const listeners = {};
+  const listQueries = [];
+  const draftsById = {
+    'DRF-CAP-1': {
+      draft_id: 'DRF-CAP-1',
+      status: 'CAPTURED',
+      title: 'Captured draft',
+      raw_content: 'raw',
+      triage_status: 'PENDING',
+      created_at: '2026-12-31T00:00:00Z',
+      updated_at: '2026-12-31T00:00:00Z',
+    },
+    'DRF-TRI-1': {
+      draft_id: 'DRF-TRI-1',
+      status: 'TRIAGED',
+      title: 'Triaged draft',
+      raw_content: 'raw',
+      triage_status: 'DONE',
+      created_at: '2026-12-31T00:00:00Z',
+      updated_at: '2026-12-31T00:00:00Z',
+    },
+    'DRF-DISP-1': {
+      draft_id: 'DRF-DISP-1',
+      status: 'DISPATCHED',
+      title: 'Dispatched draft',
+      raw_content: 'raw',
+      triage_status: 'DONE',
+      dispatched_workspace_id: 'WS-1',
+      created_at: '2026-12-31T00:00:00Z',
+      updated_at: '2026-12-31T00:00:00Z',
+    },
+  };
+
+  const sandbox = {
+    console,
+    Date,
+    Math,
+    URLSearchParams,
+    setTimeout: fn => {
+      // Do not keep event loop open with 2400ms highlight cleanup timers.
+      return { fn };
+    },
+    clearTimeout: () => {},
+    document: {
+      activeElement: null,
+      getElementById: id => domById.get(id) || null,
+      addEventListener: (ev, fn) => {
+        listeners[ev] = fn;
+      },
+      querySelectorAll: () => [],
+    },
+    window: { addEventListener: () => {} },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(
+    draftsSrc.replace(/export\s+function\s+initDraftsModule/, 'function initDraftsModule'),
+    sandbox,
+    { filename: 'drafts.js' }
+  );
+
+  const draftsMod = sandbox.initDraftsModule({
+    api: {
+      getDraft: async id => draftsById[id],
+      listDrafts: async q => {
+        listQueries.push(JSON.parse(JSON.stringify(q)));
+        return { entries: Object.values(draftsById), counts: { pending: 2, dispatched: 1, all: 3 } };
+      },
+      getDraftTriageSettings: async () => ({ mode: 'RULES_ONLY' }),
+    },
+    state: { activeTab: 'drafts', allWorkspaces: [{ workspace_id: 'WS-1', name: 'WS One' }], workspaces: [] },
+    esc: s =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;'),
+    toast: () => {},
+    openModal: () => {},
+    closeModal: () => {},
+    openConfirm: () => Promise.resolve(true),
+    copyTextWithFallback: () => Promise.resolve(true),
+    refreshData: async () => {},
+    openWorkspaceFiles: async () => {},
+    openLiveConsole: async () => {},
+    openCreateWorkspacePrefill: () => {},
+    getActiveWorkspaceId: () => '',
+  });
+
+  // Dirty subTab, execState, filters, pagination (pageLimit=100 & exhausted=true via load-more), and scrollTop=240.
+  await listeners.click({
+    target: { id: 'x', closest: sel => (sel === '[data-draft-subtab]' ? { dataset: { draftSubtab: 'DISPATCHED' } } : null) },
+  });
+  await listeners.click({
+    target: { id: 'x', closest: sel => (sel === '[data-draft-exec]' ? { dataset: { draftExec: 'RUNNING' } } : null) },
+  });
+  await listeners.click({
+    target: { id: 'draft-load-more-btn', closest: () => null },
+  });
+  await listeners.click({
+    target: { id: 'draft-load-more-btn', closest: () => null },
+  });
+  assert.equal(listQueries[listQueries.length - 1].limit, 150);
+  await listeners.click({
+    target: { id: 'x', closest: sel => (sel === '[data-draft-subtab]' ? { dataset: { draftSubtab: 'COMPLETED' } } : null) },
+  });
+  await listeners.click({
+    target: { id: 'draft-load-more-btn', closest: () => null },
+  });
+  assert.equal(listQueries[listQueries.length - 1].limit, 100);
+  domById.get('draft-filter-domain').value = 'WORK';
+  domById.get('draft-filter-kind').value = 'ISSUE';
+  domById.get('draft-filter-search').value = 'needle';
+  detailBody.scrollTop = 240;
+
+  // CAPTURED -> PENDING, filters & pageLimit=50 reset, detail scrollTop=0, card highlighted.
+  listQueries.length = 0;
+  await draftsMod.openDraftDetail('DRF-CAP-1', { syncInbox: true });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(detailBody.scrollTop, 0);
+  assert.equal(listQueries[listQueries.length - 1].status, 'PENDING');
+  assert.equal(listQueries[listQueries.length - 1].limit, 50);
+  assert.equal(listQueries[listQueries.length - 1].exec_state, undefined);
+  assert.equal(listQueries[listQueries.length - 1].domain, undefined);
+  assert.equal(listQueries[listQueries.length - 1].kind, undefined);
+  assert.equal(listQueries[listQueries.length - 1].matched_workspace_id, undefined);
+  assert.equal(listQueries[listQueries.length - 1].q, undefined);
+  assert.equal(listQueries[listQueries.length - 1].has_attachments, undefined);
+  assert.equal(domById.get('draft-filter-domain').value, 'ALL');
+  assert.equal(domById.get('draft-filter-kind').value, 'ALL');
+  assert.equal(domById.get('draft-filter-search').value, '');
+  assert.equal(scrolledCard, 'DRF-CAP-1');
+  assert.ok(cardHighlights.get('DRF-CAP-1')?.has('todo-jump-highlight'));
+  assert.ok(listEl.innerHTML.includes('DRF-CAP-1'));
+
+  // TRIAGED -> PENDING.
+  detailBody.scrollTop = 120;
+  listQueries.length = 0;
+  await draftsMod.openDraftDetail('DRF-TRI-1', { syncInbox: true });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(detailBody.scrollTop, 0);
+  assert.equal(listQueries[listQueries.length - 1].status, 'PENDING');
+  assert.equal(listQueries[listQueries.length - 1].limit, 50);
+  assert.equal(scrolledCard, 'DRF-TRI-1');
+
+  // DISPATCHED -> DISPATCHED.
+  listQueries.length = 0;
+  await draftsMod.openDraftDetail('DRF-DISP-1', { syncInbox: true });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(listQueries[listQueries.length - 1].status, 'DISPATCHED');
+  assert.equal(listQueries[listQueries.length - 1].limit, 50);
+  assert.equal(scrolledCard, 'DRF-DISP-1');
+});

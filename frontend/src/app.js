@@ -52204,7 +52204,6 @@ function resetSelfInspectionModalState() {
   state.selfInspection.classFilter = 'all';
   state.selfInspection.pendingLatestRunId = null;
   state.selfInspection.stepsExpanded = false;
-  state.selfInspection.actionInFlightKinds?.clear?.();
   if (!state.selfInspectionSummary?.is_running) {
     stopSiLiveTimers();
   } else if (state.activeTab !== 'overview') {
@@ -52344,6 +52343,32 @@ async function openSelfInspectionModal() {
   await refreshSelfInspectionModalData();
 }
 
+function getSiActionInFlightKind(fp) {
+  const entry = state.selfInspection?.actionInFlightKinds?.get?.(fp);
+  return typeof entry === 'string' ? entry : entry?.kind || '';
+}
+
+function acquireSiFindingLock(fp, kind) {
+  const token = (state.selfInspection.actionInFlightSeq =
+    (state.selfInspection.actionInFlightSeq || 0) + 1);
+  state.selfInspection.actionInFlight.add(fp);
+  if (!state.selfInspection.actionInFlightKinds) {
+    state.selfInspection.actionInFlightKinds = new Map();
+  }
+  state.selfInspection.actionInFlightKinds.set(fp, { token, kind });
+  return token;
+}
+
+function releaseSiFindingLock(fp, token) {
+  const entry = state.selfInspection?.actionInFlightKinds?.get?.(fp);
+  if (entry && typeof entry === 'object' && entry.token !== token) {
+    return false;
+  }
+  state.selfInspection.actionInFlight.delete(fp);
+  state.selfInspection.actionInFlightKinds?.delete?.(fp);
+  return true;
+}
+
 function patchSiFindingInSelectedRun(fp, updater) {
   const list = state.selfInspection?.selectedRun?.findings;
   if (!fp || !Array.isArray(list) || typeof updater !== 'function') return false;
@@ -52365,6 +52390,19 @@ function renderSelfInspectionModalPreservingScroll() {
     if (nextBodyEl && !state.selfInspection?.loading) {
       nextBodyEl.scrollTop = prevScroll;
     }
+  }
+}
+
+function renderSiModalBodySafe(opts = {}) {
+  if (!state.selfInspection?.open) return;
+  if (state.selfInspection.tab === 'settings' || state.selfInspection.saving) {
+    patchSiModalHeaderAndBanner();
+    return;
+  }
+  if (opts?.preserveScroll) {
+    renderSelfInspectionModalPreservingScroll();
+  } else {
+    renderSelfInspectionModal();
   }
 }
 
@@ -52450,7 +52488,14 @@ async function refreshSelfInspectionModalData(opts = {}) {
   } finally {
     if (reqSeq === state.selfInspection.loadSeq && state.selfInspection.open) {
       state.selfInspection.loading = false;
-      rerenderModal();
+      if (
+        state.selfInspection.saving ||
+        ((silent || findingMutationOnly) && state.selfInspection.tab === 'settings')
+      ) {
+        patchSiModalHeaderAndBanner();
+      } else {
+        rerenderModal();
+      }
     }
     if (state.activeTab === 'overview') {
       if (silent && typeof patchSiOverviewCardInPlace === 'function') {
@@ -52653,7 +52698,10 @@ function renderSiFindingsTabHtml() {
                 ? 'bg-amber-50 text-amber-800 border-amber-200'
                 : 'bg-slate-100 text-slate-700 border-slate-200';
           const busy = si.actionInFlight.has(f.finding_fingerprint);
-          const inFlightKind = si.actionInFlightKinds?.get?.(f.finding_fingerprint) || '';
+          const inFlightKind =
+            typeof getSiActionInFlightKind === 'function'
+              ? getSiActionInFlightKind(f.finding_fingerprint)
+              : '';
           const statusBadgeCls =
             typeof getSiFindingStatusBadgeCls === 'function'
               ? getSiFindingStatusBadgeCls(f.status)
@@ -53241,15 +53289,16 @@ document.addEventListener('click', async e => {
     ) {
       return;
     }
-    state.selfInspection.actionInFlight.add(fp);
-    if (!state.selfInspection.actionInFlightKinds) {
-      state.selfInspection.actionInFlightKinds = new Map();
-    }
-    state.selfInspection.actionInFlightKinds.set(fp, 'quick-clean-tmp');
-    renderSelfInspectionModalPreservingScroll();
+    const lockToken = acquireSiFindingLock(fp, 'quick-clean-tmp');
+    let releasedInFlightLock = false;
+    renderSiModalBodySafe({ preserveScroll: true });
     try {
       const resp = await api.cleanWorkspaceTmp(wsId);
       toast(`已清理 ${wsId} 临时目录，释放 ${esc(String(resp?.freed_bytes ?? resp?.reclaimed_bytes ?? 0))} B`);
+      if (releaseSiFindingLock(fp, lockToken)) {
+        releasedInFlightLock = true;
+      }
+      renderSiModalBodySafe({ preserveScroll: true });
       await refreshSelfInspectionModalData({
         silent: true,
         preserveScroll: true,
@@ -53259,9 +53308,9 @@ document.addEventListener('click', async e => {
       state.selfInspection.error = err?.message || '清理临时目录失败';
       toast(`清理临时目录失败: ${state.selfInspection.error}`, true);
     } finally {
-      state.selfInspection.actionInFlight.delete(fp);
-      state.selfInspection.actionInFlightKinds?.delete?.(fp);
-      if (state.selfInspection.open) renderSelfInspectionModalPreservingScroll();
+      if (!releasedInFlightLock && releaseSiFindingLock(fp, lockToken)) {
+        renderSiModalBodySafe({ preserveScroll: true });
+      }
     }
     return;
   }
@@ -53294,12 +53343,9 @@ document.addEventListener('click', async e => {
   }
   const fp = btn.getAttribute('data-si-fp');
   if (!fp || state.selfInspection.actionInFlight.has(fp)) return;
-  state.selfInspection.actionInFlight.add(fp);
-  if (!state.selfInspection.actionInFlightKinds) {
-    state.selfInspection.actionInFlightKinds = new Map();
-  }
-  state.selfInspection.actionInFlightKinds.set(fp, action);
-  renderSelfInspectionModalPreservingScroll();
+  const lockToken = acquireSiFindingLock(fp, action);
+  let releasedInFlightLock = false;
+  renderSiModalBodySafe({ preserveScroll: true });
   try {
     if (action === 'patch-finding') {
       const patchAction = btn.getAttribute('data-si-patch');
@@ -53336,9 +53382,10 @@ document.addEventListener('click', async e => {
         }
       });
       state.selfInspection.error = null;
-      state.selfInspection.actionInFlight.delete(fp);
-      state.selfInspection.actionInFlightKinds?.delete?.(fp);
-      renderSelfInspectionModalPreservingScroll();
+      if (releaseSiFindingLock(fp, lockToken)) {
+        releasedInFlightLock = true;
+      }
+      renderSiModalBodySafe({ preserveScroll: true });
       toast('已更新自检发现状态');
       await Promise.all([
         refreshSelfInspectionModalData({
@@ -53357,9 +53404,10 @@ document.addEventListener('click', async e => {
         if (resp?.draft_id) f.linked_draft_id = resp.draft_id;
       });
       state.selfInspection.error = null;
-      state.selfInspection.actionInFlight.delete(fp);
-      state.selfInspection.actionInFlightKinds?.delete?.(fp);
-      renderSelfInspectionModalPreservingScroll();
+      if (releaseSiFindingLock(fp, lockToken)) {
+        releasedInFlightLock = true;
+      }
+      renderSiModalBodySafe({ preserveScroll: true });
       toast(`已转为 TRIAGED 草案 ${resp?.draft_id || ''}`);
       await Promise.all([
         refreshSelfInspectionModalData({
@@ -53377,9 +53425,10 @@ document.addEventListener('click', async e => {
         if (resp?.todo_id) f.linked_todo_id = resp.todo_id;
       });
       state.selfInspection.error = null;
-      state.selfInspection.actionInFlight.delete(fp);
-      state.selfInspection.actionInFlightKinds?.delete?.(fp);
-      renderSelfInspectionModalPreservingScroll();
+      if (releaseSiFindingLock(fp, lockToken)) {
+        releasedInFlightLock = true;
+      }
+      renderSiModalBodySafe({ preserveScroll: true });
       toast(`已转为待办 ${resp?.todo_id || ''}`);
       await Promise.all([
         refreshSelfInspectionModalData({
@@ -53411,9 +53460,9 @@ document.addEventListener('click', async e => {
       }
     }
   } finally {
-    state.selfInspection.actionInFlight.delete(fp);
-    state.selfInspection.actionInFlightKinds?.delete?.(fp);
-    if (state.selfInspection.open) renderSelfInspectionModalPreservingScroll();
+    if (!releasedInFlightLock && releaseSiFindingLock(fp, lockToken)) {
+      renderSiModalBodySafe({ preserveScroll: true });
+    }
   }
 });
 

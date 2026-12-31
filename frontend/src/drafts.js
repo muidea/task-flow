@@ -2227,7 +2227,7 @@ export function initDraftsModule(ctx) {
       if (bodyEl) bodyEl.scrollTop = 0;
       if (opts?.syncInbox && d?.draft_id) {
         const statusToSubTab = {
-          RAW: 'PENDING',
+          CAPTURED: 'PENDING',
           TRIAGED: 'PENDING',
           DISPATCHED: 'DISPATCHED',
           COMPLETED: 'COMPLETED',
@@ -2251,6 +2251,8 @@ export function initDraftsModule(ctx) {
           ds.workspace = 'ALL';
           ds.hasAttachments = false;
           ds.search = '';
+          ds.pageLimit = 50;
+          ds.exhausted = false;
           ds._lastInboxSig = '';
           clearTimeout(ds.searchTimer);
           const domainEl = document.getElementById('draft-filter-domain');
