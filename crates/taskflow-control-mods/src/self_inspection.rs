@@ -12114,9 +12114,9 @@ mod tests {
             Some(&json!(true)),
             "overflow eligible ACKNOWLEDGED finding gets stage2_skipped_budget"
         );
-        for i in 0..4 {
+        for (i, f) in findings.iter().enumerate().take(4) {
             assert!(
-                findings[i].evidence.get("stage2_skipped_budget").is_none(),
+                f.evidence.get("stage2_skipped_budget").is_none(),
                 "excluded status at idx={i} must not carry stale stage2_skipped_budget"
             );
         }
@@ -12143,8 +12143,10 @@ mod tests {
         // When every finding is suppressed, selection is empty and Stage 2 should not trigger.
         let mut all_suppressed = vec![findings[0].clone(), findings[1].clone()];
         assert!(select_stage2_top_k_findings(&mut all_suppressed, 8).is_empty());
-        let mut cfg = SelfInspectionSettings::default();
-        cfg.stage2_mode = SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs;
+        let cfg = SelfInspectionSettings {
+            stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            ..Default::default()
+        };
         assert_eq!(
             should_trigger_stage2(
                 &cfg,
