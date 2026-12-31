@@ -19509,6 +19509,225 @@ async fn probe_workspace_governance_preflight(
     }
 }
 
+async fn probe_workspace_governance_marker_warnings(
+    s: &HttpState,
+    ws: &Workspace,
+    node_id: &str,
+    gov: &WorkspaceGovernanceResponse,
+) -> Vec<taskflow_proto::GovernanceBindMarkerWarning> {
+    use std::collections::BTreeSet;
+    use taskflow_proto::{
+        AgentVerifyPathItem, AgentVerifyPathKind, AgentVerifyPathsRequest,
+        AgentVerifyPathsResponse, GovernanceBindMarkerWarning, GuardCwdScope,
+    };
+
+    let Some(pds) = ws.process_data_store.as_ref().filter(|p| p.enabled) else {
+        return Vec::new();
+    };
+    let Some(ref eff) = gov.effective_policy else {
+        return Vec::new();
+    };
+    if eff.guard_rules.is_empty() || !s.transport.is_tunnel_connected(node_id).await {
+        return Vec::new();
+    }
+
+    struct ProfileMarkerGroup {
+        profile_name: String,
+        rule_ids: Vec<String>,
+        expected_markers: Vec<String>,
+        probe_paths: BTreeSet<String>,
+    }
+
+    let profile_names: BTreeMap<&str, &str> = gov
+        .bindings
+        .iter()
+        .map(|b| (b.profile_id.as_str(), b.profile_name.as_str()))
+        .collect();
+    let is_multi = pds.is_multi_repo();
+    if !is_multi && pds.sync_policy == DataRepoSyncPolicy::ReadOnlyPull {
+        return Vec::new();
+    }
+    let writable_mounts: Vec<String> = if is_multi {
+        pds.effective_repos()
+            .into_iter()
+            .filter(|r| r.enabled && r.sync_policy != DataRepoSyncPolicy::ReadOnlyPull)
+            .map(|r| {
+                r.effective_mount_path()
+                    .replace('\\', "/")
+                    .trim_matches('/')
+                    .to_string()
+            })
+            .filter(|m| !m.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if is_multi && writable_mounts.is_empty() {
+        return Vec::new();
+    }
+
+    let mut groups: BTreeMap<String, ProfileMarkerGroup> = BTreeMap::new();
+    for rule in &eff.guard_rules {
+        if !rule.auto_run
+            || !matches!(
+                rule.cwd_scope,
+                GuardCwdScope::DataRepo | GuardCwdScope::DataRoot
+            )
+        {
+            continue;
+        }
+        let norm_markers = taskflow_proto::normalize_repo_marker_files(&rule.repo_marker_files);
+        if norm_markers.is_empty() {
+            continue;
+        }
+        let entry = groups
+            .entry(rule.source_profile_id.clone())
+            .or_insert_with(|| ProfileMarkerGroup {
+                profile_name: profile_names
+                    .get(rule.source_profile_id.as_str())
+                    .copied()
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or(&rule.source_profile_id)
+                    .to_string(),
+                rule_ids: Vec::new(),
+                expected_markers: Vec::new(),
+                probe_paths: BTreeSet::new(),
+            });
+        if !entry.rule_ids.contains(&rule.rule_id) {
+            entry.rule_ids.push(rule.rule_id.clone());
+        }
+        for marker in norm_markers {
+            if !entry.expected_markers.contains(&marker) {
+                entry.expected_markers.push(marker.clone());
+            }
+            if is_multi {
+                for mount in &writable_mounts {
+                    entry.probe_paths.insert(format!("{mount}/{marker}"));
+                }
+                if rule.cwd_scope == GuardCwdScope::DataRoot {
+                    entry.probe_paths.insert(marker);
+                }
+            } else {
+                entry.probe_paths.insert(marker);
+            }
+        }
+    }
+    if groups.is_empty() {
+        return Vec::new();
+    }
+
+    let has_gov_frontend_web = groups.contains_key("gov-frontend-web");
+    let mut pkg_json_paths: BTreeSet<String> = BTreeSet::new();
+    if has_gov_frontend_web {
+        if is_multi {
+            for mount in &writable_mounts {
+                pkg_json_paths.insert(format!("{mount}/package.json"));
+            }
+        } else {
+            pkg_json_paths.insert("package.json".to_string());
+        }
+    }
+
+    const MAX_PROBE_ITEMS: usize = 256;
+    let mut all_paths: BTreeSet<String> = BTreeSet::new();
+    let mut truncated = false;
+    for g in groups.values() {
+        for p in &g.probe_paths {
+            if all_paths.len() >= MAX_PROBE_ITEMS {
+                truncated = true;
+                break;
+            }
+            all_paths.insert(p.clone());
+        }
+        if truncated {
+            break;
+        }
+    }
+    for p in &pkg_json_paths {
+        if all_paths.len() >= MAX_PROBE_ITEMS {
+            break;
+        }
+        all_paths.insert(p.clone());
+    }
+    if all_paths.is_empty() {
+        return Vec::new();
+    }
+
+    let req = AgentVerifyPathsRequest {
+        work_dir: Some(ws.work_dir.clone()),
+        items: all_paths
+            .iter()
+            .map(|p| AgentVerifyPathItem {
+                path: p.clone(),
+                kind: AgentVerifyPathKind::FileOrDir,
+            })
+            .collect(),
+    };
+    let rpc_path = format!(
+        "/agent/v1/workspaces/{}/files/verify-paths",
+        ws.workspace_id
+    );
+    let resp = match s
+        .transport
+        .post_json(node_id, &rpc_path, &req, Some(Duration::from_secs(5)))
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => return Vec::new(),
+    };
+    let parsed: AgentVerifyPathsResponse = match resp.json().await {
+        Ok(p) => p,
+        Err(_) => return Vec::new(),
+    };
+    if parsed.results.is_empty()
+        || parsed
+            .results
+            .iter()
+            .all(|r| r.reason.as_deref() == Some("root unavailable"))
+    {
+        return Vec::new();
+    }
+
+    let matched_data_paths: BTreeSet<String> = parsed
+        .results
+        .into_iter()
+        .filter(|r| r.exists && r.scope.as_deref() == Some("data"))
+        .map(|r| r.path)
+        .collect();
+    let package_json_matched = pkg_json_paths
+        .iter()
+        .any(|p| matched_data_paths.contains(p));
+
+    let mut warnings = Vec::new();
+    for (profile_id, g) in groups {
+        if g.probe_paths.iter().any(|p| !all_paths.contains(p)) {
+            continue;
+        }
+        if g.probe_paths.iter().any(|p| matched_data_paths.contains(p)) {
+            continue;
+        }
+        let suggested_profile_id = (profile_id == "gov-frontend-web" && package_json_matched)
+            .then(|| "gov-node-web-project".to_string());
+        let mut message = format!(
+            "数据目录未命中该规程全部 {} 条门禁规则的特征文件（{}），运行期将被 SKIPPED_NO_MATCH 跳过",
+            g.rule_ids.len(),
+            g.expected_markers.join(", ")
+        );
+        if let Some(ref sug) = suggested_profile_id {
+            message.push_str(&format!("；检测到 package.json，建议改绑 {sug}"));
+        }
+        warnings.push(GovernanceBindMarkerWarning {
+            profile_id,
+            profile_name: g.profile_name,
+            rule_ids: g.rule_ids,
+            expected_markers: g.expected_markers,
+            message,
+            suggested_profile_id,
+        });
+    }
+    warnings
+}
+
 async fn put_workspace_governance_bindings(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -19544,6 +19763,7 @@ async fn put_workspace_governance_bindings(
         None
     };
     let mut preflight = None;
+    let mut marker_warnings = Vec::new();
     if let Some(ref eff) = governance.effective_policy
         && !eff.guard_rules.is_empty()
         && let Ok(ws) = lease.get_workspace(&ws_id).await
@@ -19560,16 +19780,21 @@ async fn put_workspace_governance_bindings(
             && !taskflow_proto::is_sim_endpoint(ep)
             && nv.node.admin_status == NodeAdminStatus::Online
             && nv.node.health_status == NodeHealthStatus::Healthy
-            && let PreflightProbeOutcome::Ok(pf) =
-                probe_workspace_governance_preflight(&s, node_id, eff, false).await
         {
-            preflight = Some(pf);
+            if let PreflightProbeOutcome::Ok(pf) =
+                probe_workspace_governance_preflight(&s, node_id, eff, false).await
+            {
+                preflight = Some(pf);
+            }
+            marker_warnings =
+                probe_workspace_governance_marker_warnings(&s, &ws, node_id, &governance).await;
         }
     }
     Ok(Json(PutWorkspaceGovernanceBindingsResponse {
         governance,
         sync_result,
         preflight,
+        marker_warnings,
     }))
 }
 

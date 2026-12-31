@@ -220,7 +220,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
         BuiltinSeed {
             profile_id: "gov-frontend-web",
             slug: "frontend-web",
-            name: "Web 前端质量守卫",
+            name: "TaskFlow 零构建前端质量守卫",
             category: GovernanceProfileCategory::Stack,
             tags: &["frontend", "csp", "modal", "ui"],
             description: "面向 TaskFlow 风格零构建 frontend/ 原生 Web 布局的 CSP 零内联脚本守卫、语法单测门禁与交互自检（不适用于 Astro/Vite/Umi 等 package.json 工程）。",
@@ -669,15 +669,27 @@ impl TaskFlowRepo {
             validate_governance_slug(seed.slug).map_err(TaskFlowError::Internal)?;
             validate_governance_profile_spec(&seed.spec).map_err(TaskFlowError::Internal)?;
 
-            let exists: Option<(i64, String)> = sqlx::query_as(
-                "SELECT revision, spec_json FROM governance_profiles WHERE profile_id = ? OR slug = ? LIMIT 1",
+            let exists: Option<(i64, String, String)> = sqlx::query_as(
+                "SELECT revision, name, spec_json FROM governance_profiles WHERE profile_id = ? OR slug = ? LIMIT 1",
             )
             .bind(seed.profile_id)
             .bind(seed.slug)
             .fetch_optional(&mut *tx)
             .await
             .map_err(db_err)?;
-            if let Some((_existing_rev, existing_spec_json)) = exists {
+            if let Some((_existing_rev, existing_name, existing_spec_json)) = exists {
+                if seed.profile_id == "gov-frontend-web" && existing_name == "Web 前端质量守卫"
+                {
+                    sqlx::query(
+                        "UPDATE governance_profiles SET name = ?, updated_at = ? WHERE profile_id = ?",
+                    )
+                    .bind(seed.name)
+                    .bind(&now)
+                    .bind(seed.profile_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                }
                 if matches!(
                     seed.profile_id,
                     "gov-core-engineering"
@@ -6854,5 +6866,47 @@ mod tests {
             "expected warning for mixed-case Auto_Review_Mode, got: {:?}",
             tune_out.warnings
         );
+    }
+
+    #[tokio::test]
+    async fn gov_frontend_web_display_name_clarified_and_respects_custom_rename() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let detail = repo
+            .get_governance_profile_detail("gov-frontend-web")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.profile.slug, "frontend-web");
+        assert_eq!(detail.profile.name, "TaskFlow 零构建前端质量守卫");
+
+        // Legacy default display name upgrades automatically on re-seed.
+        sqlx::query(
+            "UPDATE governance_profiles SET name = 'Web 前端质量守卫' WHERE profile_id = 'gov-frontend-web'",
+        )
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        repo.seed_builtin_governance_profiles().await.unwrap();
+        let upgraded = repo
+            .get_governance_profile_detail("gov-frontend-web")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(upgraded.profile.name, "TaskFlow 零构建前端质量守卫");
+
+        // Custom admin-edited name must NOT be overwritten on re-seed.
+        sqlx::query(
+            "UPDATE governance_profiles SET name = '团队自定义前端守卫' WHERE profile_id = 'gov-frontend-web'",
+        )
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        repo.seed_builtin_governance_profiles().await.unwrap();
+        let custom = repo
+            .get_governance_profile_detail("gov-frontend-web")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(custom.profile.name, "团队自定义前端守卫");
     }
 }

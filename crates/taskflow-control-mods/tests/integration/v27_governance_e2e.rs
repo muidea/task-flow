@@ -4042,3 +4042,186 @@ async fn v27_stale_guard_failure_marked_info_after_override_without_clearing_unm
 
     shutdown_app(ctrl_app).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v27_bind_time_marker_warnings_detects_frontend_mismatch_and_clears() {
+    let tmp = TempDir::new().unwrap();
+    let ctrl_root = tmp.path().join("ctrl");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    let seed_repo = tmp.path().join("seed-node-repo");
+    let data_bare = tmp.path().join("data-bare.git");
+    std::fs::create_dir_all(&ctrl_root).unwrap();
+    std::fs::create_dir_all(&node_ws).unwrap();
+    std::fs::create_dir_all(&node_scratch).unwrap();
+    std::fs::create_dir_all(&seed_repo).unwrap();
+
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("git command failed");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(tmp.path(), &["init", "--bare", data_bare.to_str().unwrap()]);
+    run_git(&seed_repo, &["init", "-b", "main"]);
+    run_git(&seed_repo, &["config", "user.email", "t@example.com"]);
+    run_git(&seed_repo, &["config", "user.name", "Test"]);
+    std::fs::write(
+        seed_repo.join("package.json"),
+        r#"{"name":"astro-site","scripts":{"build":"echo ok"}}"#,
+    )
+    .unwrap();
+    run_git(&seed_repo, &["add", "."]);
+    run_git(&seed_repo, &["commit", "-m", "init package.json"]);
+    run_git(
+        &seed_repo,
+        &["remote", "add", "origin", data_bare.to_str().unwrap()],
+    );
+    run_git(&seed_repo, &["push", "-u", "origin", "main"]);
+
+    let adm = "adm-gov-mw-e2e";
+    let cls = "cls-gov-mw-e2e";
+    let (ctrl_h, ctrl_url) =
+        start_control_with_scheduler(&ctrl_root, Some(adm), Some(cls), false).await;
+    let (agent_h, _) = start_agent(
+        "node-mw-e2e",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        "",
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-mw-e2e").await;
+
+    let mut req = base_ws_req("ws-marker-warn-e2e", vec![]);
+    req.process_data_store = Some(taskflow_proto::ProcessDataStoreConfig {
+        enabled: true,
+        git_repo_url: data_bare.to_string_lossy().to_string(),
+        base_ref: "main".into(),
+        work_branch: Some("main".into()),
+        sync_policy: taskflow_proto::DataRepoSyncPolicy::ManualPushOnly,
+        ..Default::default()
+    });
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-mw-e2e".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "host workspace for marker warning e2e".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    // 1. Binding gov-frontend-web on a package.json-only repo emits non-blocking marker warning.
+    let put_warn: PutWorkspaceGovernanceBindingsResponse = client
+        .put(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance/bindings",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&PutWorkspaceGovernanceBindingsRequest {
+            bindings: vec![WorkspaceGovernanceBindingInput {
+                profile_id: "gov-frontend-web".into(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
+                sort_order: 0,
+            }],
+            sync_if_online: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put_warn.marker_warnings.len(), 1, "{put_warn:?}");
+    assert_eq!(put_warn.marker_warnings[0].profile_id, "gov-frontend-web");
+    assert_eq!(
+        put_warn.marker_warnings[0].suggested_profile_id.as_deref(),
+        Some("gov-node-web-project")
+    );
+
+    // 2. Adding frontend/index.html + frontend/tests/run.mjs clears marker_warnings on re-bind.
+    let data_dir = node_ws.join(".workdata").join(&ws.work_dir);
+    std::fs::create_dir_all(data_dir.join("frontend/tests")).unwrap();
+    std::fs::write(data_dir.join("frontend/index.html"), "<html></html>").unwrap();
+    std::fs::write(data_dir.join("frontend/tests/run.mjs"), "console.log('ok')").unwrap();
+    let put_clean: PutWorkspaceGovernanceBindingsResponse = client
+        .put(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance/bindings",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&PutWorkspaceGovernanceBindingsRequest {
+            bindings: vec![WorkspaceGovernanceBindingInput {
+                profile_id: "gov-frontend-web".into(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
+                sort_order: 0,
+            }],
+            sync_if_online: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        put_clean.marker_warnings.is_empty(),
+        "expected empty marker_warnings after seeding frontend markers: {:?}",
+        put_clean.marker_warnings
+    );
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+}

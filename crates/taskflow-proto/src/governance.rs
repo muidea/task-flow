@@ -1447,12 +1447,28 @@ pub struct PreflightToolsResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovernanceBindMarkerWarning {
+    pub profile_id: String,
+    #[serde(default)]
+    pub profile_name: String,
+    #[serde(default)]
+    pub rule_ids: Vec<String>,
+    #[serde(default)]
+    pub expected_markers: Vec<String>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_profile_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PutWorkspaceGovernanceBindingsResponse {
     pub governance: WorkspaceGovernanceResponse,
     #[serde(default)]
     pub sync_result: Option<GovernanceSyncWorkspaceResult>,
     #[serde(default)]
     pub preflight: Option<PreflightToolsResponse>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marker_warnings: Vec<GovernanceBindMarkerWarning>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

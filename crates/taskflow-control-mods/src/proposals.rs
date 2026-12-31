@@ -32,6 +32,54 @@ use crate::{
 };
 use modorch::ServiceHandle;
 
+const SHARED_PACK_AUTO_PROMOTE_SOFT_BUDGET_BYTES: usize =
+    taskflow_proto::MAX_KNOWLEDGE_PACK_TOTAL_BYTES / 2;
+
+fn promote_export_blob_priority_score(path: &str) -> u8 {
+    let norm = path.trim().replace('\\', "/");
+    let low = norm.to_ascii_lowercase();
+    let file_name = low.rsplit('/').next().unwrap_or(&low);
+    if !low.contains('/') && file_name == "readme.md" {
+        return 0;
+    }
+    if [
+        "review-",
+        "review_",
+        "archive/",
+        "changelog",
+        "history",
+        "draft",
+        "scratch",
+        "notes",
+        "report",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+    {
+        return 4;
+    }
+    if [
+        "contract",
+        "spec",
+        "invariant",
+        "schema",
+        "api",
+        "baseline",
+        "architecture",
+        "protocol",
+        "delivery_status",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+    {
+        return 1;
+    }
+    if low.starts_with("docs/") || low.starts_with("artifacts/") {
+        return 2;
+    }
+    3
+}
+
 fn proposal_op_mutex() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -754,16 +802,47 @@ pub async fn dry_run_proposal(
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let (Some(action), Some(profile_id), Some(rule_id)) = (action, profile_id, rule_id)
-                else {
+                let (Some(action), Some(profile_id)) = (action, profile_id) else {
+                    out.ok = false;
+                    out.errors.push(
+                        "GovWorkspaceGuardHygiene missing diff_json.{action,profile_id}"
+                            .to_string(),
+                    );
+                    return Ok(out);
+                };
+                if action != "UNBIND_MISMATCHED_PROFILE" && rule_id.is_none() {
                     out.ok = false;
                     out.errors.push(
                         "GovWorkspaceGuardHygiene missing diff_json.{action,profile_id,rule_id}"
                             .to_string(),
                     );
                     return Ok(out);
-                };
+                }
+                let rule_id = rule_id.unwrap_or("");
                 let cur_gov = repo.get_workspace_governance(&proposal.target_id).await?;
+                if action == "UNBIND_MISMATCHED_PROFILE" {
+                    if let Some(rep_pid) = proposal
+                        .diff_json
+                        .get("replace_with_profile_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && repo.get_governance_profile_detail(rep_pid).await?.is_none()
+                    {
+                        out.ok = false;
+                        out.errors.push(format!(
+                            "replacement governance profile '{rep_pid}' not found"
+                        ));
+                        return Ok(out);
+                    }
+                    if !cur_gov.bindings.iter().any(|b| b.profile_id == profile_id) {
+                        out.warnings.push(format!(
+                            "工作区 '{}' 当前未绑定规程 '{profile_id}'，应用将保持幂等无变更",
+                            proposal.target_id
+                        ));
+                    }
+                    return Ok(out);
+                }
                 let Some(binding) = cur_gov.bindings.iter().find(|b| b.profile_id == profile_id)
                 else {
                     out.ok = false;
@@ -1197,7 +1276,40 @@ async fn apply_workspace_binding_proposal_db(
                 .map(str::trim)
                 .unwrap_or("");
             let mut changed = false;
-            if let Some(binding) = inputs.iter_mut().find(|b| b.profile_id == profile_id) {
+            if action == "UNBIND_MISMATCHED_PROFILE" {
+                let before = inputs.len();
+                inputs.retain(|b| b.profile_id != profile_id);
+                if inputs.len() != before {
+                    changed = true;
+                }
+                if let Some(rep_pid) = proposal
+                    .diff_json
+                    .get("replace_with_profile_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !inputs.iter().any(|b| b.profile_id == rep_pid)
+                {
+                    let next_order = inputs
+                        .iter()
+                        .map(|b| b.sort_order)
+                        .max()
+                        .unwrap_or(-1)
+                        .saturating_add(1);
+                    inputs.push(WorkspaceGovernanceBindingInput {
+                        profile_id: rep_pid.to_string(),
+                        version_mode: GovernanceVersionMode::FollowLatest,
+                        pinned_revision: None,
+                        enabled: true,
+                        disabled_guard_rule_ids: Vec::new(),
+                        extra_charter_rules: Vec::new(),
+                        guard_overrides: Vec::new(),
+                        extra_guard_rules: Vec::new(),
+                        sort_order: next_order,
+                    });
+                    changed = true;
+                }
+            } else if let Some(binding) = inputs.iter_mut().find(|b| b.profile_id == profile_id) {
                 match action {
                     "REMOVE_DUPLICATE_EXTRA_GUARD_RULE" => {
                         let before = binding.extra_guard_rules.len();
@@ -2708,6 +2820,116 @@ async fn emit_proposals_from_self_inspection_findings_inner(
                                 base_revision: prof.revision,
                             })
                     } else {
+                        if let Some(prof) = enabled_profiles.iter().find(|p| {
+                            p.is_builtin
+                                && p.spec.guard_rules.iter().any(|g| {
+                                    g.rule_id == rule_id && !g.repo_marker_files.is_empty()
+                                })
+                        }) && let Some(skip_stats) = f
+                            .evidence
+                            .get("workspace_skip_stats")
+                            .and_then(serde_json::Value::as_object)
+                        {
+                            let mismatched_rules: Vec<String> = prof
+                                .spec
+                                .guard_rules
+                                .iter()
+                                .filter(|g| !g.repo_marker_files.is_empty())
+                                .map(|g| g.rule_id.clone())
+                                .collect();
+                            for (ws_id, stats_val) in skip_stats {
+                                if stats_val.get("basis").and_then(serde_json::Value::as_str)
+                                    != Some("marker_mismatch")
+                                {
+                                    continue;
+                                }
+                                let ws_gov = match repo.get_workspace_governance(ws_id).await {
+                                    Ok(g) => g,
+                                    Err(TaskFlowError::NotFound(_)) => continue,
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            workspace_id = %ws_id,
+                                            profile_id = %prof.profile_id,
+                                            error = %err,
+                                            "failed reading workspace governance for UNBIND_MISMATCHED_PROFILE; skipping"
+                                        );
+                                        continue;
+                                    }
+                                };
+                                if !ws_gov
+                                    .bindings
+                                    .iter()
+                                    .any(|b| b.enabled && b.profile_id == prof.profile_id)
+                                {
+                                    continue;
+                                }
+                                let hint = if prof.profile_id == "gov-frontend-web" {
+                                    "（若为 package.json 工程建议改绑 gov-node-web-project）"
+                                } else {
+                                    ""
+                                };
+                                let unbind_inp = UpsertPendingProposalInput {
+                                    fingerprint: format!(
+                                        "si_ws_unbind_mismatch:{ws_id}:{}",
+                                        prof.profile_id
+                                    ),
+                                    kind: GovernanceKnowledgeProposalKind::GovWorkspaceGuardHygiene,
+                                    autonomy_level:
+                                        taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
+                                    target_kind: ProposalTargetKind::WorkspaceBinding,
+                                    target_id: ws_id.clone(),
+                                    title: format!(
+                                        "建议解绑工作区 {ws_id} 失配内置规程 '{}'",
+                                        prof.name
+                                    ),
+                                    summary: format!(
+                                        "内置规程 '{}'（{}）在工作区 {ws_id} 持续因 repo_marker_files 不匹配被跳过，建议人工确认后解绑{hint}。",
+                                        prof.name, prof.profile_id
+                                    ),
+                                    diff_json: serde_json::json!({
+                                        "action": "UNBIND_MISMATCHED_PROFILE",
+                                        "profile_id": prof.profile_id,
+                                        "rule_id": rule_id,
+                                        "mismatched_rule_ids": mismatched_rules,
+                                        "replace_with_profile_id": serde_json::Value::Null,
+                                    }),
+                                    affected_workspace_ids: vec![ws_id.clone()],
+                                    budget_impact_json: serde_json::json!({}),
+                                    reason_evidence_json: serde_json::json!({
+                                        "source": "SELF_INSPECTION",
+                                        "finding_code": f.code,
+                                        "fingerprint": f.finding_fingerprint,
+                                        "rule_id": rule_id,
+                                        "basis": "marker_mismatch",
+                                    }),
+                                    base_revision: 0,
+                                };
+                                match upsert_and_maybe_auto_apply_proposal(
+                                    repo, git_handle, transport, unbind_inp,
+                                )
+                                .await
+                                {
+                                    Ok(Some(applied)) => {
+                                        emitted.push(EmittedSelfInspectionProposal {
+                                            proposal_id: applied.proposal_id,
+                                            kind: applied.kind.as_str().to_string(),
+                                            status: applied.status.as_str().to_string(),
+                                            target_id: applied.target_id,
+                                            title: applied.title,
+                                        });
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            workspace_id = %ws_id,
+                                            profile_id = %prof.profile_id,
+                                            error = %err,
+                                            "failed emitting UNBIND_MISMATCHED_PROFILE proposal"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         None
                     }
                 }
@@ -2827,6 +3049,9 @@ async fn emit_proposals_from_self_inspection_findings_inner(
                     .await;
                     let mut entries = Vec::new();
                     let mut origin_rel_paths = Vec::new();
+                    let mut omitted_paths = Vec::new();
+                    let mut candidate_count = 0usize;
+                    let mut total_bytes = 0usize;
                     let mut origin_content_digest = String::new();
                     if let Some(git_svc) = git_svc
                         && let Some(ref head_sha) = ws.head_commit_sha
@@ -2834,11 +3059,8 @@ async fn emit_proposals_from_self_inspection_findings_inner(
                             .list_tree_blobs_at_commit(upstream_ws_id, head_sha)
                             .await
                     {
-                        let mut total_bytes = 0usize;
+                        let mut candidates: Vec<(String, String)> = Vec::new();
                         for b in blobs {
-                            if entries.len() >= taskflow_proto::MAX_KNOWLEDGE_PACK_ENTRIES {
-                                break;
-                            }
                             if !b.is_regular_file()
                                 || b.is_symlink()
                                 || !taskflow_proto::is_exportable_workspace_path(&b.path)
@@ -2867,16 +3089,36 @@ async fn emit_proposals_from_self_inspection_findings_inner(
                             if hits > 0 {
                                 continue;
                             }
-                            if total_bytes.saturating_add(scrubbed.len())
-                                > taskflow_proto::MAX_KNOWLEDGE_PACK_TOTAL_BYTES
-                            {
-                                break;
+                            candidates.push((b.path, scrubbed));
+                        }
+                        candidate_count = candidates.len();
+                        candidates.sort_by(|(pa, ca), (pb, cb)| {
+                            promote_export_blob_priority_score(pa)
+                                .cmp(&promote_export_blob_priority_score(pb))
+                                .then_with(|| ca.len().cmp(&cb.len()))
+                                .then_with(|| pa.cmp(pb))
+                        });
+                        for (path, scrubbed) in candidates {
+                            if entries.len() >= taskflow_proto::MAX_KNOWLEDGE_PACK_ENTRIES {
+                                omitted_paths.push(path);
+                                continue;
                             }
-                            total_bytes = total_bytes.saturating_add(scrubbed.len());
-                            let title = b.path.rsplit('/').next().unwrap_or(&b.path).to_string();
-                            origin_rel_paths.push(b.path.clone());
+                            let next_total = total_bytes.saturating_add(scrubbed.len());
+                            if !entries.is_empty()
+                                && next_total > SHARED_PACK_AUTO_PROMOTE_SOFT_BUDGET_BYTES
+                            {
+                                omitted_paths.push(path);
+                                continue;
+                            }
+                            if next_total > taskflow_proto::MAX_KNOWLEDGE_PACK_TOTAL_BYTES {
+                                omitted_paths.push(path);
+                                continue;
+                            }
+                            total_bytes = next_total;
+                            let title = path.rsplit('/').next().unwrap_or(&path).to_string();
+                            origin_rel_paths.push(path.clone());
                             entries.push(SharedKnowledgeEntryInput {
-                                path: b.path,
+                                path,
                                 title,
                                 content_markdown: scrubbed,
                             });
@@ -2903,13 +3145,13 @@ async fn emit_proposals_from_self_inspection_findings_inner(
                         }
                     }
                     if entries.is_empty() {
+                        let fallback_md =
+                            format!("# Promoted Export: {upstream_ws_id}\n\n{}\n", f.summary);
+                        total_bytes = fallback_md.len();
                         entries.push(SharedKnowledgeEntryInput {
                             path: "README.md".into(),
                             title: format!("Export from {upstream_ws_id}"),
-                            content_markdown: format!(
-                                "# Promoted Export: {upstream_ws_id}\n\n{}\n",
-                                f.summary
-                            ),
+                            content_markdown: fallback_md,
                         });
                     }
                     let origin_meta = (!origin_rel_paths.is_empty()).then(|| {
@@ -2924,6 +3166,17 @@ async fn emit_proposals_from_self_inspection_findings_inner(
                             auto_sync_paused: false,
                         }
                     });
+                    let max_total = taskflow_proto::MAX_KNOWLEDGE_PACK_TOTAL_BYTES;
+                    let utilization_pct =
+                        ((total_bytes as f64 / max_total as f64) * 1000.0).round() / 10.0;
+                    let soft_utilization_pct = ((total_bytes as f64
+                        / SHARED_PACK_AUTO_PROMOTE_SOFT_BUDGET_BYTES as f64)
+                        * 1000.0)
+                        .round()
+                        / 10.0;
+                    let omitted_paths_count = omitted_paths.len();
+                    let omitted_paths_sample: Vec<String> =
+                        omitted_paths.into_iter().take(12).collect();
                     let slug = format!("export-{}", sanitize_slug_fragment(upstream_ws_id));
                     let create_req = CreateSharedKnowledgePackRequest {
                         slug,
@@ -2933,7 +3186,7 @@ async fn emit_proposals_from_self_inspection_findings_inner(
                         description: f.summary.clone(),
                         visibility: taskflow_proto::KnowledgeVisibility::OwnerGroup,
                         allowed_workspace_ids: Vec::new(),
-                        entries,
+                        entries: entries.clone(),
                         origin_metadata: origin_meta,
                         auto_attach_rules: None,
                     };
@@ -2947,11 +3200,22 @@ async fn emit_proposals_from_self_inspection_findings_inner(
                         summary: f.summary.clone(),
                         diff_json: serde_json::json!({ "create_request": create_req }),
                         affected_workspace_ids: f.affected_workspace_ids.clone(),
-                        budget_impact_json: serde_json::json!({}),
+                        budget_impact_json: serde_json::json!({
+                            "entry_count": entries.len(),
+                            "candidate_count": candidate_count,
+                            "total_bytes": total_bytes,
+                            "soft_budget_bytes": SHARED_PACK_AUTO_PROMOTE_SOFT_BUDGET_BYTES,
+                            "max_total_bytes": max_total,
+                            "utilization_pct": utilization_pct,
+                            "soft_utilization_pct": soft_utilization_pct,
+                            "omitted_paths_count": omitted_paths_count,
+                        }),
                         reason_evidence_json: serde_json::json!({
                             "source": "SELF_INSPECTION",
                             "finding_code": f.code,
                             "fingerprint": f.finding_fingerprint,
+                            "soft_budget_applied": omitted_paths_count > 0,
+                            "omitted_paths_sample": omitted_paths_sample,
                         }),
                         base_revision: 0,
                     })
@@ -5265,6 +5529,358 @@ mod tests {
             gov_rb.bindings[0].extra_guard_rules[0]
                 .file_globs
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn batch2_unbind_mismatched_builtin_proposal_and_rollback() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let tr = AgentTransport::disconnected(String::new());
+        let ws = CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: Some("WS-FE-BAD".into()),
+            name: "Astro Site".into(),
+            owner_group: "core".into(),
+            common_goal: "test".into(),
+            retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+            git_source: taskflow_proto::GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: taskflow_proto::TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("WS-FE-BAD".into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        };
+        repo.create_workspace(ws, None).await.unwrap();
+        repo.put_workspace_governance_bindings(
+            "WS-FE-BAD",
+            &[
+                WorkspaceGovernanceBindingInput {
+                    profile_id: "gov-core-engineering".into(),
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    pinned_revision: None,
+                    enabled: true,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    guard_overrides: vec![],
+                    extra_guard_rules: vec![],
+                    sort_order: 0,
+                },
+                WorkspaceGovernanceBindingInput {
+                    profile_id: "gov-frontend-web".into(),
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    pinned_revision: None,
+                    enabled: true,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    guard_overrides: vec![],
+                    extra_guard_rules: vec![],
+                    sort_order: 1,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        let finding = SelfInspectionFinding {
+            finding_fingerprint: "fp-fe-mismatch".into(),
+            dimension: taskflow_proto::SelfInspectionDimension::Governance,
+            code: "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED".into(),
+            severity: taskflow_proto::SelfInspectionSeverity::P1,
+            title: "fe-csp-inline-scan skipped".into(),
+            summary: "marker mismatch".into(),
+            affected_workspace_ids: vec!["WS-FE-BAD".into()],
+            occurrences: 4,
+            recommended_action: Some("OPEN_GOVERNANCE_PROFILES".into()),
+            evidence: serde_json::json!({
+                "rule_id": "fe-csp-inline-scan",
+                "workspace_skip_stats": {
+                    "WS-FE-BAD": {
+                        "basis": "marker_mismatch",
+                        "marker_mismatch_count": 4
+                    }
+                }
+            }),
+            status: taskflow_proto::SelfInspectionFindingStatus::Open,
+            snoozed_until: None,
+            note: None,
+            reopened_from_draft_id: None,
+            classification: None,
+            confidence: None,
+            evidence_refs: vec![],
+            linked_draft_id: None,
+            linked_todo_id: None,
+            occurrence_count: 4,
+        };
+
+        emit_proposals_from_self_inspection_findings_inner(
+            &repo,
+            None,
+            None,
+            Some(&tr),
+            &["WS-FE-BAD".into()],
+            &[finding],
+        )
+        .await;
+
+        let list = repo
+            .list_governance_knowledge_proposals(None, None, None, None, 20, 0)
+            .await
+            .unwrap();
+        let prop = list
+            .proposals
+            .iter()
+            .find(|p| p.fingerprint == "si_ws_unbind_mismatch:WS-FE-BAD:gov-frontend-web")
+            .expect("expected UNBIND_MISMATCHED_PROFILE proposal");
+        assert_eq!(prop.status, ProposalStatus::Pending);
+        assert_eq!(
+            prop.autonomy_level,
+            taskflow_proto::AutonomyLevel::L2HumanApprovalRequired
+        );
+        assert!(prop.summary.contains("gov-node-web-project"));
+        assert!(dry_run_proposal(&repo, None, prop, None).await.unwrap().ok);
+
+        let applied = apply_proposal(&repo, None, &tr, &prop.proposal_id, None)
+            .await
+            .unwrap();
+        assert_eq!(applied.status, ProposalStatus::ApprovedApplied);
+        let gov_after = repo.get_workspace_governance("WS-FE-BAD").await.unwrap();
+        let ids_after: Vec<_> = gov_after
+            .bindings
+            .iter()
+            .map(|b| b.profile_id.as_str())
+            .collect();
+        assert_eq!(ids_after, vec!["gov-core-engineering"]);
+
+        let rb = rollback_proposal(&repo, None, &tr, &prop.proposal_id)
+            .await
+            .unwrap();
+        assert_eq!(rb.status, ProposalStatus::RolledBack);
+        let gov_rb = repo.get_workspace_governance("WS-FE-BAD").await.unwrap();
+        assert!(
+            gov_rb
+                .bindings
+                .iter()
+                .any(|b| b.profile_id == "gov-frontend-web")
+        );
+    }
+
+    #[tokio::test]
+    async fn batch2_promote_export_applies_priority_sorting_and_soft_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let tr = AgentTransport::disconnected(String::new());
+        let git_svc = BuiltinGitService::new(crate::BuiltinGitConfig {
+            repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+            keep_recent_epochs: 1,
+            default_token_ttl_secs: 600,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let ws = CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: Some("WS-PROMO-BUDGET".into()),
+            name: "Promo Budget".into(),
+            owner_group: "core".into(),
+            common_goal: "test".into(),
+            retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+            git_source: taskflow_proto::GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: taskflow_proto::TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("WS-PROMO-BUDGET".into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        };
+        repo.create_workspace(ws, None).await.unwrap();
+        repo.upsert_workspace_context_export(
+            "WS-PROMO-BUDGET",
+            taskflow_proto::UpdateWorkspaceContextExportRequest {
+                enabled: true,
+                visibility: taskflow_proto::WorkspaceExportVisibility::OwnerGroup,
+                export_globs: vec!["README.md".into(), "docs/**".into(), "artifacts/**".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let big_review = format!("# Review\n{}", "r".repeat(110 * 1024));
+        let spec_doc = format!("# Contract Spec\n{}", "s".repeat(110 * 1024));
+        let arch_doc = format!("# Architecture Baseline\n{}", "a".repeat(110 * 1024));
+        let readme_doc = "# Root README\nAuthoritative overview.\n".to_string();
+        git_svc.ensure_repo("WS-PROMO-BUDGET").await.unwrap();
+        let sha = git_svc
+            .commit_workspace_files(
+                "WS-PROMO-BUDGET",
+                "main",
+                None,
+                0,
+                1,
+                "goal",
+                &taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+                &[
+                    taskflow_proto::WorkspaceSeedFile {
+                        path: "artifacts/review-2026-12.md".into(),
+                        content: big_review,
+                    },
+                    taskflow_proto::WorkspaceSeedFile {
+                        path: "docs/api_contract_spec.md".into(),
+                        content: spec_doc,
+                    },
+                    taskflow_proto::WorkspaceSeedFile {
+                        path: "docs/architecture_baseline.md".into(),
+                        content: arch_doc,
+                    },
+                    taskflow_proto::WorkspaceSeedFile {
+                        path: "README.md".into(),
+                        content: readme_doc,
+                    },
+                ],
+                &[],
+                "seed docs for soft budget",
+            )
+            .await
+            .unwrap()
+            .commit_sha;
+        repo.record_control_context_commit(
+            "WS-PROMO-BUDGET",
+            0,
+            1,
+            "main",
+            &sha,
+            &"b".repeat(64),
+            taskflow_proto::CommitReason::Init,
+        )
+        .await
+        .unwrap();
+
+        let promo_finding = SelfInspectionFinding {
+            finding_fingerprint: "fp-promo-soft-budget".into(),
+            dimension: taskflow_proto::SelfInspectionDimension::Knowledge,
+            code: "HIGH_CONSUMPTION_EXPORT_PACK_CANDIDATE".into(),
+            severity: taskflow_proto::SelfInspectionSeverity::P2,
+            title: "Promote WS-PROMO-BUDGET".into(),
+            summary: "high consumption export".into(),
+            affected_workspace_ids: vec!["WS-PROMO-BUDGET".into()],
+            occurrences: 2,
+            recommended_action: Some("OPEN_KNOWLEDGE_PACK".into()),
+            evidence: serde_json::json!({}),
+            status: taskflow_proto::SelfInspectionFindingStatus::Open,
+            snoozed_until: None,
+            note: None,
+            reopened_from_draft_id: None,
+            classification: None,
+            confidence: None,
+            evidence_refs: vec![],
+            linked_draft_id: None,
+            linked_todo_id: None,
+            occurrence_count: 2,
+        };
+
+        emit_proposals_from_self_inspection_findings_inner(
+            &repo,
+            Some(&git_svc),
+            None,
+            Some(&tr),
+            &["WS-PROMO-BUDGET".into()],
+            &[promo_finding],
+        )
+        .await;
+
+        let all = repo
+            .list_governance_knowledge_proposals(None, None, None, None, 20, 0)
+            .await
+            .unwrap();
+        let promo = all
+            .proposals
+            .iter()
+            .find(|p| p.fingerprint == "si_promote_export:WS-PROMO-BUDGET")
+            .expect("expected SharedPackPromoteFromExport proposal");
+        let paths: Vec<&str> = promo
+            .diff_json
+            .pointer("/create_request/entries")
+            .and_then(serde_json::Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.get("path").and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "README.md",
+                "docs/api_contract_spec.md",
+                "docs/architecture_baseline.md"
+            ]
+        );
+        assert_eq!(promo.budget_impact_json["entry_count"], 3);
+        assert_eq!(promo.budget_impact_json["candidate_count"], 4);
+        assert_eq!(promo.budget_impact_json["omitted_paths_count"], 1);
+        assert_eq!(
+            promo.budget_impact_json["soft_budget_bytes"],
+            SHARED_PACK_AUTO_PROMOTE_SOFT_BUDGET_BYTES
+        );
+        assert_eq!(
+            promo.budget_impact_json["max_total_bytes"],
+            taskflow_proto::MAX_KNOWLEDGE_PACK_TOTAL_BYTES
+        );
+        let total_b = promo.budget_impact_json["total_bytes"].as_u64().unwrap() as usize;
+        assert!(total_b <= SHARED_PACK_AUTO_PROMOTE_SOFT_BUDGET_BYTES);
+        assert_eq!(promo.reason_evidence_json["soft_budget_applied"], true);
+        assert_eq!(
+            promo.reason_evidence_json["omitted_paths_sample"],
+            serde_json::json!(["artifacts/review-2026-12.md"])
+        );
+        let expected_digest = crate::self_inspection::compute_origin_paths_digest_from_builtin_git(
+            &git_svc,
+            "WS-PROMO-BUDGET",
+            &sha,
+            &[
+                "README.md".into(),
+                "docs/api_contract_spec.md".into(),
+                "docs/architecture_baseline.md".into(),
+            ],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            promo
+                .diff_json
+                .pointer("/create_request/origin_metadata/origin_content_digest")
+                .and_then(serde_json::Value::as_str),
+            Some(expected_digest.as_str())
         );
     }
 }

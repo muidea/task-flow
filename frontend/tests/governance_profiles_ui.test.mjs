@@ -3480,3 +3480,70 @@ test('governance editor and workspace extra guard render empty file_globs warnin
   const pwHtml = domById.get('pw-gov-bindings-list').innerHTML;
   assert.ok(pwHtml.includes('未配置 file_globs'), 'workspace extra guard must warn on empty DATA_REPO auto_run file_globs');
 });
+
+test('Bind-time marker_warnings renders escaped amber banner, keeps modal open, and preserves zero-inline CSP', async () => {
+  const wsList = [
+    {
+      workspace_id: 'WS-MW',
+      name: 'Marker Warning Workspace',
+      work_dir: 'WS-MW',
+      owner_group: 'default',
+      common_goal: 'Check marker warnings',
+      priority: 'P1',
+      retention_policy: { mode: 'CONTEXT_ONLY' },
+      default_input_timeout: { policy: 'KEEP_WAITING' },
+      affinity_tags: [],
+      routing_keywords: [],
+      context_manifest: { metadata_version: 1, features: [], tier2_index_files: [], tier3_archive_files: [], locked_paths: [] },
+      process_data_store: { enabled: true },
+    },
+  ];
+  const { hooks, domById, toasts } = createGovernanceHarness({
+    getWorkspaces: async () => wsList,
+    putWorkspaceGovernanceBindings: async (wsId, payload) => ({
+      governance: {
+        workspace_id: wsId,
+        governance_policy_revision: 2,
+        bindings: payload.bindings || [],
+        effective_policy: { compiled_hash: 'bb11', t0_compiled_anchor: '[T0 Policy]', guard_rules: [] },
+        latest_guard_runs: [],
+      },
+      sync_result: { workspace_id: wsId, status: 'SYNCED', detail: null },
+      preflight: null,
+      marker_warnings: [
+        {
+          profile_id: 'gov-frontend-web',
+          profile_name: 'TaskFlow 零构建前端质量守卫',
+          rule_ids: ['fe-syntax-and-tests', 'fe-csp-inline-scan'],
+          expected_markers: ['frontend/tests/run.mjs', 'frontend/index.html'],
+          message: '数据目录未命中特征文件 <img src=x onerror=alert(1)>',
+          suggested_profile_id: 'gov-node-web-project',
+        },
+      ],
+    }),
+  });
+
+  await hooks.refreshData();
+  hooks.openPatchWorkspaceModal('WS-MW');
+  await new Promise(r => setTimeout(r, 10));
+  const addSel = domById.get('pw-gov-add-select');
+  addSel.value = 'gov-frontend-web';
+  await domById.get('pw-gov-add-btn').click();
+  await domById.get('patch-workspace-form').dispatchEvent({ type: 'submit', target: domById.get('patch-workspace-form') });
+
+  assert.equal(
+    domById.get('patch-workspace-modal').classList.contains('hidden'),
+    false,
+    'modal must remain open when marker_warnings are returned'
+  );
+  const pwSync = domById.get('pw-gov-sync-status');
+  assert.ok(pwSync.textContent.includes('检测到 1 项规程目录特征不匹配'));
+  assert.ok(pwSync.textContent.includes('gov-node-web-project'));
+  assert.ok(pwSync.textContent.includes('frontend/tests/run.mjs'));
+  assert.equal(pwSync.innerHTML.includes('<img src=x onerror=alert(1)>'), false, 'marker warning HTML must be escaped');
+  assert.equal(/<[^>]*\bon[a-z]+\s*=/i.test(pwSync.innerHTML), false, 'marker warning HTML must stay zero-inline CSP');
+  assert.ok(
+    toasts.some(t => t.isError && t.msg.includes('规程目录特征不匹配')),
+    'warning toast must mention marker mismatch'
+  );
+});

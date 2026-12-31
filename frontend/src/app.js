@@ -25680,6 +25680,9 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
             state.pwGovInitialJson = nextGovJson;
           }
           const syncStatus = String(putRes?.sync_result?.status || '').trim();
+          const markerWarnings = Array.isArray(putRes?.marker_warnings)
+            ? putRes.marker_warnings.filter(w => w && String(w.message || '').trim())
+            : [];
           if (syncStatus) {
             govSyncNote = ` · 规程同步：${syncStatus}`;
             if (pwSyncEl) {
@@ -25687,12 +25690,13 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
               pwSyncEl.textContent = `规程绑定已保存（同步态：${syncStatus}）`;
             }
           }
-          if (
+          const hasPreflightMissing = Boolean(
             putRes?.preflight &&
-            putRes.preflight.ok === false &&
-            Array.isArray(putRes.preflight.missing) &&
-            putRes.preflight.missing.length > 0
-          ) {
+              putRes.preflight.ok === false &&
+              Array.isArray(putRes.preflight.missing) &&
+              putRes.preflight.missing.length > 0
+          );
+          if (hasPreflightMissing) {
             const missingNames = putRes.preflight.missing
               .map(m => String(m?.command || '').trim())
               .filter(Boolean)
@@ -25700,42 +25704,79 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
             if (missingNames) {
               govMissingPreflight = { missingNames, preflight: putRes.preflight, syncStatus };
               govSyncNote += ` · 缺少工具：${missingNames}`;
-              if (pwSyncEl) {
-                const pf = putRes.preflight;
-                const syncBadge = syncStatus ? `同步态：${esc(syncStatus)} · ` : '';
-                const envSrc = pf.env_source
-                  ? `<div class="text-[10.5px]">环境派生来源：<code class="font-mono">${esc(pf.env_source)}</code></div>`
-                  : '';
-                const effPath = pf.effective_path_summary
-                  ? `<div class="text-[10.5px] truncate">生效 PATH（节选）：<code class="font-mono">${esc(pf.effective_path_summary)}</code></div>`
-                  : '';
-                const itemsHtml = pf.missing
-                  .map(m => {
-                    const cmdName = String(m?.command || '').trim();
-                    if (!cmdName) return '';
-                    const reqBy =
-                      Array.isArray(m.required_by) && m.required_by.length
-                        ? ` <span class="text-amber-700">(${esc(m.required_by.join('、'))})</span>`
-                        : '';
-                    const guide = m.guidance
-                      ? `<div class="text-[10.5px] text-amber-900 mt-0.5 whitespace-pre-wrap">${esc(m.guidance)}</div>`
-                      : '';
-                    return `<li class="space-y-0.5"><div><code class="font-mono font-semibold">${esc(cmdName)}</code>${reqBy}</div>${guide}</li>`;
-                  })
-                  .filter(Boolean)
-                  .join('');
-                pwSyncEl.className = 'p-2.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-[11px] space-y-1.5';
-                pwSyncEl.innerHTML = `
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <div class="font-semibold">规程绑定已保存（${syncBadge}缺少：${esc(missingNames)}）</div>
-                    <button type="button" data-open-harvest-audit="${esc(wsId)}" class="px-2 py-0.5 rounded border border-amber-400 bg-white hover:bg-amber-100 text-amber-900 text-[10.5px] font-semibold">打开收尾审计查看</button>
-                  </div>
-                  ${envSrc}
-                  ${effPath}
-                  ${itemsHtml ? `<ul class="list-disc pl-4 space-y-1">${itemsHtml}</ul>` : ''}
-                `;
-              }
             }
+          }
+          if (markerWarnings.length > 0) {
+            const markerProfiles = markerWarnings
+              .map(w => String(w?.profile_name || w?.profile_id || '').trim())
+              .filter(Boolean)
+              .join(', ');
+            govSyncNote += ` · 规程目录特征不匹配：${markerProfiles || markerWarnings.length}`;
+            if (!govMissingPreflight) {
+              govMissingPreflight = { missingNames: '', markerWarnings, syncStatus };
+            } else {
+              govMissingPreflight.markerWarnings = markerWarnings;
+            }
+          }
+          if (pwSyncEl && (govMissingPreflight?.missingNames || markerWarnings.length > 0)) {
+            const syncBadge = syncStatus ? `同步态：${esc(syncStatus)} · ` : '';
+            const sections = [];
+            if (govMissingPreflight?.missingNames) {
+              const pf = putRes.preflight;
+              const envSrc = pf.env_source
+                ? `<div class="text-[10.5px]">环境派生来源：<code class="font-mono">${esc(pf.env_source)}</code></div>`
+                : '';
+              const effPath = pf.effective_path_summary
+                ? `<div class="text-[10.5px] truncate">生效 PATH（节选）：<code class="font-mono">${esc(pf.effective_path_summary)}</code></div>`
+                : '';
+              const itemsHtml = pf.missing
+                .map(m => {
+                  const cmdName = String(m?.command || '').trim();
+                  if (!cmdName) return '';
+                  const reqBy =
+                    Array.isArray(m.required_by) && m.required_by.length
+                      ? ` <span class="text-amber-700">(${esc(m.required_by.join('、'))})</span>`
+                      : '';
+                  const guide = m.guidance
+                    ? `<div class="text-[10.5px] text-amber-900 mt-0.5 whitespace-pre-wrap">${esc(m.guidance)}</div>`
+                    : '';
+                  return `<li class="space-y-0.5"><div><code class="font-mono font-semibold">${esc(cmdName)}</code>${reqBy}</div>${guide}</li>`;
+                })
+                .filter(Boolean)
+                .join('');
+              sections.push(`
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="font-semibold">规程绑定已保存（${syncBadge}缺少：${esc(govMissingPreflight.missingNames)}）</div>
+                  <button type="button" data-open-harvest-audit="${esc(wsId)}" class="px-2 py-0.5 rounded border border-amber-400 bg-white hover:bg-amber-100 text-amber-900 text-[10.5px] font-semibold">打开收尾审计查看</button>
+                </div>
+                ${envSrc}
+                ${effPath}
+                ${itemsHtml ? `<ul class="list-disc pl-4 space-y-1">${itemsHtml}</ul>` : ''}
+              `);
+            }
+            if (markerWarnings.length > 0) {
+              const mwHtml = markerWarnings
+                .map(w => {
+                  const pLabel = String(w?.profile_name || w?.profile_id || '').trim();
+                  const pId = String(w?.profile_id || '').trim();
+                  const msg = String(w?.message || '').trim();
+                  const markers =
+                    Array.isArray(w?.expected_markers) && w.expected_markers.length
+                      ? `<div class="text-[10.5px] text-amber-800">期望特征文件：<code class="font-mono">${esc(w.expected_markers.join(', '))}</code></div>`
+                      : '';
+                  const suggest = w?.suggested_profile_id
+                    ? `<div class="text-[10.5px] text-amber-900">建议改绑：<code class="font-mono font-semibold">${esc(w.suggested_profile_id)}</code></div>`
+                    : '';
+                  return `<li class="space-y-0.5"><div><span class="font-semibold">${esc(pLabel)}</span>${pId && pLabel !== pId ? ` <code class="font-mono text-[10.5px] text-amber-800">(${esc(pId)})</code>` : ''}：${esc(msg)}</div>${markers}${suggest}</li>`;
+                })
+                .join('');
+              const headerLine = govMissingPreflight?.missingNames
+                ? '<div class="font-semibold pt-1 border-t border-amber-200">规程目录特征预检告警</div>'
+                : `<div class="font-semibold">规程绑定已保存（${syncBadge}检测到 ${markerWarnings.length} 项规程目录特征不匹配）</div>`;
+              sections.push(`${headerLine}<ul class="list-disc pl-4 space-y-1">${mwHtml}</ul>`);
+            }
+            pwSyncEl.className = 'p-2.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-[11px] space-y-1.5';
+            pwSyncEl.innerHTML = sections.join('');
           }
         } catch (govErr) {
           if (pwSyncEl) {
@@ -25752,10 +25793,10 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
       govSyncNote = ' · 规程绑定因加载失败未修改';
     }
     if (govMissingPreflight) {
-      toast(
-        `已更新 ${wsId} 配置${govSyncNote}，请按弹窗内指引安装与排查缺失工具 (${govMissingPreflight.missingNames})`,
-        true
-      );
+      const warnMsg = govMissingPreflight.missingNames
+        ? `已更新 ${wsId} 配置${govSyncNote}，请按弹窗内指引安装与排查缺失工具 (${govMissingPreflight.missingNames})`
+        : `已更新 ${wsId} 配置${govSyncNote}，请核对弹窗内规程目录特征告警并确认是否调整绑定`;
+      toast(warnMsg, true);
       if (state.openWsId === wsId) await openWsDetail(wsId).catch(() => {});
       await refreshData().catch(() => {});
       if (feState.open && feState.wsId === wsId) {

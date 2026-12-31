@@ -438,6 +438,8 @@ pub struct CreateSelfInspectionDraftInput {
     pub priority: TaskPriority,
     pub kind: DraftKind,
     pub tags: Vec<String>,
+    pub extra_finding_fingerprints: Vec<String>,
+    pub external_ref_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2194,7 +2196,13 @@ impl TaskFlowRepo {
         }
 
         let draft_id = gen_draft_id();
-        let external_ref = format!("self-inspect:{}", input.finding_fingerprint);
+        let external_ref = input
+            .external_ref_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("self-inspect:{}", input.finding_fingerprint));
         let now = now_utc_ms_str();
         let tags_json = serde_json::to_string(&input.tags).unwrap_or_else(|_| "[]".into());
         let locked_json = r#"["title","organized_summary","matched_workspace_id"]"#;
@@ -2230,32 +2238,117 @@ impl TaskFlowRepo {
         .map_err(|e| {
             if is_sqlite_unique_violation(&e) {
                 TaskFlowError::Conflict(format!(
-                    "an active self-inspection draft already exists for finding '{}'",
-                    input.finding_fingerprint
+                    "an active self-inspection draft already exists for external_ref '{external_ref}'"
                 ))
             } else {
                 db_err(e)
             }
         })?;
 
-        sqlx::query(
-            r#"
-            UPDATE platform_self_inspection_finding_states
-            SET status = 'DRAFT_CREATED',
-                linked_draft_id = ?,
-                updated_at = ?
-            WHERE finding_fingerprint = ?
-            "#,
-        )
-        .bind(&draft_id)
-        .bind(&now)
-        .bind(&input.finding_fingerprint)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let mut all_fps = vec![input.finding_fingerprint.as_str()];
+        for extra in &input.extra_finding_fingerprints {
+            let trimmed = extra.trim();
+            if !trimmed.is_empty() && !all_fps.contains(&trimmed) {
+                all_fps.push(trimmed);
+            }
+        }
+        for fp in all_fps {
+            sqlx::query(
+                r#"
+                UPDATE platform_self_inspection_finding_states
+                SET status = 'DRAFT_CREATED',
+                    linked_draft_id = ?,
+                    updated_at = ?
+                WHERE finding_fingerprint = ?
+                "#,
+            )
+            .bind(&draft_id)
+            .bind(&now)
+            .bind(fp)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
 
         tx.commit().await.map_err(db_err)?;
         Ok(draft_id)
+    }
+
+    /// Looks up an active `SELF_INSPECTION` draft by `external_ref` (matching the partial unique
+    /// index predicate in migration 0039) and links any unlinked constituent finding fingerprints.
+    pub async fn find_and_link_active_self_inspection_draft_by_external_ref(
+        &self,
+        external_ref: &str,
+        fingerprints: &[String],
+    ) -> TaskFlowResult<Option<String>> {
+        let mut tx = self.begin_write().await?;
+        let found: Option<(String,)> = sqlx::query_as(
+            r#"
+            SELECT draft_id
+            FROM draft_entries
+            WHERE source = 'SELF_INSPECTION'
+              AND external_ref = ?
+              AND status NOT IN ('COMPLETED', 'MERGED', 'ARCHIVED')
+            LIMIT 1
+            "#,
+        )
+        .bind(external_ref)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some((draft_id,)) = found else {
+            return Ok(None);
+        };
+        let now = now_utc_ms_str();
+        for fp in fingerprints {
+            let trimmed = fp.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            sqlx::query(
+                r#"
+                UPDATE platform_self_inspection_finding_states
+                SET status = 'DRAFT_CREATED',
+                    linked_draft_id = ?,
+                    updated_at = ?
+                WHERE finding_fingerprint = ?
+                  AND (linked_draft_id IS NULL OR linked_draft_id != ? OR status != 'DRAFT_CREATED')
+                "#,
+            )
+            .bind(&draft_id)
+            .bind(&now)
+            .bind(trimmed)
+            .bind(&draft_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(Some(draft_id))
+    }
+
+    /// Lists all open self-inspection todos on session `main` keyed by `(workspace_id, dedup_key)`.
+    pub async fn list_open_self_inspection_todo_dedup_map(
+        &self,
+    ) -> TaskFlowResult<std::collections::HashMap<(String, String), String>> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            r#"
+            SELECT workspace_id, dedup_key, todo_id
+            FROM workspace_todos
+            WHERE created_by = ?
+              AND session_key = 'main'
+              AND status = 'OPEN'
+              AND dedup_key LIKE 'self-inspect:%'
+            "#,
+        )
+        .bind(TodoCreatedBy::SelfInspection.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(ws_id, dedup_key, todo_id)| ((ws_id, dedup_key), todo_id))
+            .collect())
     }
 
     pub async fn link_self_inspection_todo(
@@ -3282,6 +3375,8 @@ mod tests {
                 priority: TaskPriority::P1,
                 kind: DraftKind::Issue,
                 tags: vec!["self-inspection".into()],
+                extra_finding_fingerprints: Vec::new(),
+                external_ref_override: None,
             })
             .await
             .unwrap();
@@ -3295,6 +3390,8 @@ mod tests {
                 priority: TaskPriority::P1,
                 kind: DraftKind::Issue,
                 tags: vec![],
+                extra_finding_fingerprints: Vec::new(),
+                external_ref_override: None,
             })
             .await
             .unwrap_err();
