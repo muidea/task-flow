@@ -501,10 +501,7 @@ fn is_finding_authoritatively_refuted(
                 .and_then(serde_json::Value::as_array)
             {
                 for item in arr {
-                    if let Some(s) = item
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
                         && !ids.contains(&s)
                     {
                         ids.push(s);
@@ -2132,8 +2129,7 @@ impl TaskFlowRepo {
         // rule/profile refutation or full disjoint clean window) runs.
         let inspected_set: HashSet<&str> =
             inspected_workspace_ids.iter().map(String::as_str).collect();
-        let mut cached_run_findings: BTreeMap<String, Vec<SelfInspectionFinding>> =
-            BTreeMap::new();
+        let mut cached_run_findings: BTreeMap<String, Vec<SelfInspectionFinding>> = BTreeMap::new();
         for (fp, state) in existing_map {
             if detected_set.contains(&fp) {
                 continue;
@@ -2202,7 +2198,9 @@ impl TaskFlowRepo {
             let (missed, resolve_note): (i64, Option<&'static str>) = if authoritatively_refuted {
                 (
                     SELF_INSPECTION_AUTO_RESOLVE_MISSED_RUNS,
-                    Some("auto-resolved: rule/profile binding no longer active on affected workspaces"),
+                    Some(
+                        "auto-resolved: rule/profile binding no longer active on affected workspaces",
+                    ),
                 )
             } else if trigger_kind == SelfInspectionTriggerKind::Scheduled && covered {
                 let next_missed = state.consecutive_missed_runs.saturating_add(1);
@@ -2214,12 +2212,10 @@ impl TaskFlowRepo {
                     effective_window_from.as_deref(),
                     state.last_seen_window_to.as_deref(),
                 ) {
-                    (Some(cur_from), Some(prev_to)) => {
-                        match (window_from_dt, parse_utc(prev_to)) {
-                            (Some(cf), Some(pt)) => cf >= pt,
-                            _ => cur_from >= prev_to,
-                        }
-                    }
+                    (Some(cur_from), Some(prev_to)) => match (window_from_dt, parse_utc(prev_to)) {
+                        (Some(cf), Some(pt)) => cf >= pt,
+                        _ => cur_from >= prev_to,
+                    },
                     _ => false,
                 };
                 if disjoint_clean_window {
@@ -4894,8 +4890,8 @@ mod tests {
             .unwrap();
         }
 
-        let mk = |fp: &str, code: &str, ws: Vec<String>, ev: serde_json::Value| {
-            SelfInspectionFinding {
+        let mk =
+            |fp: &str, code: &str, ws: Vec<String>, ev: serde_json::Value| SelfInspectionFinding {
                 finding_fingerprint: fp.into(),
                 dimension: SelfInspectionDimension::Governance,
                 code: code.into(),
@@ -4916,8 +4912,7 @@ mod tests {
                 linked_todo_id: None,
                 reopened_from_draft_id: None,
                 occurrence_count: 1,
-            }
-        };
+            };
 
         let r1 = repo
             .create_self_inspection_run(
@@ -5112,7 +5107,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(o4.resolved_fingerprints.contains(&"fp-telemetry".to_string()));
+        assert!(
+            o4.resolved_fingerprints
+                .contains(&"fp-telemetry".to_string())
+        );
         assert!(o4.resolved_fingerprints.contains(&"fp-retired".to_string()));
         assert_eq!(o4.cascade_closed_todo_ids, vec![todo_tel]);
     }

@@ -12104,7 +12104,11 @@ mod tests {
         ];
 
         let selected = select_stage2_top_k_findings(&mut findings, 2);
-        assert_eq!(selected, vec![5, 6], "OPEN must strictly precede ACKNOWLEDGED");
+        assert_eq!(
+            selected,
+            vec![5, 6],
+            "OPEN must strictly precede ACKNOWLEDGED"
+        );
         assert_eq!(
             findings[4].evidence.get("stage2_skipped_budget"),
             Some(&json!(true)),
@@ -12142,7 +12146,12 @@ mod tests {
         let mut cfg = SelfInspectionSettings::default();
         cfg.stage2_mode = SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs;
         assert_eq!(
-            should_trigger_stage2(&cfg, SelfInspectionRunStage2Directive::Auto, &all_suppressed, 99),
+            should_trigger_stage2(
+                &cfg,
+                SelfInspectionRunStage2Directive::Auto,
+                &all_suppressed,
+                99
+            ),
             (false, "no_trigger_signal")
         );
     }
@@ -12155,12 +12164,16 @@ mod tests {
             "Agent 繁忙延后，等待下一轮空闲窗口".to_string(),
             "保留的业务告警".to_string(),
         ];
-        let metrics = json!({ "stage1_self_dev_git_head_sha": "11111111aaaaaaaabbbbbbbbccccccccdddddddd" });
+        let metrics =
+            json!({ "stage1_self_dev_git_head_sha": "11111111aaaaaaaabbbbbbbbccccccccdddddddd" });
         let mut summary = Some(json!({
             "inspected_git_head_sha": "22222222eeeeeeeffffffff0000000011111111"
         }));
         finalize_resumed_stage2_completed(&metrics, &mut summary, &mut warnings);
-        assert_eq!(summary.as_ref().unwrap()["resumed_from_deferred"], json!(true));
+        assert_eq!(
+            summary.as_ref().unwrap()["resumed_from_deferred"],
+            json!(true)
+        );
         assert_eq!(
             summary.as_ref().unwrap()["head_advanced_since_stage1"],
             json!(true)
