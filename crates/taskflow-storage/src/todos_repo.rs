@@ -232,6 +232,15 @@ impl TaskFlowRepo {
         &self,
         input: CreateWorkspaceTodoInput,
     ) -> TaskFlowResult<UpsertWorkspaceTodoOutcome> {
+        self.create_or_dedup_workspace_todo_with_origin(input, false)
+            .await
+    }
+
+    pub async fn create_or_dedup_workspace_todo_with_origin(
+        &self,
+        input: CreateWorkspaceTodoInput,
+        auto_created: bool,
+    ) -> TaskFlowResult<UpsertWorkspaceTodoOutcome> {
         if !input.kind.is_persisted_kind() {
             return Err(TaskFlowError::InvalidRequest(format!(
                 "todo kind '{}' is derived and cannot be persisted",
@@ -396,9 +405,9 @@ impl TaskFlowRepo {
             INSERT INTO workspace_todos (
                 todo_id, workspace_id, kind, status, priority, title, summary,
                 options_json, session_key, task_id, item_id, turn_index, draft_id,
-                dedup_key, created_by, resolution_kind, resolution_note,
+                dedup_key, created_by, auto_created, resolution_kind, resolution_note,
                 created_at, updated_at, resolved_at
-            ) VALUES (?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL)
+            ) VALUES (?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL)
             "#,
         )
         .bind(&todo_id)
@@ -415,6 +424,7 @@ impl TaskFlowRepo {
         .bind(&input.draft_id)
         .bind(&clean_dedup)
         .bind(input.created_by.as_str())
+        .bind(i64::from(auto_created))
         .bind(&now)
         .bind(&now)
         .execute(&mut *tx)

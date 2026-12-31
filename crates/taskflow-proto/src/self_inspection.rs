@@ -910,6 +910,10 @@ pub struct SelfInspectionSummaryResponse {
     pub latest_run: Option<SelfInspectionRunSummary>,
     pub health_score: Option<i32>,
     pub open_findings_total: usize,
+    #[serde(default)]
+    pub action_required_findings_total: usize,
+    #[serde(default)]
+    pub in_progress_findings_total: usize,
     pub open_by_dimension: SelfInspectionDimensionCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_scheduled_at: Option<String>,

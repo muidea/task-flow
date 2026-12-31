@@ -40,12 +40,12 @@ use taskflow_proto::{
 use taskflow_storage::{
     CreateWorkspaceTodoInput, TaskFlowRepo,
     self_inspection_repo::{
-        CreateSelfInspectionDraftInput, FinishSelfInspectionRunInput, ReconcileFindingsContext,
-        SaveSelfInspectionStage1SnapshotInput, SelfInspectionContextRefreshJobRow,
-        SelfInspectionErrorSample, SelfInspectionExportRow, SelfInspectionGovBindingRow,
-        SelfInspectionPackRow, SelfInspectionReviewCycleRow, SelfInspectionSharedBindingRow,
-        SelfInspectionStagnantQueueRow, SelfInspectionStagnantSubsessionRow,
-        SelfInspectionWorkspaceRow,
+        CarriedStage2Assessment, CreateSelfInspectionDraftInput, FinishSelfInspectionRunInput,
+        ReconcileFindingsContext, SaveSelfInspectionStage1SnapshotInput,
+        SelfInspectionContextRefreshJobRow, SelfInspectionErrorSample, SelfInspectionExportRow,
+        SelfInspectionGovBindingRow, SelfInspectionPackRow, SelfInspectionReviewCycleRow,
+        SelfInspectionSharedBindingRow, SelfInspectionStagnantQueueRow,
+        SelfInspectionStagnantSubsessionRow, SelfInspectionWorkspaceRow,
     },
 };
 use tokio::sync::RwLock;
@@ -281,6 +281,8 @@ pub(crate) fn compute_stage1_health_score_breakdown(
     let mut p0 = 0i32;
     let mut p1 = 0i32;
     let mut p2 = 0i32;
+    let mut open_count = 0usize;
+    let mut in_progress_count = 0usize;
     let mut dim_penalties: BTreeMap<&'static str, i32> = BTreeMap::from([
         ("EXEC_RUNTIME", 0),
         ("GOVERNANCE", 0),
@@ -290,6 +292,11 @@ pub(crate) fn compute_stage1_health_score_breakdown(
     for f in findings {
         if !f.status.counts_against_health_score() {
             continue;
+        }
+        if f.status == SelfInspectionFindingStatus::Open {
+            open_count += 1;
+        } else {
+            in_progress_count += 1;
         }
         let penalty = match f.severity {
             SelfInspectionSeverity::P0 => {
@@ -320,6 +327,8 @@ pub(crate) fn compute_stage1_health_score_breakdown(
         "p1_penalty": 8 * p1,
         "p2_count": p2,
         "p2_penalty": 2 * p2,
+        "open_count": open_count,
+        "in_progress_count": in_progress_count,
         "by_dimension": dim_penalties,
     });
     (score, breakdown)
@@ -2856,12 +2865,14 @@ fn is_stage2_eligible_status(status: SelfInspectionFindingStatus) -> bool {
     )
 }
 
-/// Selects at most `top_k` highest-priority eligible (`OPEN` / `ACKNOWLEDGED`) findings for
-/// Stage 2, prioritizing `OPEN` strictly ahead of `ACKNOWLEDGED`, clearing stale
-/// `stage2_skipped_budget` markers, and marking only overflow eligible findings as budget-skipped.
-pub fn select_stage2_top_k_findings(
+/// Selects at most `top_k` highest-priority findings for Stage 2.
+/// When `include_acknowledged` is false (regular runs), only `OPEN` findings are eligible so
+/// already-acknowledged findings do not repeatedly consume Stage 2 ACP capacity.
+/// Clears stale `stage2_skipped_budget` markers and marks only overflow eligible findings.
+pub fn select_stage2_top_k_findings_with_options(
     findings: &mut [SelfInspectionFinding],
     top_k: usize,
+    include_acknowledged: bool,
 ) -> Vec<usize> {
     for f in findings.iter_mut() {
         if let Some(obj) = f.evidence.as_object_mut() {
@@ -2869,7 +2880,13 @@ pub fn select_stage2_top_k_findings(
         }
     }
     let mut indices: Vec<usize> = (0..findings.len())
-        .filter(|&i| is_stage2_eligible_status(findings[i].status))
+        .filter(|&i| {
+            if include_acknowledged {
+                is_stage2_eligible_status(findings[i].status)
+            } else {
+                findings[i].status == SelfInspectionFindingStatus::Open
+            }
+        })
         .collect();
     indices.sort_by(|&a, &b| {
         let fa = &findings[a];
@@ -2901,6 +2918,82 @@ pub fn select_stage2_top_k_findings(
     selected
 }
 
+pub fn select_stage2_top_k_findings(
+    findings: &mut [SelfInspectionFinding],
+    top_k: usize,
+) -> Vec<usize> {
+    select_stage2_top_k_findings_with_options(findings, top_k, false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage2bFailureKind {
+    EmptyOutput,
+    ParseFailure,
+}
+
+fn format_stage2_parse_failure_diagnostic(
+    err: &str,
+    raw: &str,
+    tool_calls_count: u32,
+    elapsed_ms: u64,
+    secrets: &[String],
+) -> String {
+    let raw_bytes = raw.len();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return format!(
+            "Stage 2b 输出为空（bytes=0, tools={tool_calls_count}, elapsed={elapsed_ms}ms）"
+        );
+    }
+    let redacted = redact_self_inspection_text(trimmed, secrets);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let preview = truncate_utf8_with_ellipsis(&collapsed, 200);
+    format!(
+        "Stage 2b 输出解析失败: {err}（bytes={raw_bytes}, tools={tool_calls_count}, elapsed={elapsed_ms}ms, preview=\"{preview}\"）"
+    )
+}
+
+fn is_retryable_stage2b_transient_failure(
+    kind: Stage2bFailureKind,
+    tool_calls_count: u32,
+    elapsed_ms: u64,
+    raw_len: usize,
+) -> bool {
+    tool_calls_count == 0
+        && elapsed_ms < 25_000
+        && (kind == Stage2bFailureKind::EmptyOutput || raw_len < 4096)
+}
+
+fn apply_carried_stage2_assessments(
+    findings: &mut [SelfInspectionFinding],
+    carried: &HashMap<String, CarriedStage2Assessment>,
+) {
+    for f in findings.iter_mut() {
+        if f.classification.is_some() || f.evidence.get("stage2").is_some() {
+            continue;
+        }
+        let Some(c) = carried.get(&f.finding_fingerprint) else {
+            continue;
+        };
+        f.classification = Some(c.classification);
+        f.confidence = c.confidence;
+        f.evidence_refs = c.evidence_refs.clone();
+        if !f.evidence.is_object() {
+            f.evidence = json!({});
+        }
+        let mut s2_obj = c.stage2_evidence.clone();
+        if !s2_obj.is_object() {
+            s2_obj = json!({});
+        }
+        if let Some(m) = s2_obj.as_object_mut() {
+            m.insert("carried_from_run_id".to_string(), json!(c.source_run_id));
+        }
+        if let Some(obj) = f.evidence.as_object_mut() {
+            obj.insert("stage2".to_string(), s2_obj);
+        }
+    }
+}
+
 fn should_trigger_stage2(
     settings: &SelfInspectionSettings,
     directive: SelfInspectionRunStage2Directive,
@@ -2915,11 +3008,11 @@ fn should_trigger_stage2(
     if directive == SelfInspectionRunStage2Directive::Force {
         return (true, "manual_force");
     }
-    let has_sev_trigger = findings.iter().any(|f| {
-        is_stage2_eligible_status(f.status)
+    let has_open_sev_trigger = findings.iter().any(|f| {
+        f.status == SelfInspectionFindingStatus::Open
             && f.severity.rank() <= settings.stage2_trigger_min_severity.rank()
     });
-    if has_sev_trigger {
+    if has_open_sev_trigger {
         return (true, "severity_threshold");
     }
     if settings.deep_full_review_interval_runs > 0
@@ -2931,6 +3024,7 @@ fn should_trigger_stage2(
     (false, "no_trigger_signal")
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_stage2_evidence_bundle_json(
     run_id: &str,
@@ -2943,6 +3037,33 @@ fn build_stage2_evidence_bundle_json(
     selected_indices: &[usize],
     secrets: &[String],
 ) -> String {
+    build_stage2_evidence_bundle_json_with_options(
+        run_id,
+        window_from,
+        window_to,
+        inspected_ws_ids,
+        active_turns_count,
+        stage1_metrics,
+        findings,
+        selected_indices,
+        true,
+        secrets,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_stage2_evidence_bundle_json_with_options(
+    run_id: &str,
+    window_from: &str,
+    window_to: &str,
+    inspected_ws_ids: &[String],
+    active_turns_count: i64,
+    stage1_metrics: &Value,
+    findings: &[SelfInspectionFinding],
+    selected_indices: &[usize],
+    include_acknowledged: bool,
+    secrets: &[String],
+) -> String {
     let total_findings = findings.len();
     let open_findings = findings
         .iter()
@@ -2952,13 +3073,21 @@ fn build_stage2_evidence_bundle_json(
         .iter()
         .filter(|f| f.status == SelfInspectionFindingStatus::Acknowledged)
         .count();
-    let eligible_findings = open_findings + acknowledged_findings;
-    let suppressed_findings = total_findings.saturating_sub(eligible_findings);
+    let eligible_findings = if include_acknowledged {
+        open_findings + acknowledged_findings
+    } else {
+        open_findings
+    };
+    let suppressed_findings = total_findings.saturating_sub(open_findings + acknowledged_findings);
 
     let mut compact_findings: Vec<Value> = selected_indices
         .iter()
         .filter_map(|&idx| findings.get(idx))
         .map(|f| {
+            let mut fresh_ev = f.evidence.clone();
+            if let Some(obj) = fresh_ev.as_object_mut() {
+                obj.remove("stage2");
+            }
             json!({
                 "finding_fingerprint": f.finding_fingerprint,
                 "dimension": f.dimension.as_str(),
@@ -2969,7 +3098,7 @@ fn build_stage2_evidence_bundle_json(
                 "summary": truncate_utf8_bytes(&f.summary, 480),
                 "affected_workspace_ids": f.affected_workspace_ids,
                 "occurrences": f.occurrences,
-                "evidence": f.evidence,
+                "evidence": fresh_ev,
             })
         })
         .collect();
@@ -3527,21 +3656,24 @@ async fn maybe_create_auto_config_todo(
         _ => TaskPriority::P2,
     };
     match repo
-        .create_or_dedup_workspace_todo(CreateWorkspaceTodoInput {
-            workspace_id: ws_id.clone(),
-            kind: TodoKind::ManualFollowup,
-            priority,
-            title: title.clone(),
-            summary,
-            options,
-            session_key: "main".to_string(),
-            task_id: None,
-            item_id: None,
-            turn_index: None,
-            draft_id: None,
-            dedup_key: format!("self-inspect:{}", f.finding_fingerprint),
-            created_by: TodoCreatedBy::SelfInspection,
-        })
+        .create_or_dedup_workspace_todo_with_origin(
+            CreateWorkspaceTodoInput {
+                workspace_id: ws_id.clone(),
+                kind: TodoKind::ManualFollowup,
+                priority,
+                title: title.clone(),
+                summary,
+                options,
+                session_key: "main".to_string(),
+                task_id: None,
+                item_id: None,
+                turn_index: None,
+                draft_id: None,
+                dedup_key: format!("self-inspect:{}", f.finding_fingerprint),
+                created_by: TodoCreatedBy::SelfInspection,
+            },
+            true,
+        )
         .await
     {
         Ok(outcome) => {
@@ -3657,6 +3789,7 @@ pub async fn apply_auto_actions_for_run_with_window(
     let passes_stage2_and_conf = |f: &SelfInspectionFinding| -> bool {
         if settings.auto_require_stage2_for_code_draft {
             stage2_verified_by_readonly_acp
+                && f.evidence.pointer("/stage2/carried_from_run_id").is_none()
                 && !f.evidence_refs.is_empty()
                 && f.confidence.unwrap_or(0.0) >= settings.auto_min_confidence
         } else {
@@ -3956,6 +4089,7 @@ pub async fn apply_auto_actions_for_run_with_window(
                             ],
                             extra_finding_fingerprints: extra_fps,
                             external_ref_override: Some(merged_ext_ref.clone()),
+                            auto_created: true,
                         })
                         .await
                     {
@@ -4082,6 +4216,7 @@ pub async fn apply_auto_actions_for_run_with_window(
                         ],
                         extra_finding_fingerprints: Vec::new(),
                         external_ref_override: None,
+                        auto_created: true,
                     })
                     .await
                 {
@@ -4939,6 +5074,12 @@ impl SelfInspectionCoordinator {
             secret_ws_ids.push(self_ws.clone());
         }
         let secrets = collect_all_self_inspection_redaction_secrets(repo, &secret_ws_ids).await;
+        let include_ack = matches!(
+            run.stage1_metrics
+                .get("stage2_trigger_reason")
+                .and_then(Value::as_str),
+            Some("manual_force" | "deep_full_review_interval")
+        );
         let (stage2_status, stage2_job_id, stage2_summary, transitioned_to_running) = self
             .run_stage2_readonly_acp(
                 repo,
@@ -4954,6 +5095,7 @@ impl SelfInspectionCoordinator {
                 &secrets,
                 &cancel,
                 true,
+                include_ack,
             )
             .await;
         for w in &mut run.warnings {
@@ -5123,12 +5265,17 @@ impl SelfInspectionCoordinator {
         secrets: &[String],
         counters: Option<&ControlRuntimeAnomalyCounters>,
         cancel: &CancellationToken,
+        include_acknowledged: bool,
     ) -> (SelfInspectionStage2Status, Option<Value>) {
         let Some(ref ep_id) = settings.stage2_llm_endpoint_resource_id else {
             warnings.push("未配置 stage2_llm_endpoint_resource_id，跳过 Stage 2a LLM_API。".into());
             return (SelfInspectionStage2Status::Failed, None);
         };
-        let selected = select_stage2_top_k_findings(findings, STAGE2_TOP_K_FINDINGS);
+        let selected = select_stage2_top_k_findings_with_options(
+            findings,
+            STAGE2_TOP_K_FINDINGS,
+            include_acknowledged,
+        );
         if selected.is_empty() {
             warnings.push(
                 "本轮无待核验的未关闭发现（均已静默/结单/忽略），跳过 Stage 2 深度诊断。".into(),
@@ -5152,7 +5299,7 @@ impl SelfInspectionCoordinator {
                 return (SelfInspectionStage2Status::Failed, None);
             }
         }
-        let bundle = build_stage2_evidence_bundle_json(
+        let bundle = build_stage2_evidence_bundle_json_with_options(
             run_id,
             window_from,
             window_to,
@@ -5161,6 +5308,7 @@ impl SelfInspectionCoordinator {
             stage1_metrics,
             findings,
             &selected,
+            include_acknowledged,
             secrets,
         );
         let (sys_prompt, user_prompt) =
@@ -5252,13 +5400,18 @@ impl SelfInspectionCoordinator {
         secrets: &[String],
         cancel: &CancellationToken,
         enforce_quiet_window: bool,
+        include_acknowledged: bool,
     ) -> (
         SelfInspectionStage2Status,
         Option<String>,
         Option<Value>,
         bool,
     ) {
-        let selected = select_stage2_top_k_findings(findings, STAGE2_TOP_K_FINDINGS);
+        let selected = select_stage2_top_k_findings_with_options(
+            findings,
+            STAGE2_TOP_K_FINDINGS,
+            include_acknowledged,
+        );
         if selected.is_empty() {
             warnings.push(
                 "本轮无待核验的未关闭发现（均已静默/结单/忽略），跳过 Stage 2 深度诊断。".into(),
@@ -5294,11 +5447,7 @@ impl SelfInspectionCoordinator {
             return (SelfInspectionStage2Status::DeferredBusy, None, None, false);
         };
 
-        let job_id = format!(
-            "SIA-{}",
-            uuid::Uuid::new_v4().simple().to_string()[..12].to_uppercase()
-        );
-        let bundle = build_stage2_evidence_bundle_json(
+        let bundle = build_stage2_evidence_bundle_json_with_options(
             run_id,
             window_from,
             window_to,
@@ -5307,6 +5456,7 @@ impl SelfInspectionCoordinator {
             stage1_metrics,
             findings,
             &selected,
+            include_acknowledged,
             secrets,
         );
         let (sys_prompt, user_prompt) = build_stage2_prompts(
@@ -5343,8 +5493,8 @@ impl SelfInspectionCoordinator {
             .filter(|p| p.enabled)
             .map(|p| if p.is_multi_repo() { "multi" } else { "single" }.to_string());
         let timeout_secs = u64::from(settings.stage2_timeout_secs.clamp(30, 600));
-        let start_req = AgentSelfInspectionAuditStartRequest {
-            job_id: job_id.clone(),
+        let mut start_req = AgentSelfInspectionAuditStartRequest {
+            job_id: String::new(),
             run_id: run_id.to_string(),
             workspace_id: ws.workspace_id.clone(),
             agent_profile: settings
@@ -5361,345 +5511,538 @@ impl SelfInspectionCoordinator {
             redaction_secrets: secrets.to_vec(),
         };
 
-        match repo
-            .begin_self_inspection_stage2(
-                run_id,
-                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
-                Some(&job_id),
-            )
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
-                warnings.push("Stage 2b 未能推进运行状态（可能已被取消或终止）。".into());
-                return (
-                    SelfInspectionStage2Status::Skipped,
-                    Some(job_id),
-                    None,
-                    false,
-                );
-            }
-            Err(err) => {
-                warnings.push(redact_self_inspection_text(
-                    &format!("Stage 2b 状态切换失败: {err}"),
-                    secrets,
-                ));
-                return (
-                    SelfInspectionStage2Status::Failed,
-                    Some(job_id),
-                    None,
-                    false,
-                );
-            }
-        }
-
         let yielded = Arc::new(AtomicBool::new(false));
         let stage2_cancel = CancellationToken::new();
-        {
-            let mut g = self.active_stage2.lock().unwrap_or_else(|e| e.into_inner());
-            *g = Some(ActiveStage2Handle {
-                run_id: run_id.to_string(),
-                node_id: Some(node_id.clone()),
-                workspace_id: Some(ws.workspace_id.clone()),
-                job_id: Some(job_id.clone()),
-                cancel: stage2_cancel.clone(),
-                yielded: yielded.clone(),
-            });
-        }
         let _active_guard = ActiveStage2Guard {
             slot: self.active_stage2.clone(),
             run_id: run_id.to_string(),
         };
-
         let start_path = format!(
             "/agent/v1/workspaces/{}/self-inspection/audit",
             ws.workspace_id
         );
-        self.update_live_progress(run_id, |p| {
-            p.stage = "STAGE2_STARTING".into();
-            p.detail = Some("正在只读沙箱中启动 ACP 源码核验...".into());
-            p.stage2_candidate_count = selected.len();
-            p.timeout_secs = Some(timeout_secs);
-            p.agent_profile = start_req.agent_profile.clone();
-            p.model_id = start_req.model_id.clone();
-            p.stage2_mode = SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs;
-        });
-        let mut resolved_profile_opt: Option<String> = None;
-        match self
-            .transport
-            .post_json(
-                &node_id,
-                &start_path,
-                &start_req,
-                Some(StdDuration::from_secs(20)),
-            )
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(started_resp) = resp.json::<AgentSelfInspectionAuditStartResponse>().await
-                    && let Some(rp) = started_resp
-                        .resolved_agent_profile
-                        .filter(|s| !s.trim().is_empty())
-                {
-                    resolved_profile_opt = Some(rp.clone());
-                    self.update_live_progress(run_id, |p| {
-                        p.agent_profile = Some(rp);
-                    });
-                }
-            }
-            Ok(resp) => {
-                let status_u16 = resp.status().as_u16();
-                let txt =
-                    redact_self_inspection_text(&resp.text().await.unwrap_or_default(), secrets);
-                warnings.push(format!(
-                    "Stage 2b Agent 启动返回 HTTP {status_u16}: {}",
-                    truncate_utf8_bytes(&txt, 240)
-                ));
-                let st = if status_u16 == 409 {
-                    SelfInspectionStage2Status::DeferredBusy
-                } else {
-                    SelfInspectionStage2Status::Failed
-                };
-                return (st, Some(job_id), None, true);
-            }
-            Err(err) => {
-                warnings.push(redact_self_inspection_text(
-                    &format!("Stage 2b Agent 启动 RPC 失败: {err}"),
-                    secrets,
-                ));
-                return (
-                    SelfInspectionStage2Status::DeferredBusy,
-                    Some(job_id),
-                    None,
-                    true,
-                );
-            }
-        }
-
-        let status_path = format!(
-            "/agent/v1/workspaces/{}/self-inspection/audit/{job_id}",
-            ws.workspace_id
-        );
-        let cancel_path = format!(
-            "/agent/v1/workspaces/{}/self-inspection/audit/{job_id}/cancel",
-            ws.workspace_id
-        );
-        let s2_started = Instant::now();
         let s2_profile_label = start_req
             .agent_profile
             .clone()
             .unwrap_or_else(|| "default".to_string());
         let s2_model_label = start_req.model_id.clone();
-        let deadline = Instant::now() + StdDuration::from_secs(timeout_secs + 15);
-        loop {
-            if Instant::now() >= deadline {
-                self.counters.record_audit_timeout(&s2_profile_label).await;
-                let _ = self
-                    .transport
-                    .post_empty(&node_id, &cancel_path, Some(StdDuration::from_secs(5)))
-                    .await;
-                warnings.push("Stage 2b 只读 ACP 源码核验超时（已保留 Stage 1 结果）。".into());
-                return (SelfInspectionStage2Status::Failed, Some(job_id), None, true);
-            }
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    let _ = self.transport.post_empty(&node_id, &cancel_path, Some(StdDuration::from_secs(5))).await;
-                    if yielded.load(Ordering::SeqCst) {
-                        warnings.push("Stage 2b 已抢占让渡给用户/业务任务（已保留 Stage 1 结果）。".into());
-                        return (SelfInspectionStage2Status::YieldedToUserWork, Some(job_id), None, true);
-                    }
-                    return (SelfInspectionStage2Status::Skipped, Some(job_id), None, true);
-                }
-                _ = stage2_cancel.cancelled() => {
-                    let _ = self.transport.post_empty(&node_id, &cancel_path, Some(StdDuration::from_secs(5))).await;
-                    if yielded.load(Ordering::SeqCst) {
-                        warnings.push("Stage 2b 已抢占让渡给用户/业务任务（已保留 Stage 1 结果）。".into());
-                        return (SelfInspectionStage2Status::YieldedToUserWork, Some(job_id), None, true);
-                    }
-                    return (SelfInspectionStage2Status::Skipped, Some(job_id), None, true);
-                }
-                _ = tokio::time::sleep(StdDuration::from_millis(STAGE2_POLL_INTERVAL_MS)) => {}
-            }
-            let st_resp = match self
-                .transport
-                .get(
-                    &node_id,
-                    &status_path,
-                    &[],
-                    Some(StdDuration::from_secs(10)),
+        let s2_total_started = Instant::now();
+
+        for attempt in 0..=1u8 {
+            let current_job_id = format!(
+                "SIA-{}",
+                uuid::Uuid::new_v4().simple().to_string()[..12].to_uppercase()
+            );
+            start_req.job_id = current_job_id.clone();
+
+            let transition_res = if attempt == 0 {
+                repo.begin_self_inspection_stage2(
+                    run_id,
+                    SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+                    Some(&current_job_id),
                 )
                 .await
-            {
-                Ok(r) if r.status().is_success() => {
-                    match r.json::<AgentSelfInspectionAuditStatusResponse>().await {
-                        Ok(v) => v,
-                        Err(e) => {
-                            warnings.push(redact_self_inspection_text(
-                                &format!("Stage 2b 状态解析失败: {e}"),
-                                secrets,
-                            ));
-                            return (SelfInspectionStage2Status::Failed, Some(job_id), None, true);
-                        }
-                    }
-                }
-                Ok(r) => {
-                    warnings.push(format!("Stage 2b 轮询返回 HTTP {}", r.status().as_u16()));
-                    return (SelfInspectionStage2Status::Failed, Some(job_id), None, true);
+            } else {
+                repo.update_self_inspection_stage2_job_id(run_id, &current_job_id)
+                    .await
+            };
+            match transition_res {
+                Ok(true) => {}
+                Ok(false) => {
+                    warnings.push("Stage 2b 未能推进运行状态（可能已被取消或终止）。".into());
+                    return (
+                        SelfInspectionStage2Status::Skipped,
+                        Some(current_job_id),
+                        None,
+                        attempt > 0,
+                    );
                 }
                 Err(err) => {
                     warnings.push(redact_self_inspection_text(
-                        &format!("Stage 2b 轮询 RPC 失败: {err}"),
+                        &format!("Stage 2b 状态切换失败: {err}"),
                         secrets,
                     ));
-                    return (SelfInspectionStage2Status::Failed, Some(job_id), None, true);
-                }
-            };
-            match st_resp.status {
-                SelfInspectionAuditJobStatus::Running => {
-                    if let Some(rp) = st_resp
-                        .resolved_agent_profile
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        resolved_profile_opt = Some(rp);
-                    }
-                    let (next_stage, next_detail) = map_agent_phase_to_live_stage(&st_resp.phase);
-                    let safe_steps: Vec<String> = st_resp
-                        .recent_steps
-                        .iter()
-                        .rev()
-                        .take(STAGE2_LIVE_RECENT_STEPS_MAX)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .map(|s| redact_tfo_tokens(&redact_self_inspection_text(s, secrets)))
-                        .collect();
-                    let next_profile = resolved_profile_opt.clone();
-                    let next_tools = st_resp.tool_calls_count;
-                    self.update_live_progress(run_id, |p| {
-                        if !matches!(p.stage.as_str(), "CANCELLING" | "YIELDING") {
-                            p.stage = next_stage.to_string();
-                            p.detail = Some(next_detail.to_string());
-                        }
-                        p.tool_calls_count = next_tools;
-                        p.recent_steps = safe_steps;
-                        if next_profile.is_some() {
-                            p.agent_profile = next_profile;
-                        }
-                    });
-                    continue;
-                }
-                SelfInspectionAuditJobStatus::Yielded => {
-                    record_stage2_yield_once(&yielded, &self.yield_count_total);
-                    warnings.push(
-                        "Stage 2b 已在 Agent 侧抢占让渡给业务任务（已保留 Stage 1 结果）。".into(),
-                    );
                     return (
-                        SelfInspectionStage2Status::YieldedToUserWork,
-                        Some(job_id),
+                        SelfInspectionStage2Status::Failed,
+                        Some(current_job_id),
+                        None,
+                        attempt > 0,
+                    );
+                }
+            }
+
+            {
+                let mut g = self.active_stage2.lock().unwrap_or_else(|e| e.into_inner());
+                *g = Some(ActiveStage2Handle {
+                    run_id: run_id.to_string(),
+                    node_id: Some(node_id.clone()),
+                    workspace_id: Some(ws.workspace_id.clone()),
+                    job_id: Some(current_job_id.clone()),
+                    cancel: stage2_cancel.clone(),
+                    yielded: yielded.clone(),
+                });
+            }
+
+            self.update_live_progress(run_id, |p| {
+                p.stage = "STAGE2_STARTING".into();
+                p.detail = Some(if attempt == 0 {
+                    "正在只读沙箱中启动 ACP 源码核验...".into()
+                } else {
+                    "正在只读沙箱中自动重试 ACP 源码核验（第 2/2 次）...".into()
+                });
+                p.stage2_candidate_count = selected.len();
+                p.timeout_secs = Some(timeout_secs);
+                p.agent_profile = start_req.agent_profile.clone();
+                p.model_id = start_req.model_id.clone();
+                p.stage2_mode = SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs;
+            });
+            let mut resolved_profile_opt: Option<String> = None;
+            match self
+                .transport
+                .post_json(
+                    &node_id,
+                    &start_path,
+                    &start_req,
+                    Some(StdDuration::from_secs(20)),
+                )
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(started_resp) =
+                        resp.json::<AgentSelfInspectionAuditStartResponse>().await
+                        && let Some(rp) = started_resp
+                            .resolved_agent_profile
+                            .filter(|s| !s.trim().is_empty())
+                    {
+                        resolved_profile_opt = Some(rp.clone());
+                        self.update_live_progress(run_id, |p| {
+                            p.agent_profile = Some(rp);
+                        });
+                    }
+                }
+                Ok(resp) => {
+                    let status_u16 = resp.status().as_u16();
+                    let txt = redact_self_inspection_text(
+                        &resp.text().await.unwrap_or_default(),
+                        secrets,
+                    );
+                    warnings.push(format!(
+                        "Stage 2b Agent 启动返回 HTTP {status_u16}: {}",
+                        truncate_utf8_bytes(&txt, 240)
+                    ));
+                    let st = if status_u16 == 409 {
+                        SelfInspectionStage2Status::DeferredBusy
+                    } else {
+                        SelfInspectionStage2Status::Failed
+                    };
+                    return (st, Some(current_job_id), None, true);
+                }
+                Err(err) => {
+                    warnings.push(redact_self_inspection_text(
+                        &format!("Stage 2b Agent 启动 RPC 失败: {err}"),
+                        secrets,
+                    ));
+                    return (
+                        SelfInspectionStage2Status::DeferredBusy,
+                        Some(current_job_id),
                         None,
                         true,
                     );
                 }
-                SelfInspectionAuditJobStatus::Cancelled => {
-                    if yielded.load(Ordering::SeqCst) {
-                        warnings
-                            .push("Stage 2b 已抢占让渡给业务任务（已保留 Stage 1 结果）。".into());
+            }
+
+            let status_path = format!(
+                "/agent/v1/workspaces/{}/self-inspection/audit/{current_job_id}",
+                ws.workspace_id
+            );
+            let cancel_path = format!(
+                "/agent/v1/workspaces/{}/self-inspection/audit/{current_job_id}/cancel",
+                ws.workspace_id
+            );
+            let s2_started = Instant::now();
+            let deadline = Instant::now() + StdDuration::from_secs(timeout_secs + 15);
+            #[allow(unused_assignments)]
+            let mut should_retry = false;
+            loop {
+                if Instant::now() >= deadline {
+                    self.counters.record_audit_timeout(&s2_profile_label).await;
+                    let _ = self
+                        .transport
+                        .post_empty(&node_id, &cancel_path, Some(StdDuration::from_secs(5)))
+                        .await;
+                    warnings.push("Stage 2b 只读 ACP 源码核验超时（已保留 Stage 1 结果）。".into());
+                    return (
+                        SelfInspectionStage2Status::Failed,
+                        Some(current_job_id),
+                        None,
+                        true,
+                    );
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        let _ = self.transport.post_empty(&node_id, &cancel_path, Some(StdDuration::from_secs(5))).await;
+                        if yielded.load(Ordering::SeqCst) {
+                            warnings.push("Stage 2b 已抢占让渡给用户/业务任务（已保留 Stage 1 结果）。".into());
+                            return (SelfInspectionStage2Status::YieldedToUserWork, Some(current_job_id), None, true);
+                        }
+                        return (SelfInspectionStage2Status::Skipped, Some(current_job_id), None, true);
+                    }
+                    _ = stage2_cancel.cancelled() => {
+                        let _ = self.transport.post_empty(&node_id, &cancel_path, Some(StdDuration::from_secs(5))).await;
+                        if yielded.load(Ordering::SeqCst) {
+                            warnings.push("Stage 2b 已抢占让渡给用户/业务任务（已保留 Stage 1 结果）。".into());
+                            return (SelfInspectionStage2Status::YieldedToUserWork, Some(current_job_id), None, true);
+                        }
+                        return (SelfInspectionStage2Status::Skipped, Some(current_job_id), None, true);
+                    }
+                    _ = tokio::time::sleep(StdDuration::from_millis(STAGE2_POLL_INTERVAL_MS)) => {}
+                }
+                let st_resp = match self
+                    .transport
+                    .get(
+                        &node_id,
+                        &status_path,
+                        &[],
+                        Some(StdDuration::from_secs(10)),
+                    )
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => {
+                        match r.json::<AgentSelfInspectionAuditStatusResponse>().await {
+                            Ok(v) => v,
+                            Err(e) => {
+                                warnings.push(redact_self_inspection_text(
+                                    &format!("Stage 2b 状态解析失败: {e}"),
+                                    secrets,
+                                ));
+                                return (
+                                    SelfInspectionStage2Status::Failed,
+                                    Some(current_job_id),
+                                    None,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                    Ok(r) => {
+                        warnings.push(format!("Stage 2b 轮询返回 HTTP {}", r.status().as_u16()));
                         return (
-                            SelfInspectionStage2Status::YieldedToUserWork,
-                            Some(job_id),
+                            SelfInspectionStage2Status::Failed,
+                            Some(current_job_id),
                             None,
                             true,
                         );
                     }
-                    return (
-                        SelfInspectionStage2Status::Skipped,
-                        Some(job_id),
-                        None,
-                        true,
-                    );
-                }
-                SelfInspectionAuditJobStatus::Failed => {
-                    let raw_msg = st_resp
-                        .error_message
-                        .unwrap_or_else(|| "unknown agent audit error".into());
-                    if is_stage2_timeout_error_message(&raw_msg) {
-                        self.counters.record_audit_timeout(&s2_profile_label).await;
+                    Err(err) => {
+                        warnings.push(redact_self_inspection_text(
+                            &format!("Stage 2b 轮询 RPC 失败: {err}"),
+                            secrets,
+                        ));
+                        return (
+                            SelfInspectionStage2Status::Failed,
+                            Some(current_job_id),
+                            None,
+                            true,
+                        );
                     }
-                    let msg = redact_self_inspection_text(&raw_msg, secrets);
-                    warnings.push(format!("Stage 2b 只读 ACP 执行失败: {msg}"));
-                    return (SelfInspectionStage2Status::Failed, Some(job_id), None, true);
-                }
-                SelfInspectionAuditJobStatus::Completed => {
-                    let raw = st_resp.raw_output_redacted.unwrap_or_default();
-                    let mut report = match parse_stage2_report_json(&raw) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            warnings.push(redact_self_inspection_text(
-                                &format!("Stage 2b 输出解析失败: {err}"),
-                                secrets,
-                            ));
-                            return (SelfInspectionStage2Status::Failed, Some(job_id), None, true);
+                };
+                match st_resp.status {
+                    SelfInspectionAuditJobStatus::Running => {
+                        if let Some(rp) = st_resp
+                            .resolved_agent_profile
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            resolved_profile_opt = Some(rp);
                         }
-                    };
-                    if st_resp.inspected_git_head_sha.is_some() {
-                        report.inspected_git_head_sha = st_resp.inspected_git_head_sha;
+                        let (next_stage, next_detail) =
+                            map_agent_phase_to_live_stage(&st_resp.phase);
+                        let safe_steps: Vec<String> = st_resp
+                            .recent_steps
+                            .iter()
+                            .rev()
+                            .take(STAGE2_LIVE_RECENT_STEPS_MAX)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .map(|s| redact_tfo_tokens(&redact_self_inspection_text(s, secrets)))
+                            .collect();
+                        let next_profile = resolved_profile_opt.clone();
+                        let next_tools = st_resp.tool_calls_count;
+                        self.update_live_progress(run_id, |p| {
+                            if !matches!(p.stage.as_str(), "CANCELLING" | "YIELDING") {
+                                p.stage = next_stage.to_string();
+                                p.detail = Some(next_detail.to_string());
+                            }
+                            p.tool_calls_count = next_tools;
+                            p.recent_steps = safe_steps;
+                            if next_profile.is_some() {
+                                p.agent_profile = next_profile;
+                            }
+                        });
+                        continue;
                     }
-                    if st_resp.is_dirty.is_some() {
-                        report.is_dirty = st_resp.is_dirty;
+                    SelfInspectionAuditJobStatus::Yielded => {
+                        record_stage2_yield_once(&yielded, &self.yield_count_total);
+                        warnings.push(
+                            "Stage 2b 已在 Agent 侧抢占让渡给业务任务（已保留 Stage 1 结果）。"
+                                .into(),
+                        );
+                        return (
+                            SelfInspectionStage2Status::YieldedToUserWork,
+                            Some(current_job_id),
+                            None,
+                            true,
+                        );
                     }
-                    if let Some(rp) = st_resp
-                        .resolved_agent_profile
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        resolved_profile_opt = Some(rp);
-                    }
-                    let total_refs: u32 = report
-                        .assessments
-                        .iter()
-                        .map(|a| (a.evidence_refs.len() + a.suggested_fix_scope.len()) as u32)
-                        .sum();
-                    self.update_live_progress(run_id, |p| {
-                        p.stage = "STAGE2_VERIFYING_REFS".into();
-                        p.detail = Some(format!("正在物理核验 {total_refs} 条源码引用路径..."));
-                        p.tool_calls_count = st_resp.tool_calls_count.max(p.tool_calls_count);
-                        if resolved_profile_opt.is_some() {
-                            p.agent_profile = resolved_profile_opt.clone();
+                    SelfInspectionAuditJobStatus::Cancelled => {
+                        if yielded.load(Ordering::SeqCst) {
+                            warnings.push(
+                                "Stage 2b 已抢占让渡给业务任务（已保留 Stage 1 结果）。".into(),
+                            );
+                            return (
+                                SelfInspectionStage2Status::YieldedToUserWork,
+                                Some(current_job_id),
+                                None,
+                                true,
+                            );
                         }
-                    });
-                    verify_stage2_evidence_refs(
-                        &self.transport,
-                        &node_id,
-                        &ws,
-                        &mut report.assessments,
-                        warnings,
-                    )
-                    .await;
-                    let verified_refs: u32 = report
-                        .assessments
-                        .iter()
-                        .map(|a| (a.evidence_refs.len() + a.suggested_fix_scope.len()) as u32)
-                        .sum();
-                    report.duration_ms =
-                        Some(s2_started.elapsed().as_millis().min(u64::MAX as u128) as u64);
-                    report.agent_profile = resolved_profile_opt
-                        .or_else(|| start_req.agent_profile.clone())
-                        .or(Some(s2_profile_label.clone()));
-                    report.model_id = s2_model_label.clone();
-                    report.total_refs_count = Some(total_refs);
-                    report.verified_refs_count = Some(verified_refs);
-                    report.yield_count = Some(u32::from(yielded.load(Ordering::SeqCst)));
-                    redact_stage2_report(&mut report, secrets);
-                    merge_stage2_assessments_into_findings(findings, &report, false);
-                    let summary_val = serde_json::to_value(&report).ok();
-                    return (
-                        SelfInspectionStage2Status::Completed,
-                        Some(job_id),
-                        summary_val,
-                        true,
-                    );
+                        return (
+                            SelfInspectionStage2Status::Skipped,
+                            Some(current_job_id),
+                            None,
+                            true,
+                        );
+                    }
+                    SelfInspectionAuditJobStatus::Failed => {
+                        let raw_msg = st_resp
+                            .error_message
+                            .unwrap_or_else(|| "unknown agent audit error".into());
+                        if is_stage2_timeout_error_message(&raw_msg) {
+                            self.counters.record_audit_timeout(&s2_profile_label).await;
+                        }
+                        let elapsed_ms =
+                            s2_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                        let tc = st_resp.tool_calls_count;
+                        let msg = redact_self_inspection_text(&raw_msg, secrets);
+                        if raw_msg.contains("ACP returned empty output") {
+                            let diag = format_stage2_parse_failure_diagnostic(
+                                &msg, "", tc, elapsed_ms, secrets,
+                            );
+                            tracing::warn!(
+                                run_id = %run_id,
+                                job_id = %current_job_id,
+                                attempt = attempt,
+                                tool_calls = tc,
+                                elapsed_ms = elapsed_ms,
+                                diagnostic = %diag,
+                                "Stage 2b read-only ACP returned empty output"
+                            );
+                            if attempt == 0
+                                && !cancel.is_cancelled()
+                                && !stage2_cancel.is_cancelled()
+                                && !yielded.load(Ordering::SeqCst)
+                                && is_retryable_stage2b_transient_failure(
+                                    Stage2bFailureKind::EmptyOutput,
+                                    tc,
+                                    elapsed_ms,
+                                    0,
+                                )
+                            {
+                                let (still_idle, idle_reason) = self
+                                    .evaluate_stage2_idle_readiness_with_options(
+                                        repo,
+                                        settings,
+                                        enforce_quiet_window,
+                                    )
+                                    .await;
+                                if !still_idle {
+                                    warnings.push(redact_self_inspection_text(
+                                        &format!("Stage 2b 延后等待空闲窗口：{idle_reason}"),
+                                        secrets,
+                                    ));
+                                    return (
+                                        SelfInspectionStage2Status::DeferredBusy,
+                                        Some(current_job_id),
+                                        None,
+                                        true,
+                                    );
+                                }
+                                warnings.push(format!(
+                                    "Stage 2b 首次尝试快速失败（{elapsed_ms}ms, tools={tc}），已自动重试一次；首轮诊断: {diag}"
+                                ));
+                                tokio::select! {
+                                    _ = cancel.cancelled() => {
+                                        return (SelfInspectionStage2Status::Skipped, Some(current_job_id), None, true);
+                                    }
+                                    _ = stage2_cancel.cancelled() => {
+                                        return (SelfInspectionStage2Status::Skipped, Some(current_job_id), None, true);
+                                    }
+                                    _ = tokio::time::sleep(StdDuration::from_millis(500)) => {}
+                                }
+                                should_retry = true;
+                                break;
+                            }
+                            warnings.push(diag);
+                            return (
+                                SelfInspectionStage2Status::Failed,
+                                Some(current_job_id),
+                                None,
+                                true,
+                            );
+                        }
+                        warnings.push(format!("Stage 2b 只读 ACP 执行失败: {msg}"));
+                        return (
+                            SelfInspectionStage2Status::Failed,
+                            Some(current_job_id),
+                            None,
+                            true,
+                        );
+                    }
+                    SelfInspectionAuditJobStatus::Completed => {
+                        let raw = st_resp.raw_output_redacted.unwrap_or_default();
+                        let elapsed_ms =
+                            s2_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                        let tc = st_resp.tool_calls_count;
+                        let mut report = match parse_stage2_report_json(&raw) {
+                            Ok(r) => r,
+                            Err(err) => {
+                                let diag = format_stage2_parse_failure_diagnostic(
+                                    &err, &raw, tc, elapsed_ms, secrets,
+                                );
+                                tracing::warn!(
+                                    run_id = %run_id,
+                                    job_id = %current_job_id,
+                                    attempt = attempt,
+                                    raw_bytes = raw.len(),
+                                    tool_calls = tc,
+                                    elapsed_ms = elapsed_ms,
+                                    diagnostic = %diag,
+                                    "Stage 2b read-only ACP output parse failed"
+                                );
+                                let fkind = if raw.trim().is_empty() {
+                                    Stage2bFailureKind::EmptyOutput
+                                } else {
+                                    Stage2bFailureKind::ParseFailure
+                                };
+                                if attempt == 0
+                                    && !cancel.is_cancelled()
+                                    && !stage2_cancel.is_cancelled()
+                                    && !yielded.load(Ordering::SeqCst)
+                                    && is_retryable_stage2b_transient_failure(
+                                        fkind,
+                                        tc,
+                                        elapsed_ms,
+                                        raw.len(),
+                                    )
+                                {
+                                    let (still_idle, idle_reason) = self
+                                        .evaluate_stage2_idle_readiness_with_options(
+                                            repo,
+                                            settings,
+                                            enforce_quiet_window,
+                                        )
+                                        .await;
+                                    if !still_idle {
+                                        warnings.push(redact_self_inspection_text(
+                                            &format!("Stage 2b 延后等待空闲窗口：{idle_reason}"),
+                                            secrets,
+                                        ));
+                                        return (
+                                            SelfInspectionStage2Status::DeferredBusy,
+                                            Some(current_job_id),
+                                            None,
+                                            true,
+                                        );
+                                    }
+                                    warnings.push(format!(
+                                        "Stage 2b 首次尝试快速失败（{elapsed_ms}ms, tools={tc}），已自动重试一次；首轮诊断: {diag}"
+                                    ));
+                                    tokio::select! {
+                                        _ = cancel.cancelled() => {
+                                            return (SelfInspectionStage2Status::Skipped, Some(current_job_id), None, true);
+                                        }
+                                        _ = stage2_cancel.cancelled() => {
+                                            return (SelfInspectionStage2Status::Skipped, Some(current_job_id), None, true);
+                                        }
+                                        _ = tokio::time::sleep(StdDuration::from_millis(500)) => {}
+                                    }
+                                    should_retry = true;
+                                    break;
+                                }
+                                warnings.push(diag);
+                                return (
+                                    SelfInspectionStage2Status::Failed,
+                                    Some(current_job_id),
+                                    None,
+                                    true,
+                                );
+                            }
+                        };
+                        if st_resp.inspected_git_head_sha.is_some() {
+                            report.inspected_git_head_sha = st_resp.inspected_git_head_sha;
+                        }
+                        if st_resp.is_dirty.is_some() {
+                            report.is_dirty = st_resp.is_dirty;
+                        }
+                        if let Some(rp) = st_resp
+                            .resolved_agent_profile
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            resolved_profile_opt = Some(rp);
+                        }
+                        let total_refs: u32 = report
+                            .assessments
+                            .iter()
+                            .map(|a| (a.evidence_refs.len() + a.suggested_fix_scope.len()) as u32)
+                            .sum();
+                        self.update_live_progress(run_id, |p| {
+                            p.stage = "STAGE2_VERIFYING_REFS".into();
+                            p.detail = Some(format!("正在物理核验 {total_refs} 条源码引用路径..."));
+                            p.tool_calls_count = st_resp.tool_calls_count.max(p.tool_calls_count);
+                            if resolved_profile_opt.is_some() {
+                                p.agent_profile = resolved_profile_opt.clone();
+                            }
+                        });
+                        verify_stage2_evidence_refs(
+                            &self.transport,
+                            &node_id,
+                            &ws,
+                            &mut report.assessments,
+                            warnings,
+                        )
+                        .await;
+                        let verified_refs: u32 = report
+                            .assessments
+                            .iter()
+                            .map(|a| (a.evidence_refs.len() + a.suggested_fix_scope.len()) as u32)
+                            .sum();
+                        report.duration_ms = Some(
+                            s2_total_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                        );
+                        report.agent_profile = resolved_profile_opt
+                            .or_else(|| start_req.agent_profile.clone())
+                            .or(Some(s2_profile_label.clone()));
+                        report.model_id = s2_model_label.clone();
+                        report.total_refs_count = Some(total_refs);
+                        report.verified_refs_count = Some(verified_refs);
+                        report.yield_count = Some(u32::from(yielded.load(Ordering::SeqCst)));
+                        redact_stage2_report(&mut report, secrets);
+                        merge_stage2_assessments_into_findings(findings, &report, false);
+                        let summary_val = serde_json::to_value(&report).ok();
+                        return (
+                            SelfInspectionStage2Status::Completed,
+                            Some(current_job_id),
+                            summary_val,
+                            true,
+                        );
+                    }
                 }
             }
+            if !should_retry {
+                break;
+            }
         }
+        (SelfInspectionStage2Status::Failed, None, None, true)
     }
 
     async fn finish_run_cancelled(
@@ -6147,6 +6490,27 @@ impl SelfInspectionCoordinator {
         let (health_score, health_score_breakdown) =
             compute_stage1_health_score_breakdown(&output.findings);
         let mut warnings = Vec::new();
+        let unassessed_fps: Vec<String> = output
+            .findings
+            .iter()
+            .filter(|f| f.classification.is_none() && f.evidence.get("stage2").is_none())
+            .map(|f| f.finding_fingerprint.clone())
+            .collect();
+        if !unassessed_fps.is_empty() {
+            match repo
+                .load_latest_stage2_assessments_by_fingerprints(&unassessed_fps)
+                .await
+            {
+                Ok(carried) => apply_carried_stage2_assessments(&mut output.findings, &carried),
+                Err(err) => {
+                    tracing::warn!(
+                        run_id = %run_id,
+                        error = %err,
+                        "failed loading historical Stage 2 assessments for carryover"
+                    );
+                }
+            }
+        }
 
         if let Some(c) = coord
             && c.snapshot_live_progress_for(run_id).is_none()
@@ -6335,6 +6699,8 @@ impl SelfInspectionCoordinator {
                 secret_ws_ids.push(self_ws.clone());
             }
             let secrets = collect_all_self_inspection_redaction_secrets(repo, &secret_ws_ids).await;
+            let include_ack =
+                matches!(trigger_reason, "manual_force" | "deep_full_review_interval");
             match settings.stage2_mode {
                 SelfInspectionStage2Mode::Off => {}
                 SelfInspectionStage2Mode::LlmApi => {
@@ -6353,6 +6719,7 @@ impl SelfInspectionCoordinator {
                         &secrets,
                         coord.map(|c| c.counters.as_ref()),
                         cancel,
+                        include_ack,
                     )
                     .await;
                     stage2_status = st;
@@ -6378,6 +6745,7 @@ impl SelfInspectionCoordinator {
                                 &secrets,
                                 cancel,
                                 trigger_kind != SelfInspectionTriggerKind::Manual,
+                                include_ack,
                             )
                             .await;
                         stage2_status = st;
@@ -6640,6 +7008,8 @@ impl SelfInspectionCoordinator {
 
         let mut open_by_dimension = SelfInspectionDimensionCounts::default();
         let mut open_findings_total = 0usize;
+        let mut action_required_findings_total = 0usize;
+        let mut in_progress_findings_total = 0usize;
         let health_score = if let Some(ref run) = latest {
             let states = repo.list_self_inspection_finding_states().await?;
             let state_map: HashMap<&str, SelfInspectionFindingStatus> = states
@@ -6657,6 +7027,11 @@ impl SelfInspectionCoordinator {
                     continue;
                 }
                 open_findings_total += 1;
+                if st == SelfInspectionFindingStatus::Open {
+                    action_required_findings_total += 1;
+                } else {
+                    in_progress_findings_total += 1;
+                }
                 match f.dimension {
                     SelfInspectionDimension::ExecRuntime => open_by_dimension.exec_runtime += 1,
                     SelfInspectionDimension::Governance => open_by_dimension.governance += 1,
@@ -6676,7 +7051,7 @@ impl SelfInspectionCoordinator {
             window_to: d.window_to,
             inspected_workspace_count: d.inspected_workspace_ids.len(),
             active_turns_count: d.active_turns_count,
-            stage1_health_score: d.stage1_health_score,
+            stage1_health_score: health_score.unwrap_or(d.stage1_health_score),
             findings_count: d.findings.len(),
             stage2_mode: d.stage2_mode,
             stage2_status: d.stage2_status,
@@ -6696,6 +7071,8 @@ impl SelfInspectionCoordinator {
             latest_run: latest_summary,
             health_score,
             open_findings_total,
+            action_required_findings_total,
+            in_progress_findings_total,
             open_by_dimension,
             next_scheduled_at,
             pending_stage2_run_id: settings.pending_stage2_run_id,
@@ -6922,6 +7299,7 @@ pub(crate) async fn post_create_self_inspection_draft(
             ],
             extra_finding_fingerprints: Vec::new(),
             external_ref_override: None,
+            auto_created: false,
         })
         .await
     {
@@ -8604,6 +8982,7 @@ mod tests {
             &secrets,
             None,
             &CancellationToken::new(),
+            true,
         )
         .await;
         assert_eq!(st, SelfInspectionStage2Status::Completed);
@@ -9660,6 +10039,7 @@ mod tests {
                 tags: vec![],
                 extra_finding_fingerprints: Vec::new(),
                 external_ref_override: None,
+                auto_created: false,
             })
             .await
             .unwrap();
@@ -12137,7 +12517,7 @@ mod tests {
             ),
         ];
 
-        let selected = select_stage2_top_k_findings(&mut findings, 2);
+        let selected = select_stage2_top_k_findings_with_options(&mut findings, 2, true);
         assert_eq!(
             selected,
             vec![5, 6],
@@ -12155,7 +12535,15 @@ mod tests {
             );
         }
 
-        let bundle = build_stage2_evidence_bundle_json(
+        // Default regular selection excludes ACKNOWLEDGED and never marks it budget-skipped.
+        let selected_regular = select_stage2_top_k_findings(&mut findings, 2);
+        assert_eq!(selected_regular, vec![5, 6]);
+        assert!(
+            findings[4].evidence.get("stage2_skipped_budget").is_none(),
+            "regular selection must not mark excluded ACKNOWLEDGED as budget-skipped"
+        );
+
+        let bundle = build_stage2_evidence_bundle_json_with_options(
             "SIR-TEST",
             "2026-12-30T00:00:00Z",
             "2026-12-31T00:00:00Z",
@@ -12164,6 +12552,7 @@ mod tests {
             &json!({}),
             &findings,
             &selected,
+            true,
             &[],
         );
         let parsed: Value = serde_json::from_str(&bundle).unwrap();
@@ -12217,5 +12606,278 @@ mod tests {
         assert_eq!(warnings.len(), 2);
         assert_eq!(warnings[0], "保留的业务告警");
         assert!(warnings[1].contains("11111111") && warnings[1].contains("22222222"));
+    }
+
+    #[test]
+    fn stage2b_diagnostics_retry_ack_gating_and_carried_guardrail() {
+        let diag_empty = format_stage2_parse_failure_diagnostic(
+            "missing json",
+            "   \n  ",
+            0,
+            6053,
+            &["super-secret-xyz".into()],
+        );
+        assert!(diag_empty.contains("输出为空"));
+        assert!(diag_empty.contains("tools=0"));
+        assert!(diag_empty.contains("6053ms"));
+
+        let diag_parse = format_stage2_parse_failure_diagnostic(
+            "missing json",
+            "oops super-secret-xyz\nline2",
+            0,
+            4200,
+            &["super-secret-xyz".into()],
+        );
+        assert!(diag_parse.contains("bytes="));
+        assert!(diag_parse.contains("preview="));
+        assert!(!diag_parse.contains("super-secret-xyz"));
+
+        assert!(is_retryable_stage2b_transient_failure(
+            Stage2bFailureKind::EmptyOutput,
+            0,
+            6000,
+            0
+        ));
+        assert!(is_retryable_stage2b_transient_failure(
+            Stage2bFailureKind::ParseFailure,
+            0,
+            6000,
+            120
+        ));
+        assert!(!is_retryable_stage2b_transient_failure(
+            Stage2bFailureKind::ParseFailure,
+            2,
+            6000,
+            120
+        ));
+        assert!(!is_retryable_stage2b_transient_failure(
+            Stage2bFailureKind::EmptyOutput,
+            0,
+            30_000,
+            0
+        ));
+
+        // ACKNOWLEDGED P2 does not trigger regular Stage 2, only deep full review interval.
+        let ack_p2 = SelfInspectionFinding {
+            finding_fingerprint: "fp-ack-p2".into(),
+            dimension: SelfInspectionDimension::Governance,
+            code: "MISSING_REPO_MARKER_FILES_OR_READONLY_PROFILE".into(),
+            severity: SelfInspectionSeverity::P2,
+            title: "ack".into(),
+            summary: "s".into(),
+            affected_workspace_ids: vec!["WS-1".into()],
+            occurrences: 1,
+            classification: None,
+            confidence: None,
+            evidence_refs: vec![],
+            recommended_action: None,
+            evidence: json!({}),
+            status: SelfInspectionFindingStatus::Acknowledged,
+            snoozed_until: None,
+            note: None,
+            linked_draft_id: None,
+            linked_todo_id: None,
+            reopened_from_draft_id: None,
+            occurrence_count: 1,
+        };
+        let cfg = SelfInspectionSettings {
+            stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            stage2_trigger_min_severity: SelfInspectionSeverity::P2,
+            deep_full_review_interval_runs: 4,
+            ..Default::default()
+        };
+        assert_eq!(
+            should_trigger_stage2(
+                &cfg,
+                SelfInspectionRunStage2Directive::Auto,
+                std::slice::from_ref(&ack_p2),
+                2
+            ),
+            (false, "no_trigger_signal")
+        );
+        assert_eq!(
+            should_trigger_stage2(
+                &cfg,
+                SelfInspectionRunStage2Directive::Auto,
+                std::slice::from_ref(&ack_p2),
+                4
+            ),
+            (true, "deep_full_review_interval")
+        );
+
+        // apply_carried_stage2_assessments populates carried_from_run_id and does not overwrite fresh.
+        let mut findings = vec![ack_p2.clone()];
+        let mut carried = HashMap::new();
+        carried.insert(
+            "fp-ack-p2".to_string(),
+            CarriedStage2Assessment {
+                source_run_id: "SIR-PREV".into(),
+                classification: SelfInspectionClassification::ConfigOrOps,
+                confidence: Some(0.9),
+                evidence_refs: vec!["crates/taskflow-control-mods/src/self_inspection.rs:1".into()],
+                stage2_evidence: json!({ "root_cause": "cached" }),
+            },
+        );
+        apply_carried_stage2_assessments(&mut findings, &carried);
+        assert_eq!(
+            findings[0].classification,
+            Some(SelfInspectionClassification::ConfigOrOps)
+        );
+        assert_eq!(
+            findings[0].evidence.pointer("/stage2/carried_from_run_id"),
+            Some(&json!("SIR-PREV"))
+        );
+
+        // Breakdown exposes open_count and in_progress_count.
+        let (score, bd) = compute_stage1_health_score_breakdown(&findings);
+        assert_eq!(score, 98);
+        assert_eq!(bd["open_count"], json!(0));
+        assert_eq!(bd["in_progress_count"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn manual_draft_and_carried_stage2_never_block_or_trigger_auto_code_draft() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let (ws_a, _) = repo
+            .create_workspace(
+                taskflow_proto::CreateWorkspaceRequest {
+                    workspace_id: None,
+                    name: "WS-A".into(),
+                    owner_group: "default".into(),
+                    common_goal: "g".into(),
+                    retention_policy: Default::default(),
+                    git_source: taskflow_proto::GitRepoSource::BuiltinManaged {
+                        base_ref: "master".into(),
+                    },
+                    default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::default(),
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P1,
+                    required_slots: 1,
+                    disk_quota_mb: 1024,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    governance_bindings: vec![],
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let run = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-30T00:00:00.000Z",
+                "2026-12-31T00:00:00.000Z",
+                SelfInspectionStage2Mode::Off,
+            )
+            .await
+            .unwrap();
+        let mut findings = vec![SelfInspectionFinding {
+            finding_fingerprint: "fp-code-carried".into(),
+            dimension: SelfInspectionDimension::PlatformCode,
+            code: "PLATFORM_CODE_BUG".into(),
+            severity: SelfInspectionSeverity::P1,
+            title: "bug".into(),
+            summary: "s".into(),
+            affected_workspace_ids: vec![ws_a.workspace_id.clone()],
+            occurrences: 6,
+            classification: Some(SelfInspectionClassification::PlatformCodeImprovement),
+            confidence: Some(0.95),
+            evidence_refs: vec!["crates/taskflow-control-mods/src/self_inspection.rs:1".into()],
+            recommended_action: Some("CREATE_PLATFORM_DRAFT".into()),
+            evidence: json!({ "stage2": { "carried_from_run_id": "SIR-OLD" } }),
+            status: SelfInspectionFindingStatus::Open,
+            snoozed_until: None,
+            note: None,
+            linked_draft_id: None,
+            linked_todo_id: None,
+            reopened_from_draft_id: None,
+            occurrence_count: 6,
+        }];
+        repo.reconcile_self_inspection_finding_states_after_run(
+            &run.run_id,
+            SelfInspectionTriggerKind::Manual,
+            "2026-12-31T00:00:00.000Z",
+            std::slice::from_ref(&ws_a.workspace_id),
+            &mut findings,
+        )
+        .await
+        .unwrap();
+
+        let settings = SelfInspectionSettings {
+            auto_action_mode: SelfInspectionAutoActionMode::AutoCreateDraftsAndTodos,
+            auto_min_severity: SelfInspectionSeverity::P1,
+            auto_min_confidence: 0.8,
+            auto_min_affected_workspaces: 1,
+            auto_min_occurrences: 5,
+            auto_require_stage2_for_code_draft: true,
+            auto_max_drafts_per_24h: 1,
+            auto_target_dev_workspace_id: Some(ws_a.workspace_id.clone()),
+            ..Default::default()
+        };
+        let mut warnings = vec![];
+        // 1. Carried historical Stage 2 evidence must NOT trigger auto code draft.
+        let act_carried =
+            apply_auto_actions_for_run(&repo, &settings, &mut findings, true, &mut warnings)
+                .await
+                .unwrap();
+        assert!(
+            act_carried.is_empty(),
+            "carried Stage 2 evidence must be blocked: {act_carried:?}"
+        );
+
+        // 2. Manual draft must NOT consume the 24h auto draft quota of 1.
+        let mut manual_f = findings[0].clone();
+        manual_f.finding_fingerprint = "fp-manual-other".into();
+        repo.reconcile_self_inspection_finding_states_after_run(
+            &run.run_id,
+            SelfInspectionTriggerKind::Manual,
+            "2026-12-31T00:00:00.000Z",
+            std::slice::from_ref(&ws_a.workspace_id),
+            std::slice::from_mut(&mut manual_f),
+        )
+        .await
+        .unwrap();
+        repo.create_self_inspection_draft_atomic(CreateSelfInspectionDraftInput {
+            finding_fingerprint: "fp-manual-other".into(),
+            workspace_id: ws_a.workspace_id.clone(),
+            title: "manual".into(),
+            summary: "s".into(),
+            raw_content: "r".into(),
+            priority: TaskPriority::P1,
+            kind: DraftKind::Issue,
+            tags: vec!["self-inspection".into()],
+            extra_finding_fingerprints: vec![],
+            external_ref_override: None,
+            auto_created: false,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            repo.count_recent_self_inspection_drafts_24h()
+                .await
+                .unwrap(),
+            0
+        );
+
+        // Fresh (non-carried) Stage 2 evidence passes both carried guardrail and quota check.
+        findings[0].evidence = json!({ "stage2": { "root_cause": "fresh" } });
+        let act_fresh =
+            apply_auto_actions_for_run(&repo, &settings, &mut findings, true, &mut warnings)
+                .await
+                .unwrap();
+        assert_eq!(act_fresh.len(), 1);
+        assert_eq!(act_fresh[0]["action"], "DRAFT_CREATED");
     }
 }

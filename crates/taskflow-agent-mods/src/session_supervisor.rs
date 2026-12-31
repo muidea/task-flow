@@ -27265,6 +27265,7 @@ async fn run_self_inspection_audit_sidecar(
     let collector_slot_for_run = collector_slot.clone();
 
     let run_audit = async {
+        let audit_started = std::time::Instant::now();
         let mut cur_client = initial_client;
         let mut init = cur_client.initialize().await?;
         if is_workorch && !init.provider_injection_supported && !legacy_env_vars.is_empty() {
@@ -27385,6 +27386,8 @@ async fn run_self_inspection_audit_sidecar(
                 rec.phase = "EXPLORING".into();
             }
         }
+        let tool_calls_counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let tool_calls_col = tool_calls_counter.clone();
         let audits_col = audits.clone();
         let job_col = job_id.clone();
         let redactor_col = redactor.clone();
@@ -27432,6 +27435,7 @@ async fn run_self_inspection_audit_sidecar(
                                 rec.phase = "EXPLORING".into();
                             }
                             rec.tool_calls_count = rec.tool_calls_count.saturating_add(1);
+                            tool_calls_col.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             if rec.recent_steps.len() >= MAX_SELF_INSPECTION_AUDIT_STEPS {
                                 rec.recent_steps.pop_front();
                             }
@@ -27452,11 +27456,25 @@ async fn run_self_inspection_audit_sidecar(
         };
         cur_client.session_close_if_supported(&acp_sid).await;
         let fallback = prompt_res?;
-        Ok::<String, TaskFlowError>(if chunks.trim().is_empty() {
+        let final_text = if chunks.trim().is_empty() {
             fallback
         } else {
             chunks
-        })
+        };
+        if final_text.trim().is_empty() {
+            let tc = tool_calls_counter.load(std::sync::atomic::Ordering::Relaxed);
+            let elapsed_ms = audit_started.elapsed().as_millis();
+            tracing::warn!(
+                job_id = %job_id,
+                tool_calls = tc,
+                elapsed_ms = %elapsed_ms,
+                "self-inspection read-only ACP returned empty output"
+            );
+            return Err(TaskFlowError::Internal(format!(
+                "ACP returned empty output (tool_calls={tc}, elapsed_ms={elapsed_ms})"
+            )));
+        }
+        Ok::<String, TaskFlowError>(final_text)
     };
 
     // Layer 5: hard timeout + cancel/yield + shutdown always terminate child and clean temp_dir.

@@ -8,18 +8,19 @@ use crate::{
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use sqlx::{SqliteConnection, SqlitePool};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use taskflow_proto::{
     CredentialKind, CredentialSecretPayload, DraftKind, DraftStatus, DraftTriageStatus,
     ListSelfInspectionRunsResponse, MAX_SELF_INSPECTION_RUNS_RETAINED,
     MAX_TELEMETRY_EVENT_RETENTION_DAYS, MAX_TELEMETRY_EVENTS_PER_WORKSPACE,
     SELF_INSPECTION_AUTO_RESOLVE_MISSED_RUNS, SelfInspectionAutoActionMode,
-    SelfInspectionDimension, SelfInspectionFinding, SelfInspectionFindingPatchAction,
-    SelfInspectionFindingStateRecord, SelfInspectionFindingStatus, SelfInspectionRunDetail,
-    SelfInspectionRunStatus, SelfInspectionRunSummary, SelfInspectionScheduleMode,
-    SelfInspectionSettings, SelfInspectionSeverity, SelfInspectionStage2Mode,
-    SelfInspectionStage2Status, SelfInspectionTriggerKind, TaskFlowError, TaskFlowResult, TaskItem,
-    TaskItemStatus, TaskPriority, TodoCreatedBy, TodoKind, TodoResolutionKind, TurnTelemetry,
+    SelfInspectionClassification, SelfInspectionDimension, SelfInspectionFinding,
+    SelfInspectionFindingPatchAction, SelfInspectionFindingStateRecord,
+    SelfInspectionFindingStatus, SelfInspectionRunDetail, SelfInspectionRunStatus,
+    SelfInspectionRunSummary, SelfInspectionScheduleMode, SelfInspectionSettings,
+    SelfInspectionSeverity, SelfInspectionStage2Mode, SelfInspectionStage2Status,
+    SelfInspectionTriggerKind, TaskFlowError, TaskFlowResult, TaskItem, TaskItemStatus,
+    TaskPriority, TodoCreatedBy, TodoKind, TodoResolutionKind, TurnTelemetry,
     TurnTelemetryEventRecord, TurnTelemetryGuardSummary, UpdateSelfInspectionSettingsRequest,
     WorkspaceDiagnosticSnapshot, truncate_utf8_bytes,
 };
@@ -440,6 +441,16 @@ pub struct CreateSelfInspectionDraftInput {
     pub tags: Vec<String>,
     pub extra_finding_fingerprints: Vec<String>,
     pub external_ref_override: Option<String>,
+    pub auto_created: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CarriedStage2Assessment {
+    pub source_run_id: String,
+    pub classification: SelfInspectionClassification,
+    pub confidence: Option<f64>,
+    pub evidence_refs: Vec<String>,
+    pub stage2_evidence: Value,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1280,7 +1291,7 @@ impl TaskFlowRepo {
         let cutoff = (Utc::now() - Duration::minutes(window_mins.max(1)))
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         sqlx::query_scalar(
-            "SELECT COUNT(*) FROM draft_entries WHERE source = 'SELF_INSPECTION' AND created_at >= ?",
+            "SELECT COUNT(*) FROM draft_entries WHERE source = 'SELF_INSPECTION' AND auto_created = 1 AND created_at >= ?",
         )
         .bind(&cutoff)
         .fetch_one(&self.pool)
@@ -1300,7 +1311,7 @@ impl TaskFlowRepo {
         let cutoff = (Utc::now() - Duration::minutes(window_mins.max(1)))
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         sqlx::query_scalar(
-            "SELECT COUNT(*) FROM workspace_todos WHERE created_by = 'SELF_INSPECTION' AND created_at >= ?",
+            "SELECT COUNT(*) FROM workspace_todos WHERE created_by = 'SELF_INSPECTION' AND auto_created = 1 AND created_at >= ?",
         )
         .bind(&cutoff)
         .fetch_one(&self.pool)
@@ -1649,6 +1660,80 @@ impl TaskFlowRepo {
         Ok(row.map(RunRow::into_detail))
     }
 
+    /// Scans up to 30 recent completed Stage 2 runs (newest first) to recover the latest
+    /// classification/confidence/evidence for findings not freshly assessed in the current run.
+    pub async fn load_latest_stage2_assessments_by_fingerprints(
+        &self,
+        fingerprints: &[String],
+    ) -> TaskFlowResult<HashMap<String, CarriedStage2Assessment>> {
+        let mut wanted: HashSet<&str> = fingerprints
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if wanted.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            r#"
+            SELECT run_id, findings_json
+            FROM platform_self_inspection_runs
+            WHERE stage2_status = 'COMPLETED'
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 30
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        let mut out = HashMap::new();
+        for (run_id, findings_json) in rows {
+            if wanted.is_empty() {
+                break;
+            }
+            let Ok(parsed) = serde_json::from_str::<Vec<SelfInspectionFinding>>(&findings_json)
+            else {
+                continue;
+            };
+            for f in parsed {
+                let fp = f.finding_fingerprint.as_str();
+                if !wanted.contains(fp) {
+                    continue;
+                }
+                let Some(classification) = f.classification else {
+                    continue;
+                };
+                let stage2_ev = f
+                    .evidence
+                    .get("stage2")
+                    .cloned()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                let source_run_id = stage2_ev
+                    .get("carried_from_run_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&run_id)
+                    .to_string();
+                let fp_owned = f.finding_fingerprint.clone();
+                wanted.remove(fp);
+                out.insert(
+                    fp_owned,
+                    CarriedStage2Assessment {
+                        source_run_id,
+                        classification,
+                        confidence: f.confidence,
+                        evidence_refs: f.evidence_refs,
+                        stage2_evidence: stage2_ev,
+                    },
+                );
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn recover_orphaned_self_inspection_runs_on_startup(&self) -> TaskFlowResult<u64> {
         let mut tx = self.begin_write().await?;
         let now = now_utc_ms_str();
@@ -1758,6 +1843,30 @@ impl TaskFlowRepo {
             "#,
         )
         .bind(stage2_mode.as_str())
+        .bind(stage2_job_id)
+        .bind(&now)
+        .bind(run_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn update_self_inspection_stage2_job_id(
+        &self,
+        run_id: &str,
+        stage2_job_id: &str,
+    ) -> TaskFlowResult<bool> {
+        let now = now_utc_ms_str();
+        let res = sqlx::query(
+            r#"
+            UPDATE platform_self_inspection_runs
+            SET stage2_job_id = ?,
+                updated_at = ?
+            WHERE run_id = ?
+              AND status = 'RUNNING_STAGE2'
+            "#,
+        )
         .bind(stage2_job_id)
         .bind(&now)
         .bind(run_id)
@@ -2158,7 +2267,28 @@ impl TaskFlowRepo {
                 .map_err(db_err)?;
                 continue;
             }
-            if !matches!(
+            if state.status == SelfInspectionFindingStatus::DraftCreated {
+                let draft_terminal_or_missing = match state.linked_draft_id.as_deref() {
+                    None => true,
+                    Some(did) => {
+                        let row: Option<(String,)> =
+                            sqlx::query_as("SELECT status FROM draft_entries WHERE draft_id = ?")
+                                .bind(did)
+                                .fetch_optional(&mut *tx)
+                                .await
+                                .map_err(db_err)?;
+                        match row {
+                            None => true,
+                            Some((dst,)) => {
+                                DraftStatus::parse(&dst).is_some_and(|s| s.is_terminal())
+                            }
+                        }
+                    }
+                };
+                if !draft_terminal_or_missing {
+                    continue;
+                }
+            } else if !matches!(
                 state.status,
                 SelfInspectionFindingStatus::Open | SelfInspectionFindingStatus::Acknowledged
             ) {
@@ -2236,6 +2366,7 @@ impl TaskFlowRepo {
                     r#"
                     UPDATE platform_self_inspection_finding_states
                     SET status = 'RESOLVED',
+                        linked_draft_id = CASE WHEN status = 'DRAFT_CREATED' THEN NULL ELSE linked_draft_id END,
                         consecutive_missed_runs = ?,
                         updated_at = ?
                     WHERE finding_fingerprint = ?
@@ -2428,9 +2559,9 @@ impl TaskFlowRepo {
                 draft_id, raw_content, source, source_token_id, external_ref, status,
                 title, organized_summary, domain, kind, tags_json, priority,
                 user_locked_fields_json, triage_status, triage_provider, triaged_at,
-                matched_workspace_id, match_confidence, match_reason,
+                matched_workspace_id, match_confidence, match_reason, auto_created,
                 created_at, updated_at
-            ) VALUES (?, ?, 'SELF_INSPECTION', NULL, ?, ?, ?, ?, 'WORK', ?, ?, ?, ?, ?, 'self_inspection', ?, ?, 1.0, 'created from platform self-inspection finding', ?, ?)
+            ) VALUES (?, ?, 'SELF_INSPECTION', NULL, ?, ?, ?, ?, 'WORK', ?, ?, ?, ?, ?, 'self_inspection', ?, ?, 1.0, 'created from platform self-inspection finding', ?, ?, ?)
             "#,
         )
         .bind(&draft_id)
@@ -2446,6 +2577,7 @@ impl TaskFlowRepo {
         .bind(DraftTriageStatus::Done.as_str())
         .bind(&now)
         .bind(&input.workspace_id)
+        .bind(i64::from(input.auto_created))
         .bind(&now)
         .bind(&now)
         .execute(&mut *tx)
@@ -3609,6 +3741,7 @@ mod tests {
                 tags: vec!["self-inspection".into()],
                 extra_finding_fingerprints: Vec::new(),
                 external_ref_override: None,
+                auto_created: true,
             })
             .await
             .unwrap();
@@ -3624,6 +3757,7 @@ mod tests {
                 tags: vec![],
                 extra_finding_fingerprints: Vec::new(),
                 external_ref_override: None,
+                auto_created: false,
             })
             .await
             .unwrap_err();
@@ -5163,5 +5297,316 @@ mod tests {
         );
         assert!(o4.resolved_fingerprints.contains(&"fp-retired".to_string()));
         assert_eq!(o4.cascade_closed_todo_ids, vec![todo_tel]);
+    }
+
+    #[tokio::test]
+    async fn auto_quota_isolation_carried_stage2_and_terminal_draft_resolve() {
+        let (repo, ws_a, _task_id, _item_id) = setup_repo().await;
+
+        let make_finding = |fp: &str, code: &str| SelfInspectionFinding {
+            finding_fingerprint: fp.into(),
+            dimension: SelfInspectionDimension::Governance,
+            code: code.into(),
+            severity: SelfInspectionSeverity::P2,
+            title: format!("Title {fp}"),
+            summary: "Summary".into(),
+            affected_workspace_ids: vec![ws_a.clone()],
+            occurrences: 1,
+            classification: None,
+            confidence: None,
+            evidence_refs: vec![],
+            recommended_action: None,
+            evidence: json!({}),
+            status: SelfInspectionFindingStatus::Open,
+            snoozed_until: None,
+            note: None,
+            linked_draft_id: None,
+            linked_todo_id: None,
+            reopened_from_draft_id: None,
+            occurrence_count: 1,
+        };
+
+        let r1 = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-20T00:00:00.000Z",
+                "2026-12-21T00:00:00.000Z",
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            )
+            .await
+            .unwrap();
+        let mut f_list = vec![
+            make_finding("fp-manual-d", "T2_INDEX_DOCS_BLOAT"),
+            make_finding("fp-auto-d", "T2_INDEX_DOCS_BLOAT"),
+            make_finding("fp-active-d", "T2_INDEX_DOCS_BLOAT"),
+            make_finding("fp-term-d", "T2_INDEX_DOCS_BLOAT"),
+        ];
+        repo.reconcile_self_inspection_finding_states_after_run(
+            &r1.run_id,
+            SelfInspectionTriggerKind::Manual,
+            "2026-12-21T00:00:00.000Z",
+            std::slice::from_ref(&ws_a),
+            &mut f_list,
+        )
+        .await
+        .unwrap();
+
+        // Save Stage 2 completed assessment on fp-manual-d and verify carryover preserves origin run_id.
+        f_list[0].classification = Some(SelfInspectionClassification::ConfigOrOps);
+        f_list[0].confidence = Some(0.91);
+        f_list[0].evidence_refs =
+            vec!["crates/taskflow-control-mods/src/self_inspection.rs:1".into()];
+        f_list[0].evidence = json!({ "stage2": { "root_cause": "root" } });
+        repo.finish_self_inspection_run(FinishSelfInspectionRunInput {
+            run_id: r1.run_id.clone(),
+            status: SelfInspectionRunStatus::Completed,
+            inspected_workspace_ids: vec![ws_a.clone()],
+            active_turns_count: 1,
+            stage1_health_score: 92,
+            stage1_metrics: json!({}),
+            stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            stage2_status: SelfInspectionStage2Status::Completed,
+            stage2_job_id: Some("SIA-1".into()),
+            stage2_summary: Some(json!({})),
+            findings: f_list.clone(),
+            auto_actions: vec![],
+            warnings: vec![],
+            error_message: None,
+            duration_ms: 100,
+        })
+        .await
+        .unwrap();
+
+        let carried = repo
+            .load_latest_stage2_assessments_by_fingerprints(&[
+                "fp-manual-d".into(),
+                "fp-auto-d".into(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(carried.len(), 1);
+        assert_eq!(carried["fp-manual-d"].source_run_id, r1.run_id);
+        assert_eq!(
+            carried["fp-manual-d"].classification,
+            SelfInspectionClassification::ConfigOrOps
+        );
+
+        // Manual vs auto draft/todo quota isolation.
+        let _d_manual = repo
+            .create_self_inspection_draft_atomic(CreateSelfInspectionDraftInput {
+                finding_fingerprint: "fp-manual-d".into(),
+                workspace_id: ws_a.clone(),
+                title: "manual".into(),
+                summary: "s".into(),
+                raw_content: "r".into(),
+                priority: TaskPriority::P2,
+                kind: DraftKind::Issue,
+                tags: vec!["self-inspection".into()],
+                extra_finding_fingerprints: vec![],
+                external_ref_override: None,
+                auto_created: false,
+            })
+            .await
+            .unwrap();
+        let _d_auto = repo
+            .create_self_inspection_draft_atomic(CreateSelfInspectionDraftInput {
+                finding_fingerprint: "fp-auto-d".into(),
+                workspace_id: ws_a.clone(),
+                title: "auto".into(),
+                summary: "s".into(),
+                raw_content: "r".into(),
+                priority: TaskPriority::P1,
+                kind: DraftKind::Issue,
+                tags: vec!["self-inspection".into(), "auto-threshold".into()],
+                extra_finding_fingerprints: vec![],
+                external_ref_override: None,
+                auto_created: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.count_recent_self_inspection_drafts_24h()
+                .await
+                .unwrap(),
+            1
+        );
+
+        let _t_manual = repo
+            .create_or_dedup_workspace_todo(crate::CreateWorkspaceTodoInput {
+                workspace_id: ws_a.clone(),
+                kind: TodoKind::ManualFollowup,
+                priority: TaskPriority::P2,
+                title: "manual todo".into(),
+                summary: "s".into(),
+                options: vec![],
+                session_key: "main".into(),
+                task_id: None,
+                item_id: None,
+                turn_index: None,
+                draft_id: None,
+                dedup_key: "self-inspect:fp-manual-d".into(),
+                created_by: TodoCreatedBy::SelfInspection,
+            })
+            .await
+            .unwrap();
+        let _t_auto = repo
+            .create_or_dedup_workspace_todo_with_origin(
+                crate::CreateWorkspaceTodoInput {
+                    workspace_id: ws_a.clone(),
+                    kind: TodoKind::ManualFollowup,
+                    priority: TaskPriority::P2,
+                    title: "auto todo".into(),
+                    summary: "s".into(),
+                    options: vec![],
+                    session_key: "main".into(),
+                    task_id: None,
+                    item_id: None,
+                    turn_index: None,
+                    draft_id: None,
+                    dedup_key: "self-inspect:fp-auto-d".into(),
+                    created_by: TodoCreatedBy::SelfInspection,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.count_recent_self_inspection_todos_24h().await.unwrap(),
+            1
+        );
+
+        // Create active draft for fp-active-d and ARCHIVED (terminal) draft for fp-term-d.
+        let _d_active = repo
+            .create_self_inspection_draft_atomic(CreateSelfInspectionDraftInput {
+                finding_fingerprint: "fp-active-d".into(),
+                workspace_id: ws_a.clone(),
+                title: "active".into(),
+                summary: "s".into(),
+                raw_content: "r".into(),
+                priority: TaskPriority::P2,
+                kind: DraftKind::Issue,
+                tags: vec![],
+                extra_finding_fingerprints: vec![],
+                external_ref_override: None,
+                auto_created: false,
+            })
+            .await
+            .unwrap();
+        let d_term = repo
+            .create_self_inspection_draft_atomic(CreateSelfInspectionDraftInput {
+                finding_fingerprint: "fp-term-d".into(),
+                workspace_id: ws_a.clone(),
+                title: "term".into(),
+                summary: "s".into(),
+                raw_content: "r".into(),
+                priority: TaskPriority::P2,
+                kind: DraftKind::Issue,
+                tags: vec![],
+                extra_finding_fingerprints: vec![],
+                external_ref_override: None,
+                auto_created: false,
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE draft_entries SET status = 'ARCHIVED' WHERE draft_id = ?")
+            .bind(&d_term)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+
+        let r2 = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-22T00:00:00.000Z",
+                "2026-12-23T00:00:00.000Z",
+                SelfInspectionStage2Mode::Off,
+            )
+            .await
+            .unwrap();
+        let o2 = repo
+            .reconcile_self_inspection_finding_states_after_run_with_context(
+                &r2.run_id,
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-23T00:00:00.000Z",
+                std::slice::from_ref(&ws_a),
+                &mut [],
+                &ReconcileFindingsContext {
+                    window_from: Some("2026-12-22T00:00:00.000Z"),
+                    live_workspace_ids: Some(&HashSet::from([ws_a.clone()])),
+                    active_guard_rule_ids_by_ws: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(o2.resolved_fingerprints.contains(&"fp-term-d".to_string()));
+        assert!(
+            !o2.resolved_fingerprints
+                .contains(&"fp-active-d".to_string())
+        );
+        assert_eq!(
+            repo.get_self_inspection_finding_state("fp-active-d")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            SelfInspectionFindingStatus::DraftCreated
+        );
+        let resolved_term = repo
+            .get_self_inspection_finding_state("fp-term-d")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved_term.status, SelfInspectionFindingStatus::Resolved);
+        assert!(resolved_term.linked_draft_id.is_none());
+
+        // Verify retry job_id update works only while RUNNING_STAGE2.
+        assert!(
+            repo.begin_self_inspection_stage2(
+                &r2.run_id,
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+                Some("SIA-ATTEMPT-1"),
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            repo.update_self_inspection_stage2_job_id(&r2.run_id, "SIA-ATTEMPT-2")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            repo.get_self_inspection_run(&r2.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .stage2_job_id
+                .as_deref(),
+            Some("SIA-ATTEMPT-2")
+        );
+        repo.finish_self_inspection_run(FinishSelfInspectionRunInput {
+            run_id: r2.run_id.clone(),
+            status: SelfInspectionRunStatus::Completed,
+            inspected_workspace_ids: vec![ws_a.clone()],
+            active_turns_count: 0,
+            stage1_health_score: 100,
+            stage1_metrics: json!({}),
+            stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            stage2_status: SelfInspectionStage2Status::Completed,
+            stage2_job_id: Some("SIA-ATTEMPT-2".into()),
+            stage2_summary: None,
+            findings: vec![],
+            auto_actions: vec![],
+            warnings: vec![],
+            error_message: None,
+            duration_ms: 10,
+        })
+        .await
+        .unwrap();
+        assert!(
+            !repo
+                .update_self_inspection_stage2_job_id(&r2.run_id, "SIA-ATTEMPT-3")
+                .await
+                .unwrap()
+        );
     }
 }

@@ -597,6 +597,14 @@ async fn v220_self_inspection_phase1_e2e() {
         summary_snoozed.health_score.unwrap() > score_before,
         "snoozing an open finding must immediately raise summary health_score"
     );
+    assert_eq!(
+        summary_snoozed
+            .latest_run
+            .as_ref()
+            .map(|r| r.stage1_health_score),
+        summary_snoozed.health_score,
+        "summary.latest_run.stage1_health_score must match live summary.health_score after SNOOZE"
+    );
     let run_after_snooze: SelfInspectionRunDetail = client
         .get(format!(
             "{base_url}/api/v1/self-inspection/runs/{}",
@@ -686,6 +694,31 @@ async fn v220_self_inspection_phase1_e2e() {
     assert_eq!(
         f_after_draft.linked_draft_id.as_deref(),
         Some(created_draft_id)
+    );
+    let summary_after_draft: SelfInspectionSummaryResponse = client
+        .get(format!("{base_url}/api/v1/self-inspection/summary"))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        summary_after_draft.auto_drafts_created_24h, 0,
+        "manual create-draft must NOT increment auto_drafts_created_24h quota counter"
+    );
+    assert_eq!(
+        summary_after_draft.in_progress_findings_total, 1,
+        "manual create-draft must move finding into in_progress_findings_total"
+    );
+    assert_eq!(
+        summary_after_draft.action_required_findings_total
+            + summary_after_draft.in_progress_findings_total,
+        summary_after_draft.open_findings_total,
+        "action_required + in_progress must equal open_findings_total"
     );
     let bad_triage_status = client
         .put(format!("{base_url}/api/v1/drafts/triage-settings"))

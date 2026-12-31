@@ -52162,8 +52162,15 @@ function renderOverviewSelfInspectionCardHtml() {
            ${Number(lp.tool_calls_count || 0) > 0 ? `<span>· ${esc(lp.tool_calls_count)} 次工具</span>` : ''}
          </div>`
       : '';
+  const hasSplitCounts =
+    s?.action_required_findings_total !== undefined &&
+    s?.action_required_findings_total !== null &&
+    Number.isFinite(Number(s.action_required_findings_total)) &&
+    Number(s?.in_progress_findings_total || 0) > 0;
   const subText = latest
-    ? `活跃 ${latest.inspected_workspace_count ?? 0} 工作区 · ${latest.active_turns_count ?? 0} 轮 · 未关闭 ${s?.open_findings_total ?? 0}`
+    ? hasSplitCounts
+      ? `活跃 ${latest.inspected_workspace_count ?? 0} 工作区 · ${latest.active_turns_count ?? 0} 轮 · 待处理 ${s.action_required_findings_total} · 跟进中 ${s.in_progress_findings_total}`
+      : `活跃 ${latest.inspected_workspace_count ?? 0} 工作区 · ${latest.active_turns_count ?? 0} 轮 · 未关闭 ${s?.open_findings_total ?? 0}`
     : '尚无巡检记录，可点击立即自检';
   return `
     <div id="overview-self-inspection-card" class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-col justify-between gap-2 text-xs">
@@ -52622,6 +52629,7 @@ function renderSiFindingsTabHtml() {
          ${Number(scoreBd.p1_count || 0) > 0 ? `<span class="text-amber-800 font-semibold">-${esc(scoreBd.p1_penalty)} (P1×${esc(scoreBd.p1_count)})</span>` : ''}
          ${Number(scoreBd.p2_count || 0) > 0 ? `<span class="text-slate-700">-${esc(scoreBd.p2_penalty)} (P2×${esc(scoreBd.p2_count)})</span>` : ''}
          <span class="font-semibold text-slate-900">= ${esc(scoreBd.score ?? run.stage1_health_score)}</span>
+         ${Number(scoreBd.in_progress_count || 0) > 0 ? `<span class="text-slate-500">（待处理 ${esc(scoreBd.open_count ?? 0)} · 跟进中 ${esc(scoreBd.in_progress_count)}）</span>` : ''}
        </div>`
     : '';
   const autoActionsList = Array.isArray(run.auto_actions) ? run.auto_actions : [];
@@ -52727,8 +52735,12 @@ function renderSiFindingsTabHtml() {
             .filter(Boolean)
             .join(' · ');
           const isClosed = ['SNOOZED', 'WONT_FIX', 'RESOLVED'].includes(f.status);
+          const carriedRunId =
+            f.classification && f.evidence?.stage2?.carried_from_run_id
+              ? String(f.evidence.stage2.carried_from_run_id)
+              : '';
           const classBadgeHtml = f.classification
-            ? `<span class="px-1.5 py-0.5 rounded border border-sky-200 bg-sky-50 text-sky-700 text-[10px] font-semibold">${esc(SI_CLASS_LABELS[f.classification] || f.classification)}${Number.isFinite(Number(f.confidence)) ? ` · ${Math.round(Number(f.confidence) * 100)}%` : ''}</span>`
+            ? `<span class="px-1.5 py-0.5 rounded border border-sky-200 bg-sky-50 text-sky-700 text-[10px] font-semibold">${esc(SI_CLASS_LABELS[f.classification] || f.classification)}${Number.isFinite(Number(f.confidence)) ? ` · ${Math.round(Number(f.confidence) * 100)}%` : ''}</span>${carriedRunId ? `<span class="badge-mono px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 text-slate-500 text-[10px]" title="沿用前轮 Stage 2 深度诊断结论">沿用 ${esc(carriedRunId)}</span>` : ''}`
             : f.evidence?.stage2_skipped_budget
               ? '<span class="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-100 text-slate-500 text-[10px]" title="本轮仅将优先级最高的 Top-8 发现送入 Stage 2 深度核验，本条保留 Stage 1 聚合结果">超出 Top-8 核验预算</span>'
               : '';

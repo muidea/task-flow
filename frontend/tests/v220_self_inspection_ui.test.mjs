@@ -2815,3 +2815,105 @@ test('RCY-0F5CCE5A17A3 F-03: initDraftsModule openDraftDetail(syncInbox) maps CA
   assert.equal(listQueries[listQueries.length - 1].limit, 50);
   assert.equal(scrolledCard, 'DRF-DISP-1');
 });
+
+test('self-inspection split counts, breakdown suffix, and carried Stage 2 badge render with zero inline CSP', () => {
+  const start = appSrc.indexOf('const SI_DIM_LABELS = {');
+  assert.ok(start > 0);
+  const snippet = appSrc.slice(start);
+  const sandbox = {
+    window: { addEventListener: () => {} },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    state: {
+      activeTab: 'overview',
+      selfInspectionSummary: {
+        health_score: 86,
+        is_running: false,
+        stage2_mode: 'READONLY_ACP_ON_SELF_WS',
+        open_findings_total: 7,
+        action_required_findings_total: 1,
+        in_progress_findings_total: 6,
+        open_by_dimension: { exec_runtime: 1, governance: 5, knowledge: 1, platform_code: 0 },
+        latest_run: {
+          run_id: 'SIR-2B43FC10',
+          inspected_workspace_count: 6,
+          active_turns_count: 83,
+          stage2_status: 'COMPLETED',
+        },
+      },
+      selfInspection: {
+        open: true,
+        tab: 'findings',
+        dimFilter: 'all',
+        statusFilter: 'open',
+        classFilter: 'all',
+        actionInFlight: new Set(),
+        selectedRun: {
+          run_id: 'SIR-2B43FC10',
+          stage1_health_score: 86,
+          stage1_metrics: {
+            health_score_breakdown: {
+              base: 100,
+              score: 86,
+              p2_count: 7,
+              p2_penalty: 14,
+              open_count: 1,
+              in_progress_count: 6,
+            },
+          },
+          findings: [
+            {
+              finding_fingerprint: 'fp-carried',
+              dimension: 'GOVERNANCE',
+              code: 'CONTEXT_MANIFEST_UNINITIALIZED_OR_STALE',
+              severity: 'P2',
+              status: 'DRAFT_CREATED',
+              title: 'Carried finding',
+              summary: 'Summary',
+              affected_workspace_ids: ['WS-1'],
+              occurrences: 5,
+              classification: 'CONFIG_OR_OPS',
+              confidence: 0.92,
+              linked_draft_id: 'DRF-1',
+              evidence: {
+                stage2: {
+                  root_cause: 'prev root',
+                  carried_from_run_id: 'SIR-6634FB83',
+                },
+              },
+            },
+          ],
+          warnings: [],
+          auto_actions: [],
+        },
+      },
+    },
+    esc: s =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;'),
+    document: { getElementById: () => null, addEventListener: () => {} },
+  };
+  vm.runInNewContext(snippet, sandbox);
+
+  // Split counts when in_progress_findings_total > 0
+  const splitCard = sandbox.renderOverviewSelfInspectionCardHtml();
+  assert.ok(splitCard.includes('待处理 1 · 跟进中 6'), splitCard);
+  assert.ok(!/on(click|change|input|submit)=/i.test(splitCard));
+
+  // Backwards-compatible fallback when split fields are absent
+  delete sandbox.state.selfInspectionSummary.action_required_findings_total;
+  delete sandbox.state.selfInspectionSummary.in_progress_findings_total;
+  const legacyCard = sandbox.renderOverviewSelfInspectionCardHtml();
+  assert.ok(legacyCard.includes('未关闭 7'), legacyCard);
+
+  // Breakdown suffix & carried Stage 2 badge
+  const html = sandbox.renderSiFindingsTabHtml();
+  assert.ok(html.includes('（待处理 1 · 跟进中 6）'), html);
+  assert.ok(html.includes('沿用 SIR-6634FB83'), html);
+  assert.ok(!/on(click|change|input|submit)=/i.test(html));
+});
