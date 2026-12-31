@@ -2775,7 +2775,7 @@ async fn check_node_schedulable(
 ) -> Option<taskflow_proto::WorkerNodeView> {
     let node_id = ws.assigned_node_id.as_deref()?;
     if repo
-        .get_active_update_job(UpdateRole::Agent, node_id)
+        .get_active_blocking_upgrade_job(UpdateRole::Agent, node_id)
         .await
         .ok()
         .flatten()
@@ -2812,7 +2812,7 @@ async fn is_assigned_node_transiently_reconnecting(repo: &TaskFlowRepo, ws: &Wor
     }
     node.node.admin_status == NodeAdminStatus::Draining
         && repo
-            .get_active_update_job(UpdateRole::Agent, node_id)
+            .get_active_blocking_upgrade_job(UpdateRole::Agent, node_id)
             .await
             .ok()
             .flatten()

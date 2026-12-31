@@ -19217,10 +19217,57 @@ async fn update_job_mode_prestage_and_artifact_source_roundtrip_and_frees_active
         fetched.artifact_source,
         Some(ArtifactDownloadSource::ExternalDownload)
     );
+    // While PRESTAGE is active (Downloading / Staging), active slot is occupied but workload gate is NOT blocked.
+    assert!(
+        repo.get_active_update_job(UpdateRole::Agent, "node-pre")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        repo.get_active_blocking_upgrade_job(UpdateRole::Agent, "node-pre")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
-    repo.update_job_artifact_source("UPD-PRE-1", ArtifactDownloadSource::InFlightCoalesced)
-        .await
-        .unwrap();
+    assert!(
+        repo.update_job_artifact_source("UPD-PRE-1", ArtifactDownloadSource::InFlightCoalesced)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        repo.get_update_job("UPD-PRE-1")
+            .await
+            .unwrap()
+            .artifact_source,
+        Some(ArtifactDownloadSource::InFlightCoalesced)
+    );
+    assert!(
+        repo.update_job_status_checked("UPD-PRE-1", UpdateJobStatus::Staging, None, None, false)
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.get_active_blocking_upgrade_job(UpdateRole::Agent, "node-pre")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Completing prestage as SUCCEEDED frees idx_update_jobs_single_active for a subsequent upgrade
+    // and blocks late artifact_source mutation on terminal jobs.
+    assert!(
+        repo.update_job_status_checked("UPD-PRE-1", UpdateJobStatus::Succeeded, None, None, true)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repo
+            .update_job_artifact_source("UPD-PRE-1", ArtifactDownloadSource::ControlCacheHit)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         repo.get_update_job("UPD-PRE-1")
             .await
@@ -19229,12 +19276,42 @@ async fn update_job_mode_prestage_and_artifact_source_roundtrip_and_frees_active
         Some(ArtifactDownloadSource::InFlightCoalesced)
     );
 
-    // Completing prestage as SUCCEEDED frees idx_update_jobs_single_active for a subsequent upgrade.
+    // Cancelled prestage job also rejects late artifact_source mutation.
+    repo.create_update_job(&UpdateJob {
+        job_id: "UPD-PRE-CXL".into(),
+        role: UpdateRole::Agent,
+        target_id: "node-pre-cxl".into(),
+        from_version: "0.1.0".into(),
+        to_version: "0.2.0".into(),
+        platform: "linux-x86_64".into(),
+        hosting_mode: HostingMode::Systemd,
+        status: UpdateJobStatus::Downloading,
+        package_sha256: sha256_hex('b'),
+        started_at: "2026-12-31T00:00:30Z".into(),
+        updated_at: Some("2026-12-31T00:00:30Z".into()),
+        job_mode: UpdateJobMode::Prestage,
+        artifact_source: Some(ArtifactDownloadSource::ExternalDownload),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    repo.cancel_update_job("UPD-PRE-CXL", "cancelled")
+        .await
+        .unwrap();
     assert!(
-        repo.update_job_status_checked("UPD-PRE-1", UpdateJobStatus::Succeeded, None, None, true)
+        !repo
+            .update_job_artifact_source("UPD-PRE-CXL", ArtifactDownloadSource::AgentPrestaged)
             .await
             .unwrap()
     );
+    assert_eq!(
+        repo.get_update_job("UPD-PRE-CXL")
+            .await
+            .unwrap()
+            .artifact_source,
+        Some(ArtifactDownloadSource::ExternalDownload)
+    );
+
     repo.create_update_job(&UpdateJob {
         job_id: "UPD-UPG-1".into(),
         role: UpdateRole::Agent,
@@ -19258,6 +19335,13 @@ async fn update_job_mode_prestage_and_artifact_source_roundtrip_and_frees_active
     assert_eq!(
         upg.artifact_source,
         Some(ArtifactDownloadSource::AgentPrestaged)
+    );
+    // Active UPGRADE job MUST block workload gates.
+    assert!(
+        repo.get_active_blocking_upgrade_job(UpdateRole::Agent, "node-pre")
+            .await
+            .unwrap()
+            .is_some()
     );
 }
 

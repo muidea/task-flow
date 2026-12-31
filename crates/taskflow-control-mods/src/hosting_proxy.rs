@@ -617,7 +617,7 @@ impl HostingProxyService {
             )));
         };
         if repo
-            .get_active_update_job(UpdateRole::Agent, node_id)
+            .get_active_blocking_upgrade_job(UpdateRole::Agent, node_id)
             .await?
             .is_some()
         {

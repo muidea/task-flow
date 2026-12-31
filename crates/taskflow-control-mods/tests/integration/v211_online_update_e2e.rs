@@ -35,8 +35,9 @@ use taskflow_proto::{
     BatchPrestageNodesResponse, CancelUpdateJobResponse, CreateWorkspaceRequest, GitRepoSource,
     HostInfo, HostingMode, MigrateWorkspaceRequest, MigrationMode, MigrationPhase, NodeAdminStatus,
     NodeConnectionMode, NodeHealthStatus, NodeHeartbeatRequest, PlatformArtifacts, ReleaseManifest,
-    StagedArtifactSummary, UpdateJob, UpdateJobMode, UpdateJobStatus, UpdateRollout,
-    UpdateRolloutStatus, UpdateStatusResponse, WorkerNodeView, WorkspaceStatus,
+    StagedArtifactSummary, UpdateJob, UpdateJobMode, UpdateJobStatus, UpdateRole, UpdateRollout,
+    UpdateRolloutStatus, UpdateStatusResponse, WorkerNodeView, WorkspaceInputAck,
+    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceStatus,
 };
 use taskflow_storage::StorageFactory;
 use tempfile::TempDir;
@@ -736,14 +737,36 @@ async fn spawn_mock_tunnel_agent(
         }
     }
 
+    async fn handle_workspace_input(
+        Json(cmd): Json<WorkspaceInputCommand>,
+    ) -> (StatusCode, Json<WorkspaceInputAck>) {
+        (
+            StatusCode::OK,
+            Json(WorkspaceInputAck {
+                accepted: true,
+                deduplicated: false,
+                epoch: cmd.expected_epoch,
+                created_item_ids: vec![],
+            }),
+        )
+    }
+
     let router = Router::new()
         .route(
             "/healthz",
             get(|| async { (StatusCode::OK, Json(json!({"status": "ok"}))) }),
         )
         .route("/agent/v1/upgrade/stage", post(handle_stage))
-        .route("/agent/v1/upgrade/stage/{job_id}", get(handle_get_stage))
+        .route(
+            "/agent/v1/upgrade/stage/{job_id}",
+            get(handle_get_stage)
+                .delete(|| async { (StatusCode::OK, Json(json!({"cancelled": true}))) }),
+        )
         .route("/agent/v1/upgrade", post(handle_upgrade))
+        .route(
+            "/agent/v1/workspaces/{ws_id}/input",
+            post(handle_workspace_input),
+        )
         .with_state(mstate.clone());
 
     let cancel = CancellationToken::new();
@@ -1813,6 +1836,247 @@ async fn multi_node_concurrent_prestage_and_apply_coalesce_external_download_wit
         c.cancel();
     }
     let _ = join_all([t1, t2, t3, t4]).await;
+    gh_task.abort();
+    ctrl.shutdown_checked(ShutdownOptions::default())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn prestage_allows_busy_node_workspace_input_and_cancel_prevents_agent_stage_dispatch() {
+    let tmp = TempDir::new().unwrap();
+    let (gh, gh_task) = spawn_mock_github().await;
+    gh.dl_delay_ms.store(500, Ordering::Release);
+    let (ctrl, ctrl_url) = start_v211_control(tmp.path(), &gh.base_url).await;
+    let client = no_proxy_client();
+    let db_url = format!("sqlite://{}", toml_path(&tmp.path().join("control.db")));
+
+    assert_eq!(
+        client
+            .post(format!("{ctrl_url}/api/v1/updates/check"))
+            .json(&json!({"prerelease": true}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let (m_busy, c1, t1) = spawn_mock_tunnel_agent(
+        &ctrl_url,
+        "node-busy-gate",
+        "linux",
+        "x86_64",
+        "0.1.0",
+        true,
+        MockUpgradeBehavior::DelayedSucceed,
+    )
+    .await;
+    let (m_peer, c2, t2) = spawn_mock_tunnel_agent(
+        &ctrl_url,
+        "node-peer-gate",
+        "linux",
+        "x86_64",
+        "0.1.0",
+        true,
+        MockUpgradeBehavior::DelayedSucceed,
+    )
+    .await;
+    m_busy.download_pkg_on_stage.store(true, Ordering::Release);
+    m_peer.download_pkg_on_stage.store(true, Ordering::Release);
+
+    let ws_id = "WS-BUSY-GATE";
+    bind_active_workspace(&db_url, ws_id, "Busy Gate WS", "node-busy-gate").await;
+
+    // 1. Trigger prestage -> stays in Downloading while mock GitHub sleeps 500ms.
+    let pre_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/updates/nodes/node-busy-gate/prestage"
+        ))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pre_resp.status(), StatusCode::ACCEPTED);
+    let pre_job: UpdateJob = pre_resp.json().await.unwrap();
+    assert_eq!(pre_job.job_mode, UpdateJobMode::Prestage);
+    assert_eq!(pre_job.status, UpdateJobStatus::Downloading);
+
+    // 2. While PRESTAGE is Downloading, workspace input MUST succeed (not blocked by 409 ERR_NODE_BUSY).
+    let input_during_pre = client
+        .post(format!("{ctrl_url}/api/v1/workspaces/{ws_id}/input"))
+        .json(&WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "idk-prestage-ok".into(),
+            payload: WorkspaceInputPayload::RawStdin {
+                item_id: "ITM-1".into(),
+                input_text: "hello".into(),
+                append_newline: true,
+                close_stdin_eof: false,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        input_during_pre.status(),
+        StatusCode::OK,
+        "PRESTAGE must not block workspace input: {}",
+        input_during_pre.text().await.unwrap_or_default()
+    );
+
+    // 3. Cancel PRESTAGE mid-download -> Agent /agent/v1/upgrade/stage MUST NOT be called.
+    let cxl_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/updates/jobs/{}/cancel",
+            pre_job.job_id
+        ))
+        .json(&json!({"reason": "cancel mid download"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cxl_resp.status(), StatusCode::OK);
+    let cxl_body: CancelUpdateJobResponse = cxl_resp.json().await.unwrap();
+    assert_eq!(cxl_body.job.status, UpdateJobStatus::Cancelled);
+
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert_eq!(
+        m_busy.stage_called.load(Ordering::SeqCst),
+        0,
+        "cancelled prestage job must never call POST /agent/v1/upgrade/stage"
+    );
+    let jobs_after_cxl: Vec<UpdateJob> = client
+        .get(format!("{ctrl_url}/api/v1/updates/jobs"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        jobs_after_cxl
+            .iter()
+            .find(|j| j.job_id == pre_job.job_id)
+            .unwrap()
+            .status,
+        UpdateJobStatus::Cancelled
+    );
+
+    // 4. An active UPGRADE job on node-busy-gate MUST block workspace input with 409 "is upgrading".
+    {
+        let repo = taskflow_storage::TaskFlowRepo::connect(&db_url)
+            .await
+            .unwrap();
+        repo.create_update_job(&UpdateJob {
+            job_id: "UPD-BLOCK-TEST".into(),
+            role: UpdateRole::Agent,
+            target_id: "node-busy-gate".into(),
+            from_version: "0.1.0".into(),
+            to_version: "99.0.0".into(),
+            platform: "linux-x86_64".into(),
+            hosting_mode: HostingMode::Systemd,
+            status: UpdateJobStatus::Applying,
+            package_sha256: gh.linux_agent_sha.clone(),
+            started_at: "2026-12-31T00:00:00Z".into(),
+            updated_at: Some("2026-12-31T00:00:00Z".into()),
+            job_mode: UpdateJobMode::Upgrade,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        repo.close().await;
+    }
+    let input_during_upg = client
+        .post(format!("{ctrl_url}/api/v1/workspaces/{ws_id}/input"))
+        .json(&WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "idk-upgrade-blocked".into(),
+            payload: WorkspaceInputPayload::RawStdin {
+                item_id: "ITM-1".into(),
+                input_text: "hello".into(),
+                append_newline: true,
+                close_stdin_eof: false,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(input_during_upg.status(), StatusCode::CONFLICT);
+    let err_txt = input_during_upg.text().await.unwrap();
+    assert!(
+        err_txt.contains("is upgrading"),
+        "expected 'is upgrading' in 409 response, got: {err_txt}"
+    );
+
+    // Cancel blocking upgrade job so batch-prestage can run on both nodes.
+    assert_eq!(
+        client
+            .post(format!(
+                "{ctrl_url}/api/v1/updates/jobs/UPD-BLOCK-TEST/cancel"
+            ))
+            .json(&json!({"reason": "cleanup"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 5. batch-prestage with max_concurrency=1 queues jobs as Pending and coalesces downloads cleanly.
+    gh.dl_delay_ms.store(0, Ordering::Release);
+    let hits_before = gh.linux_hits.load(Ordering::SeqCst);
+    let bp_resp = client
+        .post(format!("{ctrl_url}/api/v1/updates/nodes/batch-prestage"))
+        .json(&json!({
+            "node_ids": ["node-busy-gate", "node-peer-gate"],
+            "max_concurrency": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bp_resp.status(), StatusCode::OK);
+    let bp: BatchPrestageNodesResponse = bp_resp.json().await.unwrap();
+    assert_eq!(bp.triggered.len(), 2);
+    assert!(
+        bp.triggered
+            .iter()
+            .all(|j| j.status == UpdateJobStatus::Pending),
+        "queued batch-prestage jobs must start as Pending, got {:?}",
+        bp.triggered
+            .iter()
+            .map(|j| (&j.job_id, j.status))
+            .collect::<Vec<_>>()
+    );
+    let job_ids: Vec<String> = bp.triggered.iter().map(|j| j.job_id.clone()).collect();
+    let mut all_ok = false;
+    for _ in 0..80 {
+        let jobs: Vec<UpdateJob> = client
+            .get(format!("{ctrl_url}/api/v1/updates/jobs"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if job_ids.iter().all(|id| {
+            jobs.iter()
+                .any(|j| &j.job_id == id && j.status == UpdateJobStatus::Succeeded)
+        }) {
+            all_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(all_ok, "batch-prestage queued jobs did not succeed in time");
+    assert!(
+        gh.linux_hits.load(Ordering::SeqCst) <= hits_before + 1,
+        "batch-prestage must reuse single download across peers"
+    );
+
+    for c in [c1, c2] {
+        c.cancel();
+    }
+    let _ = join_all([t1, t2]).await;
     gh_task.abort();
     ctrl.shutdown_checked(ShutdownOptions::default())
         .await

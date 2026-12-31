@@ -12754,14 +12754,16 @@ impl TaskFlowRepo {
         &self,
         job_id: &str,
         source: ArtifactDownloadSource,
-    ) -> TaskFlowResult<()> {
+    ) -> TaskFlowResult<bool> {
         let now = now_utc_str();
-        sqlx::query(
+        let res = sqlx::query(
             r#"
             UPDATE update_jobs
             SET artifact_source = ?,
                 updated_at = ?
             WHERE job_id = ?
+              AND finished_at IS NULL
+              AND status NOT IN ('SUCCEEDED', 'ROLLED_BACK', 'FAILED', 'CANCELLED')
             "#,
         )
         .bind(source.as_str())
@@ -12770,7 +12772,7 @@ impl TaskFlowRepo {
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn restore_node_admin_from_draining(
@@ -12865,6 +12867,38 @@ impl TaskFlowRepo {
                    total_bytes, updated_at, job_mode, artifact_source
             FROM update_jobs
             WHERE role = ? AND target_id = ?
+              AND status NOT IN ('SUCCEEDED', 'ROLLED_BACK', 'FAILED', 'CANCELLED')
+            ORDER BY started_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(role.as_str())
+        .bind(target_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        match row {
+            Some(r) => Ok(Some(r.into_model()?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns an active non-prestage upgrade job that blocks business workloads on `target_id`.
+    pub async fn get_active_blocking_upgrade_job(
+        &self,
+        role: UpdateRole,
+        target_id: &str,
+    ) -> TaskFlowResult<Option<UpdateJob>> {
+        let row: Option<UpdateJobRow> = sqlx::query_as(
+            r#"
+            SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
+                   status, package_sha256, backup_path, restore_admin_status, error_detail,
+                   started_at, finished_at, rollout_id, progress_pct, downloaded_bytes,
+                   total_bytes, updated_at, job_mode, artifact_source
+            FROM update_jobs
+            WHERE role = ? AND target_id = ?
+              AND COALESCE(job_mode, 'UPGRADE') != 'PRESTAGE'
               AND status NOT IN ('SUCCEEDED', 'ROLLED_BACK', 'FAILED', 'CANCELLED')
             ORDER BY started_at DESC
             LIMIT 1

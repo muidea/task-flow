@@ -2300,7 +2300,9 @@ impl UpdateCoordinator {
             Uuid::new_v4().simple().to_string()[..6].to_uppercase()
         );
         let now_str = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        repo.borrow()?
+        let job_cancel = self.register_job_cancel(&job_id).await;
+        if let Err(err) = repo
+            .borrow()?
             .create_update_job(&UpdateJob {
                 job_id: job_id.clone(),
                 role: UpdateRole::Control,
@@ -2324,9 +2326,11 @@ impl UpdateCoordinator {
                 job_mode: UpdateJobMode::Upgrade,
                 artifact_source: None,
             })
-            .await?;
-
-        let job_cancel = self.register_job_cancel(&job_id).await;
+            .await
+        {
+            self.unregister_job_cancel(&job_id).await;
+            return Err(err);
+        }
         let res = async {
             let prog_done = Arc::new(AtomicU64::new(0));
             let prog_total = Arc::new(AtomicU64::new(entry.size_bytes));
@@ -2960,7 +2964,9 @@ impl UpdateCoordinator {
         let hi = &view.node.host_info;
         let from_version = normalize_version_str(hi.agent_version.trim()).to_string();
         let now_str = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        repo.borrow()?
+        let job_cancel = self.register_job_cancel(&job_id).await;
+        if let Err(err) = repo
+            .borrow()?
             .create_update_job(&UpdateJob {
                 job_id: job_id.clone(),
                 role: UpdateRole::Agent,
@@ -2984,9 +2990,11 @@ impl UpdateCoordinator {
                 job_mode: UpdateJobMode::Upgrade,
                 artifact_source: None,
             })
-            .await?;
-
-        let job_cancel = self.register_job_cancel(&job_id).await;
+            .await
+        {
+            self.unregister_job_cancel(&job_id).await;
+            return Err(err);
+        }
         let res = async {
             let prog_done = Arc::new(AtomicU64::new(0));
             let prog_total = Arc::new(AtomicU64::new(entry.size_bytes));
@@ -3072,11 +3080,26 @@ impl UpdateCoordinator {
                     .update_job_package_sha256(&job_id, &fresh_entry.sha256)
                     .await?;
             }
+            if job_cancel.is_cancelled() {
+                let _ = repo
+                    .borrow()?
+                    .update_job_status_checked(
+                        &job_id,
+                        UpdateJobStatus::Cancelled,
+                        None,
+                        Some("node update cancelled"),
+                        true,
+                    )
+                    .await;
+                return Err(TaskFlowError::Conflict(format!(
+                    "node update job {job_id} cancelled"
+                )));
+            }
             let _ = repo
                 .borrow()?
                 .update_job_artifact_source(&job_id, artifact_source)
                 .await;
-            let _ = repo
+            let still_active = repo
                 .borrow()?
                 .update_job_progress(
                     &job_id,
@@ -3086,7 +3109,12 @@ impl UpdateCoordinator {
                     (fresh_entry.size_bytes > 0).then_some(fresh_entry.size_bytes),
                     None,
                 )
-                .await;
+                .await?;
+            if !still_active || job_cancel.is_cancelled() {
+                return Err(TaskFlowError::Conflict(format!(
+                    "node update job {job_id} was cancelled or settled before switchover"
+                )));
+            }
 
             self.dispatch_node_upgrade_switchover(
                 repo,
@@ -3218,7 +3246,8 @@ impl UpdateCoordinator {
         let from_version =
             normalize_version_str(view.node.host_info.agent_version.trim()).to_string();
         let now_str = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        let created_job = {
+        let job_cancel = self.register_job_cancel(&job_id).await;
+        let create_res = {
             let lease = repo_handle
                 .acquire()
                 .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
@@ -3246,9 +3275,15 @@ impl UpdateCoordinator {
                     job_mode: UpdateJobMode::Prestage,
                     artifact_source: None,
                 })
-                .await?
+                .await
         };
-        let job_cancel = self.register_job_cancel(&job_id).await;
+        let created_job = match create_res {
+            Ok(j) => j,
+            Err(err) => {
+                self.unregister_job_cancel(&job_id).await;
+                return Err(err);
+            }
+        };
 
         let coord = self.clone();
         let rh = repo_handle.clone();
@@ -3391,7 +3426,7 @@ impl UpdateCoordinator {
                 to_version: manifest.version.clone(),
                 platform: platform.clone(),
                 hosting_mode,
-                status: UpdateJobStatus::Downloading,
+                status: UpdateJobStatus::Pending,
                 package_sha256: entry.sha256.clone(),
                 backup_path: None,
                 restore_admin_status: None,
@@ -3406,6 +3441,7 @@ impl UpdateCoordinator {
                 job_mode: UpdateJobMode::Prestage,
                 artifact_source: None,
             };
+            let cancel = self.register_job_cancel(&job_id).await;
             let create_res = {
                 let lease = repo_handle
                     .acquire()
@@ -3414,11 +3450,11 @@ impl UpdateCoordinator {
             };
             match create_res {
                 Ok(saved) => {
-                    let cancel = self.register_job_cancel(&job_id).await;
                     triggered.push(saved);
                     plans.push((node_id, job_id, platform, entry, cancel));
                 }
                 Err(err) => {
+                    self.unregister_job_cancel(&job_id).await;
                     skipped.push(SkippedNodeUpdate {
                         node_id,
                         reason: err.to_string(),
@@ -3492,6 +3528,25 @@ impl UpdateCoordinator {
         job_cancel: CancellationToken,
     ) {
         let _finish = async {
+            if job_cancel.is_cancelled() {
+                let _ = repo_cancel_job(&repo_handle, &job_id, "node pre-download cancelled").await;
+                return;
+            }
+            let entered_downloading = repo_update_progress(
+                &repo_handle,
+                &job_id,
+                Some(UpdateJobStatus::Downloading),
+                Some(0),
+                Some(0),
+                (entry.size_bytes > 0).then_some(entry.size_bytes),
+                None,
+            )
+            .await
+            .unwrap_or(false);
+            if !entered_downloading || job_cancel.is_cancelled() {
+                return;
+            }
+
             let prog_done = Arc::new(AtomicU64::new(0));
             let prog_total = Arc::new(AtomicU64::new(entry.size_bytes));
             let done_cb = prog_done.clone();
@@ -3558,8 +3613,12 @@ impl UpdateCoordinator {
             if !fresh_entry.sha256.eq_ignore_ascii_case(&entry.sha256) {
                 let _ = repo_update_job_sha256(&repo_handle, &job_id, &fresh_entry.sha256).await;
             }
+            if job_cancel.is_cancelled() {
+                let _ = repo_cancel_job(&repo_handle, &job_id, "node pre-download cancelled").await;
+                return;
+            }
             let _ = repo_update_job_source(&repo_handle, &job_id, artifact_source).await;
-            let _ = repo_update_progress(
+            let entered_staging = repo_update_progress(
                 &repo_handle,
                 &job_id,
                 Some(UpdateJobStatus::Staging),
@@ -3568,7 +3627,11 @@ impl UpdateCoordinator {
                 (fresh_entry.size_bytes > 0).then_some(fresh_entry.size_bytes),
                 None,
             )
-            .await;
+            .await
+            .unwrap_or(false);
+            if !entered_staging || job_cancel.is_cancelled() {
+                return;
+            }
 
             match self
                 .execute_agent_prestage_strict(
@@ -3668,6 +3731,9 @@ impl UpdateCoordinator {
         control_base_url: &str,
         cancel_token: &CancellationToken,
     ) -> Result<PrestageStrictOutcome, String> {
+        if cancel_token.is_cancelled() {
+            return Ok(PrestageStrictOutcome::Cancelled);
+        }
         let transport = self.transport();
         if !transport.is_tunnel_connected(node_id).await {
             return Err(format!("node {node_id} reverse tunnel is offline"));
@@ -3675,6 +3741,9 @@ impl UpdateCoordinator {
         let pkg_url = self
             .build_agent_pkg_url(node_id, &manifest.version, platform, control_base_url)
             .await;
+        if cancel_token.is_cancelled() {
+            return Ok(PrestageStrictOutcome::Cancelled);
+        }
         let stage_req = AgentUpgradeStageRequest {
             job_id: job_id.to_string(),
             target_version: manifest.version.clone(),
@@ -3682,15 +3751,16 @@ impl UpdateCoordinator {
             sha256: entry.sha256.clone(),
             expected_size_bytes: entry.size_bytes,
         };
-        let resp = transport
-            .post_json(
+        let resp = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Ok(PrestageStrictOutcome::Cancelled),
+            r = transport.post_json(
                 node_id,
                 "/agent/v1/upgrade/stage",
                 &stage_req,
                 Some(Duration::from_secs(30)),
-            )
-            .await
-            .map_err(|e| format!("failed calling agent pre-stage endpoint: {e}"))?;
+            ) => r.map_err(|e| format!("failed calling agent pre-stage endpoint: {e}"))?,
+        };
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -3777,7 +3847,7 @@ impl UpdateCoordinator {
                         last_pct = pct;
                         last_bytes = st.downloaded_bytes;
                         last_db_write = tokio::time::Instant::now();
-                        let _ = repo_update_progress(
+                        let still_active = repo_update_progress(
                             repo_handle,
                             job_id,
                             Some(UpdateJobStatus::Staging),
@@ -3786,7 +3856,11 @@ impl UpdateCoordinator {
                             (st.total_bytes > 0).then_some(st.total_bytes),
                             None,
                         )
-                        .await;
+                        .await
+                        .unwrap_or(true);
+                        if !still_active {
+                            return Ok(PrestageStrictOutcome::Cancelled);
+                        }
                     }
                 }
             }
@@ -5075,7 +5149,7 @@ async fn repo_update_job_source(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     job_id: &str,
     source: ArtifactDownloadSource,
-) -> TaskFlowResult<()> {
+) -> TaskFlowResult<bool> {
     let lease = repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;

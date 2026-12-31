@@ -1021,7 +1021,7 @@ impl StateLedgerHandler {
             }
             if let Some(ref node_id) = ws_before.assigned_node_id {
                 match lease
-                    .get_active_update_job(UpdateRole::Agent, node_id)
+                    .get_active_blocking_upgrade_job(UpdateRole::Agent, node_id)
                     .await
                 {
                     Ok(Some(_)) => {
@@ -1387,7 +1387,7 @@ impl StateLedgerHandler {
         ) && let Some(ref node_id) = ws_before.as_ref().and_then(|w| w.assigned_node_id.as_ref())
         {
             match lease
-                .get_active_update_job(UpdateRole::Agent, node_id)
+                .get_active_blocking_upgrade_job(UpdateRole::Agent, node_id)
                 .await
             {
                 Ok(Some(_)) => {
@@ -1453,7 +1453,7 @@ impl StateLedgerHandler {
             && !taskflow_proto::is_sim_endpoint(&node_view.node.endpoint)
         {
             match lease
-                .get_active_update_job(UpdateRole::Agent, node_id)
+                .get_active_blocking_upgrade_job(UpdateRole::Agent, node_id)
                 .await
             {
                 Ok(Some(_)) => {
@@ -3742,7 +3742,7 @@ async fn dispatch_next_runnable_item_unlocked_with_freshness(
         return Ok(DispatchAttempt::IdleOrSkipped);
     };
     if lease
-        .get_active_update_job(UpdateRole::Agent, node_id)
+        .get_active_blocking_upgrade_job(UpdateRole::Agent, node_id)
         .await
         .ok()
         .flatten()
@@ -5874,7 +5874,7 @@ async fn reattach_workspace_idle_on_agent(
         return Ok(false);
     }
     if lease
-        .get_active_update_job(UpdateRole::Agent, node_id)
+        .get_active_blocking_upgrade_job(UpdateRole::Agent, node_id)
         .await?
         .is_some()
     {
@@ -7175,7 +7175,7 @@ pub(crate) async fn maybe_auto_fix_multiturn_guard_failure(
         return false;
     };
     if lease
-        .get_active_update_job(UpdateRole::Agent, node_id)
+        .get_active_blocking_upgrade_job(UpdateRole::Agent, node_id)
         .await
         .ok()
         .flatten()

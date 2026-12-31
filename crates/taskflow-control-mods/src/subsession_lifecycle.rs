@@ -1123,7 +1123,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         });
     };
     if lease
-        .get_active_update_job(UpdateRole::Agent, node_id)
+        .get_active_blocking_upgrade_job(UpdateRole::Agent, node_id)
         .await
         .ok()
         .flatten()
@@ -2688,7 +2688,7 @@ async fn trigger_main_review_for_managed_subsessions(
         return;
     };
     if lease
-        .get_active_update_job(UpdateRole::Agent, &node_id)
+        .get_active_blocking_upgrade_job(UpdateRole::Agent, &node_id)
         .await
         .ok()
         .flatten()

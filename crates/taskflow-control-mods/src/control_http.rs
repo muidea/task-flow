@@ -14928,7 +14928,7 @@ async fn finish_workspace_turn_preflight(
             .into());
         }
         if lease
-            .get_active_update_job(UpdateRole::Agent, explicit_node_id)
+            .get_active_blocking_upgrade_job(UpdateRole::Agent, explicit_node_id)
             .await?
             .is_some()
         {
@@ -15013,7 +15013,7 @@ async fn finish_workspace_turn_preflight(
             .into());
         }
         if lease
-            .get_active_update_job(UpdateRole::Agent, check_node_id)
+            .get_active_blocking_upgrade_job(UpdateRole::Agent, check_node_id)
             .await?
             .is_some()
         {
