@@ -19533,11 +19533,15 @@ async fn probe_workspace_governance_marker_warnings(
         return Vec::new();
     }
 
-    struct ProfileMarkerGroup {
-        profile_name: String,
-        rule_ids: Vec<String>,
+    struct RuleMarkerProbe {
+        rule_id: String,
         expected_markers: Vec<String>,
         probe_paths: BTreeSet<String>,
+    }
+
+    struct ProfileMarkerGroup {
+        profile_name: String,
+        rules: Vec<RuleMarkerProbe>,
     }
 
     let profile_names: BTreeMap<&str, &str> = gov
@@ -19570,7 +19574,8 @@ async fn probe_workspace_governance_marker_warnings(
     }
 
     let mut groups: BTreeMap<String, ProfileMarkerGroup> = BTreeMap::new();
-    let mut frontend_pkg_json_paths: BTreeSet<String> = BTreeSet::new();
+    let mut root_pkg_json_paths: BTreeSet<String> = BTreeSet::new();
+    let mut subdir_fe_pkg_json_paths: BTreeSet<String> = BTreeSet::new();
     for rule in &eff.guard_rules {
         if !rule.auto_run
             || !matches!(
@@ -19593,13 +19598,8 @@ async fn probe_workspace_governance_marker_warnings(
                     .filter(|n| !n.trim().is_empty())
                     .unwrap_or(&rule.source_profile_id)
                     .to_string(),
-                rule_ids: Vec::new(),
-                expected_markers: Vec::new(),
-                probe_paths: BTreeSet::new(),
+                rules: Vec::new(),
             });
-        if !entry.rule_ids.contains(&rule.rule_id) {
-            entry.rule_ids.push(rule.rule_id.clone());
-        }
         let selector = rule
             .repo_selector
             .as_deref()
@@ -19608,63 +19608,88 @@ async fn probe_workspace_governance_marker_warnings(
         if rule.source_profile_id == "gov-frontend-web" {
             if is_multi {
                 if rule.cwd_scope == GuardCwdScope::DataRoot {
-                    frontend_pkg_json_paths.insert("package.json".to_string());
+                    root_pkg_json_paths.insert("package.json".to_string());
+                    subdir_fe_pkg_json_paths.insert("frontend/package.json".to_string());
                 } else {
                     for (repo_id, mount) in &writable_repos {
                         if selector.is_none_or(|sel| {
                             taskflow_proto::repo_selector_matches(sel, repo_id, mount)
                         }) {
-                            frontend_pkg_json_paths.insert(format!("{mount}/package.json"));
+                            root_pkg_json_paths.insert(format!("{mount}/package.json"));
+                            subdir_fe_pkg_json_paths
+                                .insert(format!("{mount}/frontend/package.json"));
                         }
                     }
                 }
             } else {
-                frontend_pkg_json_paths.insert("package.json".to_string());
+                root_pkg_json_paths.insert("package.json".to_string());
+                subdir_fe_pkg_json_paths.insert("frontend/package.json".to_string());
             }
         }
-        for marker in norm_markers {
-            if !entry.expected_markers.contains(&marker) {
-                entry.expected_markers.push(marker.clone());
-            }
+        let mut rule_probe_paths = BTreeSet::new();
+        for marker in &norm_markers {
             if is_multi {
                 if rule.cwd_scope == GuardCwdScope::DataRoot {
-                    entry.probe_paths.insert(marker);
+                    rule_probe_paths.insert(marker.clone());
                 } else {
                     for (repo_id, mount) in &writable_repos {
                         if selector.is_none_or(|sel| {
                             taskflow_proto::repo_selector_matches(sel, repo_id, mount)
                         }) {
-                            entry.probe_paths.insert(format!("{mount}/{marker}"));
+                            rule_probe_paths.insert(format!("{mount}/{marker}"));
                         }
                     }
                 }
             } else {
-                entry.probe_paths.insert(marker);
+                rule_probe_paths.insert(marker.clone());
             }
+        }
+        if let Some(existing) = entry.rules.iter_mut().find(|r| r.rule_id == rule.rule_id) {
+            for marker in norm_markers {
+                if !existing.expected_markers.contains(&marker) {
+                    existing.expected_markers.push(marker);
+                }
+            }
+            existing.probe_paths.extend(rule_probe_paths);
+        } else {
+            entry.rules.push(RuleMarkerProbe {
+                rule_id: rule.rule_id.clone(),
+                expected_markers: norm_markers,
+                probe_paths: rule_probe_paths,
+            });
         }
     }
     if groups.is_empty() {
         return Vec::new();
     }
 
-    let pkg_json_paths = frontend_pkg_json_paths;
-
     const MAX_PROBE_ITEMS: usize = 256;
     let mut all_paths: BTreeSet<String> = BTreeSet::new();
     let mut truncated = false;
     for g in groups.values() {
-        for p in &g.probe_paths {
-            if all_paths.len() >= MAX_PROBE_ITEMS {
-                truncated = true;
+        for r in &g.rules {
+            for p in &r.probe_paths {
+                if all_paths.len() >= MAX_PROBE_ITEMS {
+                    truncated = true;
+                    break;
+                }
+                all_paths.insert(p.clone());
+            }
+            if truncated {
                 break;
             }
-            all_paths.insert(p.clone());
         }
         if truncated {
             break;
         }
     }
-    for p in &pkg_json_paths {
+    for p in &root_pkg_json_paths {
+        if all_paths.len() >= MAX_PROBE_ITEMS {
+            break;
+        }
+        all_paths.insert(p.clone());
+    }
+    for p in &subdir_fe_pkg_json_paths {
         if all_paths.len() >= MAX_PROBE_ITEMS {
             break;
         }
@@ -19722,33 +19747,75 @@ async fn probe_workspace_governance_marker_warnings(
         .filter(|r| r.exists && r.scope.as_deref() == Some("data"))
         .map(|r| r.path)
         .collect();
-    let package_json_matched = pkg_json_paths
+    let root_pkg_json_matched = root_pkg_json_paths
+        .iter()
+        .any(|p| matched_data_paths.contains(p));
+    let subdir_fe_pkg_json_matched = subdir_fe_pkg_json_paths
         .iter()
         .any(|p| matched_data_paths.contains(p));
 
     let mut warnings = Vec::new();
     for (profile_id, g) in groups {
-        if g.probe_paths.iter().any(|p| !all_paths.contains(p)) {
+        let mut probed_rules_count = 0usize;
+        let mut unmatched_rule_ids = Vec::new();
+        let mut unmatched_markers = Vec::new();
+        for rule in g.rules {
+            if rule.probe_paths.iter().any(|p| !all_paths.contains(p)) {
+                continue;
+            }
+            probed_rules_count += 1;
+            if rule
+                .probe_paths
+                .iter()
+                .any(|p| matched_data_paths.contains(p))
+            {
+                continue;
+            }
+            unmatched_rule_ids.push(rule.rule_id);
+            for marker in rule.expected_markers {
+                if !unmatched_markers.contains(&marker) {
+                    unmatched_markers.push(marker);
+                }
+            }
+        }
+        if probed_rules_count == 0 || unmatched_rule_ids.is_empty() {
             continue;
         }
-        if g.probe_paths.iter().any(|p| matched_data_paths.contains(p)) {
-            continue;
-        }
-        let suggested_profile_id = (profile_id == "gov-frontend-web" && package_json_matched)
-            .then(|| "gov-node-web-project".to_string());
-        let mut message = format!(
-            "数据目录未命中该规程全部 {} 条门禁规则的特征文件（{}），运行期将被 SKIPPED_NO_MATCH 跳过",
-            g.rule_ids.len(),
-            g.expected_markers.join(", ")
-        );
-        if let Some(ref sug) = suggested_profile_id {
-            message.push_str(&format!("；检测到 package.json，建议改绑 {sug}"));
-        }
+        let mut message = if unmatched_rule_ids.len() == probed_rules_count {
+            format!(
+                "数据目录未命中该规程全部 {} 条门禁规则的特征文件（{}），运行期将被 SKIPPED_NO_MATCH 跳过",
+                unmatched_rule_ids.len(),
+                unmatched_markers.join(", ")
+            )
+        } else {
+            format!(
+                "数据目录未命中该规程 {}/{} 条门禁规则（{}）的特征文件（{}），对应规则运行期将被 SKIPPED_NO_MATCH 跳过",
+                unmatched_rule_ids.len(),
+                probed_rules_count,
+                unmatched_rule_ids.join(", "),
+                unmatched_markers.join(", ")
+            )
+        };
+        let suggested_profile_id = if profile_id == "gov-frontend-web" {
+            if root_pkg_json_matched {
+                message.push_str("；检测到 package.json，建议改绑 gov-node-web-project");
+                Some("gov-node-web-project".to_string())
+            } else if subdir_fe_pkg_json_matched {
+                message.push_str(
+                    "；检测到 frontend/package.json（非 TaskFlow 零构建布局），建议解绑 gov-frontend-web 并为前端子目录配置定制规程",
+                );
+                None
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         warnings.push(GovernanceBindMarkerWarning {
             profile_id,
             profile_name: g.profile_name,
-            rule_ids: g.rule_ids,
-            expected_markers: g.expected_markers,
+            rule_ids: unmatched_rule_ids,
+            expected_markers: unmatched_markers,
             message,
             suggested_profile_id,
         });

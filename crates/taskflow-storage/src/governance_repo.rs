@@ -222,7 +222,7 @@ fn builtin_governance_seeds() -> Vec<BuiltinSeed> {
             slug: "frontend-web",
             name: "TaskFlow 零构建前端质量守卫",
             category: GovernanceProfileCategory::Stack,
-            tags: &["frontend", "csp", "modal", "ui"],
+            tags: &["frontend", "zero-build", "taskflow-layout", "csp", "modal", "ui"],
             description: "面向 TaskFlow 风格零构建 frontend/ 原生 Web 布局的 CSP 零内联脚本守卫、语法单测门禁与交互自检（不适用于 Astro/Vite/Umi 等 package.json 工程）。",
             spec: GovernanceProfileSpec {
                 charter_rules: vec![
@@ -669,26 +669,63 @@ impl TaskFlowRepo {
             validate_governance_slug(seed.slug).map_err(TaskFlowError::Internal)?;
             validate_governance_profile_spec(&seed.spec).map_err(TaskFlowError::Internal)?;
 
-            let exists: Option<(i64, String, String)> = sqlx::query_as(
-                "SELECT revision, name, spec_json FROM governance_profiles WHERE profile_id = ? OR slug = ? LIMIT 1",
+            let exists: Option<(i64, String, String, String, String)> = sqlx::query_as(
+                "SELECT revision, name, tags_json, description, spec_json FROM governance_profiles WHERE profile_id = ? OR slug = ? LIMIT 1",
             )
             .bind(seed.profile_id)
             .bind(seed.slug)
             .fetch_optional(&mut *tx)
             .await
             .map_err(db_err)?;
-            if let Some((_existing_rev, existing_name, existing_spec_json)) = exists {
-                if seed.profile_id == "gov-frontend-web" && existing_name == "Web 前端质量守卫"
-                {
-                    sqlx::query(
-                        "UPDATE governance_profiles SET name = ?, updated_at = ? WHERE profile_id = ?",
-                    )
-                    .bind(seed.name)
-                    .bind(&now)
-                    .bind(seed.profile_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
+            if let Some((
+                _existing_rev,
+                existing_name,
+                existing_tags_json,
+                existing_description,
+                existing_spec_json,
+            )) = exists
+            {
+                if seed.profile_id == "gov-frontend-web" {
+                    const LEGACY_FE_TAGS: &[&str] = &["frontend", "csp", "modal", "ui"];
+                    const LEGACY_FE_DESC: &str = "面向 TaskFlow Console / 原生 Web 前端的 CSP 零内联脚本守卫、语法单测门禁与交互自检。";
+                    let next_name = if existing_name == "Web 前端质量守卫" {
+                        seed.name
+                    } else {
+                        existing_name.as_str()
+                    };
+                    let existing_tags: Vec<String> =
+                        serde_json::from_str(&existing_tags_json).unwrap_or_default();
+                    let next_tags_json = if existing_tags.len() == LEGACY_FE_TAGS.len()
+                        && existing_tags
+                            .iter()
+                            .zip(LEGACY_FE_TAGS.iter())
+                            .all(|(a, b)| a == b)
+                    {
+                        serde_json::to_string(&seed.tags).unwrap_or_else(|_| "[]".into())
+                    } else {
+                        existing_tags_json.clone()
+                    };
+                    let next_desc = if existing_description.trim() == LEGACY_FE_DESC {
+                        seed.description
+                    } else {
+                        existing_description.as_str()
+                    };
+                    if next_name != existing_name
+                        || next_tags_json != existing_tags_json
+                        || next_desc != existing_description
+                    {
+                        sqlx::query(
+                            "UPDATE governance_profiles SET name = ?, tags_json = ?, description = ?, updated_at = ? WHERE profile_id = ?",
+                        )
+                        .bind(next_name)
+                        .bind(&next_tags_json)
+                        .bind(next_desc)
+                        .bind(&now)
+                        .bind(seed.profile_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                    }
                 }
                 if matches!(
                     seed.profile_id,
@@ -6878,10 +6915,23 @@ mod tests {
             .unwrap();
         assert_eq!(detail.profile.slug, "frontend-web");
         assert_eq!(detail.profile.name, "TaskFlow 零构建前端质量守卫");
+        assert_eq!(
+            detail.profile.tags,
+            vec![
+                "frontend",
+                "zero-build",
+                "taskflow-layout",
+                "csp",
+                "modal",
+                "ui",
+            ]
+        );
+        assert!(detail.profile.description.contains("零构建"));
+        assert!(detail.profile.description.contains("package.json"));
 
-        // Legacy default display name upgrades automatically on re-seed.
+        // Legacy default metadata (name, tags, description) upgrades automatically on re-seed.
         sqlx::query(
-            "UPDATE governance_profiles SET name = 'Web 前端质量守卫' WHERE profile_id = 'gov-frontend-web'",
+            "UPDATE governance_profiles SET name = 'Web 前端质量守卫', tags_json = '[\"frontend\",\"csp\",\"modal\",\"ui\"]', description = '面向 TaskFlow Console / 原生 Web 前端的 CSP 零内联脚本守卫、语法单测门禁与交互自检。' WHERE profile_id = 'gov-frontend-web'",
         )
         .execute(&repo.pool)
         .await
@@ -6893,10 +6943,27 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(upgraded.profile.name, "TaskFlow 零构建前端质量守卫");
+        assert_eq!(
+            upgraded.profile.tags,
+            vec![
+                "frontend",
+                "zero-build",
+                "taskflow-layout",
+                "csp",
+                "modal",
+                "ui",
+            ]
+        );
+        assert!(
+            upgraded
+                .profile
+                .description
+                .contains("不适用于 Astro/Vite/Umi")
+        );
 
-        // Custom admin-edited name must NOT be overwritten on re-seed.
+        // Custom admin-edited name, tags, and description must NOT be overwritten on re-seed.
         sqlx::query(
-            "UPDATE governance_profiles SET name = '团队自定义前端守卫' WHERE profile_id = 'gov-frontend-web'",
+            "UPDATE governance_profiles SET name = '团队自定义前端守卫', tags_json = '[\"team\",\"custom-fe\"]', description = '团队自定义描述' WHERE profile_id = 'gov-frontend-web'",
         )
         .execute(&repo.pool)
         .await
@@ -6908,5 +6975,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(custom.profile.name, "团队自定义前端守卫");
+        assert_eq!(custom.profile.tags, vec!["team", "custom-fe"]);
+        assert_eq!(custom.profile.description, "团队自定义描述");
     }
 }

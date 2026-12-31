@@ -2006,3 +2006,74 @@ test('rcy_90bb_f03_clear_auto_attach_and_lazy_origin_sync_mode', async () => {
   await openClosed;
   assert.equal(modeEl.value, 'MANUAL');
 });
+
+test('v2.21 UNBIND_MISMATCHED_PROFILE modal shows unbind/replace preview, dry.warnings, XSS escaping, and zero-inline CSP', async () => {
+  const replaceProposal = {
+    proposal_id: 'GKP-REP-1',
+    fingerprint: 'si_ws_unbind_mismatch:WS-FE:gov-frontend-web',
+    kind: 'GOV_WORKSPACE_GUARD_HYGIENE',
+    autonomy_level: 'L2_HUMAN_APPROVAL_REQUIRED',
+    target_kind: 'WORKSPACE_BINDING',
+    target_id: 'WS-FE',
+    title: '建议改绑失配规程',
+    summary: '检测到 package.json，建议改绑。',
+    diff_json: {
+      action: 'UNBIND_MISMATCHED_PROFILE',
+      profile_id: 'gov-frontend-web',
+      replace_with_profile_id: 'gov-node-web-project',
+    },
+    affected_workspace_ids: ['WS-FE'],
+    reason_evidence_json: { source: 'SELF_INSPECTION', basis: 'marker_mismatch' },
+    base_revision: 0,
+    applied_revision: null,
+    status: 'PENDING',
+  };
+  let currentProposal = replaceProposal;
+  let currentDry = {
+    ok: true,
+    conflict: false,
+    redaction_hits: 0,
+    budget_ok: true,
+    requires_replace_target: false,
+    t0_chars_before: 100,
+    t0_chars_after: 120,
+    binding_bytes_before: 0,
+    binding_bytes_after: 0,
+    affected_workspace_ids: ['WS-FE'],
+    warnings: ['注意：变更后请核对 CI 门禁 <script>warn</script>'],
+    errors: [],
+  };
+  const { hooks, domById } = createSharingHarness({
+    getGovernanceKnowledgeProposal: async () => currentProposal,
+    dryRunGovernanceKnowledgeProposal: async () => currentDry,
+  });
+
+  await hooks.openGkProposalModal('GKP-REP-1');
+  const diffHtml = domById.get('gk-proposal-diff-pane').innerHTML;
+  const impactHtml = domById.get('gk-proposal-impact-pane').innerHTML;
+  assert.ok(diffHtml.includes('解绑失配规程'));
+  assert.ok(diffHtml.includes('gov-frontend-web'));
+  assert.ok(diffHtml.includes('gov-node-web-project'));
+  assert.ok(diffHtml.includes('→ 改绑'));
+  assert.ok(impactHtml.includes('注意：变更后请核对 CI 门禁'));
+  assert.ok(!impactHtml.includes('<script>'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(diffHtml + impactHtml));
+
+  // Unbind-only variant escapes injected profile_id and hides "→ 改绑".
+  currentProposal = {
+    ...replaceProposal,
+    proposal_id: 'GKP-UNBIND-1',
+    diff_json: {
+      action: 'UNBIND_MISMATCHED_PROFILE',
+      profile_id: 'gov-bad<script>x</script>',
+      replace_with_profile_id: null,
+    },
+  };
+  currentDry = { ...currentDry, warnings: [] };
+  await hooks.openGkProposalModal('GKP-UNBIND-1');
+  const unbindHtml = domById.get('gk-proposal-diff-pane').innerHTML;
+  assert.ok(unbindHtml.includes('解绑失配规程'));
+  assert.ok(!unbindHtml.includes('→ 改绑'));
+  assert.ok(!unbindHtml.includes('<script>'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(unbindHtml));
+});

@@ -4188,11 +4188,122 @@ async fn v27_bind_time_marker_warnings_detects_frontend_mismatch_and_clears() {
         put_warn.marker_warnings[0].suggested_profile_id.as_deref(),
         Some("gov-node-web-project")
     );
+    assert_eq!(
+        put_warn.marker_warnings[0].rule_ids,
+        vec!["fe-syntax-and-tests", "fe-csp-inline-scan"]
+    );
 
-    // 2. Adding frontend/index.html + frontend/tests/run.mjs in $DATA clears marker_warnings on re-bind.
+    // 2a. Vite/SPA partial mismatch: frontend/index.html + frontend/package.json (with root package.json)
+    //     must NOT mask missing frontend/tests/run.mjs.
     let data_dir = node_ws.join(".workdata").join(&ws.work_dir);
-    std::fs::create_dir_all(data_dir.join("frontend/tests")).unwrap();
+    std::fs::create_dir_all(data_dir.join("frontend")).unwrap();
     std::fs::write(data_dir.join("frontend/index.html"), "<html></html>").unwrap();
+    std::fs::write(data_dir.join("frontend/package.json"), "{}").unwrap();
+    let put_partial_with_root: PutWorkspaceGovernanceBindingsResponse = client
+        .put(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance/bindings",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&PutWorkspaceGovernanceBindingsRequest {
+            bindings: vec![WorkspaceGovernanceBindingInput {
+                profile_id: "gov-frontend-web".into(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
+                sort_order: 0,
+            }],
+            sync_if_online: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        put_partial_with_root.marker_warnings.len(),
+        1,
+        "{put_partial_with_root:?}"
+    );
+    assert_eq!(
+        put_partial_with_root.marker_warnings[0].rule_ids,
+        vec!["fe-syntax-and-tests"]
+    );
+    assert!(
+        put_partial_with_root.marker_warnings[0]
+            .message
+            .contains("1/2"),
+        "{put_partial_with_root:?}"
+    );
+    assert_eq!(
+        put_partial_with_root.marker_warnings[0]
+            .suggested_profile_id
+            .as_deref(),
+        Some("gov-node-web-project")
+    );
+
+    // 2b. Without root package.json, frontend/package.json must NOT suggest gov-node-web-project.
+    std::fs::remove_file(data_dir.join("package.json")).unwrap();
+    let put_partial_fe_pkg: PutWorkspaceGovernanceBindingsResponse = client
+        .put(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/governance/bindings",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&PutWorkspaceGovernanceBindingsRequest {
+            bindings: vec![WorkspaceGovernanceBindingInput {
+                profile_id: "gov-frontend-web".into(),
+                version_mode: GovernanceVersionMode::FollowLatest,
+                pinned_revision: None,
+                enabled: true,
+                disabled_guard_rule_ids: vec![],
+                extra_charter_rules: vec![],
+                guard_overrides: vec![],
+                extra_guard_rules: vec![],
+                sort_order: 0,
+            }],
+            sync_if_online: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        put_partial_fe_pkg.marker_warnings.len(),
+        1,
+        "{put_partial_fe_pkg:?}"
+    );
+    assert_eq!(
+        put_partial_fe_pkg.marker_warnings[0].rule_ids,
+        vec!["fe-syntax-and-tests"]
+    );
+    assert!(
+        put_partial_fe_pkg.marker_warnings[0]
+            .message
+            .contains("frontend/package.json"),
+        "{put_partial_fe_pkg:?}"
+    );
+    assert!(
+        put_partial_fe_pkg.marker_warnings[0]
+            .suggested_profile_id
+            .is_none(),
+        "must not suggest gov-node-web-project without root package.json: {:?}",
+        put_partial_fe_pkg.marker_warnings[0]
+    );
+
+    // 2c. Adding frontend/tests/run.mjs in $DATA clears marker_warnings on re-bind.
+    std::fs::create_dir_all(data_dir.join("frontend/tests")).unwrap();
     std::fs::write(data_dir.join("frontend/tests/run.mjs"), "console.log('ok')").unwrap();
     let put_clean: PutWorkspaceGovernanceBindingsResponse = client
         .put(format!(

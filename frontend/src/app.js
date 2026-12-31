@@ -55740,10 +55740,24 @@ function renderGkProposalModal() {
     const dry = m.dryRun || {};
     const diffPretty = JSON.stringify(p.diff_json || {}, null, 2);
     const evPretty = JSON.stringify(p.reason_evidence_json || {}, null, 2);
+    const unbindActionBannerHtml =
+      p.kind === 'GOV_WORKSPACE_GUARD_HYGIENE' &&
+      p.diff_json?.action === 'UNBIND_MISMATCHED_PROFILE'
+        ? (() => {
+            const oldPid = String(p.diff_json?.profile_id || '').trim();
+            const repPid = String(p.diff_json?.replace_with_profile_id || '').trim();
+            if (!oldPid) return '';
+            const actionText = repPid
+              ? `解绑失配规程 <code class="font-mono font-semibold">${esc(oldPid)}</code> → 改绑 <code class="font-mono font-semibold">${esc(repPid)}</code>（需人工确认后生效，支持一键回滚）`
+              : `解绑失配规程 <code class="font-mono font-semibold">${esc(oldPid)}</code>（需人工确认后生效，支持一键回滚）`;
+            return `<div class="p-2.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-900 text-[11px]">建议动作：${actionText}</div>`;
+          })()
+        : '';
     diffPane.innerHTML = `
       <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
         <div class="font-bold text-slate-800">结构化 Diff 与变更目标</div>
         <div class="text-[11px] text-slate-700 whitespace-pre-wrap">${esc(p.summary || '')}</div>
+        ${unbindActionBannerHtml}
         <div class="text-[10.5px] font-mono text-slate-500">目标：${esc(p.target_kind)} / ${esc(p.target_id)} · 基线 r${esc(p.base_revision || 0)}${p.applied_revision ? ` -> r${esc(p.applied_revision)}` : ''}</div>
         <pre class="p-2.5 rounded-lg border border-slate-200 bg-white font-mono text-[10.5px] overflow-x-auto max-h-64 whitespace-pre-wrap break-all">${esc(diffPretty)}</pre>
       </div>
@@ -55758,6 +55772,9 @@ function renderGkProposalModal() {
         ? p.affected_workspace_ids
         : [];
     const dryErrs = Array.isArray(dry.errors) ? dry.errors : [];
+    const dryWarnings = Array.isArray(dry.warnings)
+      ? dry.warnings.map(w => String(w || '').trim()).filter(Boolean)
+      : [];
     const needReplace = Boolean(dry.requires_replace_target);
     impactPane.innerHTML = `
       <div class="p-3.5 rounded-xl border border-slate-200 bg-white space-y-3">
@@ -55767,6 +55784,7 @@ function renderGkProposalModal() {
         ${dry.conflict ? '<div class="p-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-800 text-[11px] font-semibold">检测到基线版本冲突（409），请刷新后重试。</div>' : ''}
         ${dry.redaction_hits > 0 ? `<div class="p-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-800 text-[11px] font-semibold">脱敏扫描命中 ${esc(dry.redaction_hits)} 处敏感信息，已阻断生效。</div>` : ''}
         ${dryErrs.length ? `<div class="p-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 text-[11px] space-y-0.5">${dryErrs.map(e => `<div>• ${esc(e)}</div>`).join('')}</div>` : ''}
+        ${dryWarnings.length ? `<div class="p-2 rounded-lg border border-sky-200 bg-sky-50 text-sky-900 text-[11px] space-y-0.5">${dryWarnings.map(w => `<div>• ${esc(w)}</div>`).join('')}</div>` : ''}
         ${needReplace && p.status === 'PENDING' ? `<label class="block space-y-1 text-[11px]"><span class="font-semibold text-slate-700">目标列表已满，请指定被替换条目下标（replace_target_index）</span><input id="gk-modal-replace-idx" type="number" min="0" step="1" value="${esc(m.replaceTargetIndex)}" ${m.submitting ? 'disabled' : ''} class="w-32 px-2 py-1 rounded-lg border border-slate-300 font-mono" /></label>` : ''}
       </div>
       <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">

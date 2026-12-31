@@ -821,21 +821,35 @@ pub async fn dry_run_proposal(
                 let rule_id = rule_id.unwrap_or("");
                 let cur_gov = repo.get_workspace_governance(&proposal.target_id).await?;
                 if action == "UNBIND_MISMATCHED_PROFILE" {
-                    if let Some(rep_pid) = proposal
+                    let rep_pid_opt = proposal
                         .diff_json
                         .get("replace_with_profile_id")
                         .and_then(serde_json::Value::as_str)
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        && repo.get_governance_profile_detail(rep_pid).await?.is_none()
-                    {
-                        out.ok = false;
-                        out.errors.push(format!(
-                            "replacement governance profile '{rep_pid}' not found"
-                        ));
-                        return Ok(out);
+                        .filter(|s| !s.is_empty());
+                    if let Some(rep_pid) = rep_pid_opt {
+                        match repo.get_governance_profile_detail(rep_pid).await? {
+                            None => {
+                                out.ok = false;
+                                out.errors.push(format!(
+                                    "replacement governance profile '{rep_pid}' not found"
+                                ));
+                                return Ok(out);
+                            }
+                            Some(d) if !d.profile.enabled => {
+                                out.ok = false;
+                                out.errors.push(format!(
+                                    "replacement governance profile '{rep_pid}' is disabled"
+                                ));
+                                return Ok(out);
+                            }
+                            Some(_) => {}
+                        }
                     }
-                    if !cur_gov.bindings.iter().any(|b| b.profile_id == profile_id) {
+                    let has_old = cur_gov.bindings.iter().any(|b| b.profile_id == profile_id);
+                    let already_has_rep = rep_pid_opt
+                        .is_none_or(|rp| cur_gov.bindings.iter().any(|b| b.profile_id == rp));
+                    if !has_old && already_has_rep {
                         out.warnings.push(format!(
                             "工作区 '{}' 当前未绑定规程 '{profile_id}'，应用将保持幂等无变更",
                             proposal.target_id
@@ -1290,6 +1304,17 @@ async fn apply_workspace_binding_proposal_db(
                     .filter(|s| !s.is_empty())
                     && !inputs.iter().any(|b| b.profile_id == rep_pid)
                 {
+                    let Some(rep_detail) = repo.get_governance_profile_detail(rep_pid).await?
+                    else {
+                        return Err(TaskFlowError::Conflict(format!(
+                            "replacement governance profile '{rep_pid}' is missing or disabled"
+                        )));
+                    };
+                    if !rep_detail.profile.enabled {
+                        return Err(TaskFlowError::Conflict(format!(
+                            "replacement governance profile '{rep_pid}' is missing or disabled"
+                        )));
+                    }
                     let next_order = inputs
                         .iter()
                         .map(|b| b.sort_order)
@@ -2165,6 +2190,153 @@ async fn try_expire_stale_silo_proposal_locked(
     }
 }
 
+/// Serializes stale `PENDING` expiration for `UNBIND_MISMATCHED_PROFILE` proposals under
+/// `proposal_op_mutex()`. Never hold the mutex across Agent RPC calls or upserts.
+async fn try_expire_stale_unbind_mismatch_proposal_locked(
+    repo: &TaskFlowRepo,
+    ws_id: &str,
+    profile_id: &str,
+    fp: &str,
+) {
+    let _guard = proposal_op_mutex().lock().await;
+    let expire_reason = match repo.get_workspace_governance(ws_id).await {
+        Ok(ws_gov) => {
+            if !ws_gov
+                .bindings
+                .iter()
+                .any(|b| b.enabled && b.profile_id == profile_id)
+            {
+                Some("目标工作区已解绑或禁用该失配规程，清理陈旧提案")
+            } else {
+                None
+            }
+        }
+        Err(TaskFlowError::NotFound(_)) => Some("目标工作区已不存在，清理陈旧失配规程提案"),
+        Err(err) => {
+            tracing::warn!(
+                fingerprint = %fp,
+                workspace_id = %ws_id,
+                profile_id = %profile_id,
+                error = %err,
+                "skipping stale UNBIND_MISMATCHED_PROFILE expiration due to governance lookup error"
+            );
+            return;
+        }
+    };
+    if let Some(reason) = expire_reason
+        && let Err(err) = repo
+            .expire_stale_pending_proposal_by_fingerprint(fp, reason)
+            .await
+    {
+        tracing::warn!(
+            fingerprint = %fp,
+            error = %err,
+            "failed expiring stale UNBIND_MISMATCHED_PROFILE proposal"
+        );
+    }
+}
+
+/// Best-effort probe for a concrete replacement governance profile when `gov-frontend-web`
+/// mismatches a workspace's `$DATA` directory. Only suggests `gov-node-web-project` when root
+/// `package.json` is confirmed present in writable `$DATA`.
+async fn probe_workspace_replacement_profile_for_mismatch(
+    repo: &TaskFlowRepo,
+    transport: Option<&AgentTransport>,
+    ws_id: &str,
+    mismatched_profile_id: &str,
+    enabled_profiles: &[GovernanceProfile],
+    ws_gov: &taskflow_proto::WorkspaceGovernanceResponse,
+) -> Option<(String, String)> {
+    if mismatched_profile_id != "gov-frontend-web" {
+        return None;
+    }
+    let rep_prof = enabled_profiles
+        .iter()
+        .find(|p| p.profile_id == "gov-node-web-project")?;
+    if ws_gov
+        .bindings
+        .iter()
+        .any(|b| b.enabled && b.profile_id == "gov-node-web-project")
+    {
+        return None;
+    }
+    let tr = transport?;
+    let ws = repo.get_workspace(ws_id).await.ok()?;
+    let pds = ws.process_data_store.as_ref().filter(|p| p.enabled)?;
+    let is_multi = pds.is_multi_repo();
+    if !is_multi && pds.sync_policy == taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull {
+        return None;
+    }
+    let node_id = ws.assigned_node_id.as_deref()?;
+    let nv = repo.get_node(node_id).await.ok()?;
+    let ep = nv.node.endpoint.trim();
+    if ep.is_empty()
+        || taskflow_proto::is_sim_endpoint(ep)
+        || nv.node.admin_status != taskflow_proto::NodeAdminStatus::Online
+        || nv.node.health_status != taskflow_proto::NodeHealthStatus::Healthy
+        || !tr.is_tunnel_connected(node_id).await
+    {
+        return None;
+    }
+    let mut probe_paths = BTreeSet::new();
+    if is_multi {
+        for r in pds.effective_repos() {
+            if r.enabled && r.sync_policy != taskflow_proto::DataRepoSyncPolicy::ReadOnlyPull {
+                let mount = r
+                    .effective_mount_path()
+                    .replace('\\', "/")
+                    .trim_matches('/')
+                    .to_string();
+                if !mount.is_empty() && probe_paths.len() < 64 {
+                    probe_paths.insert(format!("{mount}/package.json"));
+                }
+            }
+        }
+    } else {
+        probe_paths.insert("package.json".to_string());
+    }
+    if probe_paths.is_empty() {
+        return None;
+    }
+    let req = taskflow_proto::AgentVerifyPathsRequest {
+        work_dir: Some(ws.work_dir.clone()),
+        items: probe_paths
+            .into_iter()
+            .map(|path| taskflow_proto::AgentVerifyPathItem {
+                path,
+                kind: taskflow_proto::AgentVerifyPathKind::FileOrDir,
+            })
+            .collect(),
+        scope_filter: Some("data".to_string()),
+    };
+    let rpc_path = format!(
+        "/agent/v1/workspaces/{}/files/verify-paths",
+        ws.workspace_id
+    );
+    let resp = tr
+        .post_json(
+            node_id,
+            &rpc_path,
+            &req,
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let parsed: taskflow_proto::AgentVerifyPathsResponse = resp.json().await.ok()?;
+    if parsed
+        .results
+        .into_iter()
+        .any(|r| r.exists && r.scope.as_deref() == Some("data"))
+    {
+        Some(("gov-node-web-project".to_string(), rep_prof.name.clone()))
+    } else {
+        None
+    }
+}
+
 fn infer_default_file_globs_for_guard_rule(command: &str, markers: &[String]) -> Vec<String> {
     let cmd_low = command.to_ascii_lowercase();
     let has_marker = |name: &str| markers.iter().any(|m| m.eq_ignore_ascii_case(name));
@@ -2856,42 +3028,86 @@ async fn emit_proposals_from_self_inspection_findings_inner(
                                         continue;
                                     }
                                 };
+                                let fp =
+                                    format!("si_ws_unbind_mismatch:{ws_id}:{}", prof.profile_id);
                                 if !ws_gov
                                     .bindings
                                     .iter()
                                     .any(|b| b.enabled && b.profile_id == prof.profile_id)
                                 {
+                                    try_expire_stale_unbind_mismatch_proposal_locked(
+                                        repo,
+                                        ws_id,
+                                        &prof.profile_id,
+                                        &fp,
+                                    )
+                                    .await;
                                     continue;
                                 }
-                                let hint = if prof.profile_id == "gov-frontend-web" {
-                                    "（若为 package.json 工程建议改绑 gov-node-web-project）"
+                                let replacement = probe_workspace_replacement_profile_for_mismatch(
+                                    repo,
+                                    transport,
+                                    ws_id,
+                                    &prof.profile_id,
+                                    &enabled_profiles,
+                                    &ws_gov,
+                                )
+                                .await;
+                                let already_has_node_web = ws_gov
+                                    .bindings
+                                    .iter()
+                                    .any(|b| b.enabled && b.profile_id == "gov-node-web-project");
+                                let (title, summary, replace_with_profile_id) = if let Some((
+                                    ref rep_id,
+                                    ref rep_name,
+                                )) = replacement
+                                {
+                                    (
+                                        format!(
+                                            "建议将工作区 {ws_id} 失配内置规程 '{}' 改绑为 '{rep_name}'",
+                                            prof.name
+                                        ),
+                                        format!(
+                                            "内置规程 '{}'（{}）在工作区 {ws_id} 持续因 repo_marker_files 不匹配被跳过，且在数据仓检测到 package.json，建议人工确认后解绑并改绑 '{rep_name}'（{rep_id}）。",
+                                            prof.name, prof.profile_id
+                                        ),
+                                        serde_json::json!(rep_id),
+                                    )
                                 } else {
-                                    ""
+                                    let hint = if prof.profile_id == "gov-frontend-web"
+                                        && !already_has_node_web
+                                    {
+                                        "（若为 package.json 工程建议改绑 gov-node-web-project）"
+                                    } else {
+                                        ""
+                                    };
+                                    (
+                                        format!(
+                                            "建议解绑工作区 {ws_id} 失配内置规程 '{}'",
+                                            prof.name
+                                        ),
+                                        format!(
+                                            "内置规程 '{}'（{}）在工作区 {ws_id} 持续因 repo_marker_files 不匹配被跳过，建议人工确认后解绑{hint}。",
+                                            prof.name, prof.profile_id
+                                        ),
+                                        serde_json::Value::Null,
+                                    )
                                 };
                                 let unbind_inp = UpsertPendingProposalInput {
-                                    fingerprint: format!(
-                                        "si_ws_unbind_mismatch:{ws_id}:{}",
-                                        prof.profile_id
-                                    ),
+                                    fingerprint: fp,
                                     kind: GovernanceKnowledgeProposalKind::GovWorkspaceGuardHygiene,
                                     autonomy_level:
                                         taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
                                     target_kind: ProposalTargetKind::WorkspaceBinding,
                                     target_id: ws_id.clone(),
-                                    title: format!(
-                                        "建议解绑工作区 {ws_id} 失配内置规程 '{}'",
-                                        prof.name
-                                    ),
-                                    summary: format!(
-                                        "内置规程 '{}'（{}）在工作区 {ws_id} 持续因 repo_marker_files 不匹配被跳过，建议人工确认后解绑{hint}。",
-                                        prof.name, prof.profile_id
-                                    ),
+                                    title,
+                                    summary,
                                     diff_json: serde_json::json!({
                                         "action": "UNBIND_MISMATCHED_PROFILE",
                                         "profile_id": prof.profile_id,
                                         "rule_id": rule_id,
                                         "mismatched_rule_ids": mismatched_rules,
-                                        "replace_with_profile_id": serde_json::Value::Null,
+                                        "replace_with_profile_id": replace_with_profile_id,
                                     }),
                                     affected_workspace_ids: vec![ws_id.clone()],
                                     budget_impact_json: serde_json::json!({}),
@@ -5677,6 +5893,302 @@ mod tests {
                 .bindings
                 .iter()
                 .any(|b| b.profile_id == "gov-frontend-web")
+        );
+    }
+
+    #[tokio::test]
+    async fn drf_b69cd4_replace_validation_and_stale_unbind_expiration() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let tr = AgentTransport::disconnected(String::new());
+        repo.create_workspace(
+            CreateWorkspaceRequest {
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                workspace_id: Some("WS-FE-REP".into()),
+                name: "WS-FE-REP".into(),
+                owner_group: "default".into(),
+                common_goal: "g".into(),
+                retention_policy: Default::default(),
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "master".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: taskflow_proto::TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: Some("WS-FE-REP".into()),
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                governance_bindings: vec![],
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let bind = |pids: &[&str]| {
+            pids.iter()
+                .enumerate()
+                .map(|(i, pid)| WorkspaceGovernanceBindingInput {
+                    profile_id: (*pid).to_string(),
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    pinned_revision: None,
+                    enabled: true,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    guard_overrides: vec![],
+                    extra_guard_rules: vec![],
+                    sort_order: i as i32,
+                })
+                .collect::<Vec<_>>()
+        };
+        repo.put_workspace_governance_bindings(
+            "WS-FE-REP",
+            &bind(&["gov-core-engineering", "gov-frontend-web"]),
+        )
+        .await
+        .unwrap();
+
+        // 1. Atomic unbind gov-frontend-web + replace with gov-node-web-project, then rollback.
+        let (rep_prop, _) = repo
+            .upsert_pending_governance_knowledge_proposal(&UpsertPendingProposalInput {
+                fingerprint: "si_ws_unbind_mismatch:WS-FE-REP:gov-frontend-web".into(),
+                kind: GovernanceKnowledgeProposalKind::GovWorkspaceGuardHygiene,
+                autonomy_level: taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
+                target_kind: ProposalTargetKind::WorkspaceBinding,
+                target_id: "WS-FE-REP".into(),
+                title: "replace fe with node".into(),
+                summary: "replace".into(),
+                diff_json: serde_json::json!({
+                    "action": "UNBIND_MISMATCHED_PROFILE",
+                    "profile_id": "gov-frontend-web",
+                    "replace_with_profile_id": "gov-node-web-project",
+                }),
+                affected_workspace_ids: vec!["WS-FE-REP".into()],
+                budget_impact_json: serde_json::json!({}),
+                reason_evidence_json: serde_json::json!({ "source": "SELF_INSPECTION" }),
+                base_revision: 0,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let dry_ok = dry_run_proposal(&repo, None, &rep_prop, None)
+            .await
+            .unwrap();
+        assert!(dry_ok.ok, "{dry_ok:?}");
+        assert!(dry_ok.warnings.is_empty(), "{dry_ok:?}");
+
+        let applied = apply_proposal(&repo, None, &tr, &rep_prop.proposal_id, None)
+            .await
+            .unwrap();
+        assert_eq!(applied.status, ProposalStatus::ApprovedApplied);
+        let ids_after: Vec<_> = repo
+            .get_workspace_governance("WS-FE-REP")
+            .await
+            .unwrap()
+            .bindings
+            .into_iter()
+            .map(|b| b.profile_id)
+            .collect();
+        assert!(ids_after.contains(&"gov-core-engineering".to_string()));
+        assert!(ids_after.contains(&"gov-node-web-project".to_string()));
+        assert!(!ids_after.contains(&"gov-frontend-web".to_string()));
+
+        let rb = rollback_proposal(&repo, None, &tr, &rep_prop.proposal_id)
+            .await
+            .unwrap();
+        assert_eq!(rb.status, ProposalStatus::RolledBack);
+        let ids_rb: Vec<_> = repo
+            .get_workspace_governance("WS-FE-REP")
+            .await
+            .unwrap()
+            .bindings
+            .into_iter()
+            .map(|b| b.profile_id)
+            .collect();
+        assert!(ids_rb.contains(&"gov-frontend-web".to_string()));
+        assert!(!ids_rb.contains(&"gov-node-web-project".to_string()));
+
+        // 2. Disabled replacement profile fails both dry-run and apply (fail-closed).
+        let node_prof = repo
+            .get_governance_profile_detail("gov-node-web-project")
+            .await
+            .unwrap()
+            .unwrap()
+            .profile;
+        repo.update_governance_profile(
+            "gov-node-web-project",
+            UpdateGovernanceProfileRequest {
+                name: node_prof.name,
+                category: node_prof.category,
+                owner_group: node_prof.owner_group,
+                tags: node_prof.tags,
+                description: node_prof.description,
+                enabled: false,
+                spec: node_prof.spec,
+                change_note: "disable for test".into(),
+                auto_sync: false,
+                auto_attach_rules: node_prof.auto_attach_rules,
+                clear_auto_attach_rules: false,
+            },
+        )
+        .await
+        .unwrap();
+        let (dis_prop, _) = repo
+            .upsert_pending_governance_knowledge_proposal(&UpsertPendingProposalInput {
+                fingerprint: "si_ws_unbind_mismatch:WS-FE-REP:gov-frontend-web:dis".into(),
+                kind: GovernanceKnowledgeProposalKind::GovWorkspaceGuardHygiene,
+                autonomy_level: taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
+                target_kind: ProposalTargetKind::WorkspaceBinding,
+                target_id: "WS-FE-REP".into(),
+                title: "replace fe with disabled node".into(),
+                summary: "replace disabled".into(),
+                diff_json: serde_json::json!({
+                    "action": "UNBIND_MISMATCHED_PROFILE",
+                    "profile_id": "gov-frontend-web",
+                    "replace_with_profile_id": "gov-node-web-project",
+                }),
+                affected_workspace_ids: vec!["WS-FE-REP".into()],
+                budget_impact_json: serde_json::json!({}),
+                reason_evidence_json: serde_json::json!({ "source": "SELF_INSPECTION" }),
+                base_revision: 0,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let dry_dis = dry_run_proposal(&repo, None, &dis_prop, None)
+            .await
+            .unwrap();
+        assert!(!dry_dis.ok);
+        assert!(
+            dry_dis.errors.iter().any(|e| e.contains("is disabled")),
+            "{dry_dis:?}"
+        );
+        let apply_err = apply_proposal(&repo, None, &tr, &dis_prop.proposal_id, None)
+            .await
+            .expect_err("disabled replacement must fail apply");
+        assert!(
+            matches!(apply_err, TaskFlowError::InvalidRequest(ref m) if m.contains("is disabled")),
+            "{apply_err:?}"
+        );
+
+        // 3. Partial state (old already unbound, replacement still missing) must NOT warn no-op.
+        repo.put_workspace_governance_bindings("WS-FE-REP", &bind(&["gov-core-engineering"]))
+            .await
+            .unwrap();
+        let p_node = repo
+            .get_governance_profile_detail("gov-node-web-project")
+            .await
+            .unwrap()
+            .unwrap()
+            .profile;
+        repo.update_governance_profile(
+            "gov-node-web-project",
+            UpdateGovernanceProfileRequest {
+                name: p_node.name,
+                category: p_node.category,
+                owner_group: p_node.owner_group,
+                tags: p_node.tags,
+                description: p_node.description,
+                enabled: true,
+                spec: p_node.spec,
+                change_note: "re-enable for test".into(),
+                auto_sync: false,
+                auto_attach_rules: p_node.auto_attach_rules,
+                clear_auto_attach_rules: false,
+            },
+        )
+        .await
+        .unwrap();
+        let dry_partial = dry_run_proposal(&repo, None, &dis_prop, None)
+            .await
+            .unwrap();
+        assert!(dry_partial.ok, "{dry_partial:?}");
+        assert!(
+            dry_partial.warnings.is_empty(),
+            "missing replacement must not emit no-op warning: {dry_partial:?}"
+        );
+
+        // 4. Stale PENDING unbind proposal auto-expires once workspace manually unbinds gov-frontend-web.
+        let (stale_prop, _) = repo
+            .upsert_pending_governance_knowledge_proposal(&UpsertPendingProposalInput {
+                fingerprint: "si_ws_unbind_mismatch:WS-FE-REP:gov-frontend-web".into(),
+                kind: GovernanceKnowledgeProposalKind::GovWorkspaceGuardHygiene,
+                autonomy_level: taskflow_proto::AutonomyLevel::L2HumanApprovalRequired,
+                target_kind: ProposalTargetKind::WorkspaceBinding,
+                target_id: "WS-FE-REP".into(),
+                title: "stale unbind".into(),
+                summary: "stale".into(),
+                diff_json: serde_json::json!({
+                    "action": "UNBIND_MISMATCHED_PROFILE",
+                    "profile_id": "gov-frontend-web",
+                    "replace_with_profile_id": serde_json::Value::Null,
+                }),
+                affected_workspace_ids: vec!["WS-FE-REP".into()],
+                budget_impact_json: serde_json::json!({}),
+                reason_evidence_json: serde_json::json!({ "source": "SELF_INSPECTION" }),
+                base_revision: 0,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let finding = SelfInspectionFinding {
+            finding_fingerprint: "fp-fe-stale".into(),
+            dimension: taskflow_proto::SelfInspectionDimension::Governance,
+            code: "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED".into(),
+            severity: taskflow_proto::SelfInspectionSeverity::P1,
+            title: "fe-csp-inline-scan skipped".into(),
+            summary: "marker mismatch".into(),
+            affected_workspace_ids: vec!["WS-FE-REP".into()],
+            occurrences: 4,
+            recommended_action: Some("OPEN_GOVERNANCE_PROFILES".into()),
+            evidence: serde_json::json!({
+                "rule_id": "fe-csp-inline-scan",
+                "workspace_skip_stats": {
+                    "WS-FE-REP": {
+                        "basis": "marker_mismatch",
+                        "marker_mismatch_count": 4
+                    }
+                }
+            }),
+            status: taskflow_proto::SelfInspectionFindingStatus::Open,
+            snoozed_until: None,
+            note: None,
+            reopened_from_draft_id: None,
+            classification: None,
+            confidence: None,
+            evidence_refs: vec![],
+            linked_draft_id: None,
+            linked_todo_id: None,
+            occurrence_count: 4,
+        };
+        emit_proposals_from_self_inspection_findings_inner(
+            &repo,
+            None,
+            None,
+            Some(&tr),
+            &["WS-FE-REP".into()],
+            &[finding],
+        )
+        .await;
+        let stale_after = repo
+            .get_governance_knowledge_proposal(&stale_prop.proposal_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stale_after.status, ProposalStatus::Rejected);
+        assert_eq!(
+            stale_after.reason_evidence_json["auto_expired_stale"],
+            serde_json::json!(true)
         );
     }
 
