@@ -50726,9 +50726,12 @@ for line in sys.stdin:
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let script_path = tmp_root.path().join("mock_si_acp.py");
         let script = r#"import json, os, sys, time
+for stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        stream.reconfigure(encoding="utf-8", errors="replace")
 mode = os.environ.get("MOCK_SI_MODE", "empty_end_turn")
 def send(obj):
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.write(json.dumps(obj, ensure_ascii=True) + "\n")
     sys.stdout.flush()
 for raw in sys.stdin:
     raw = raw.strip()
@@ -50776,7 +50779,11 @@ for raw in sys.stdin:
                     name: Some("Mock SI".into()),
                     command: py_bin,
                     args: vec!["-u".into(), script_path.to_string_lossy().to_string()],
-                    env: BTreeMap::from([("MOCK_SI_MODE".into(), mode)]),
+                    env: BTreeMap::from([
+                        ("MOCK_SI_MODE".into(), mode),
+                        ("PYTHONUTF8".into(), "1".into()),
+                        ("PYTHONIOENCODING".into(), "utf-8".into()),
+                    ]),
                     default_permission_mode: AcpPermissionMode::ReadOnly,
                     default_model: None,
                     default_thought_level: None,
