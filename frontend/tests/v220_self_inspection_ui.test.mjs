@@ -1882,4 +1882,157 @@ test('v2.20 deferred quiet-window banner, pending badge title, and immediate def
     ),
     `expected deferred toast, got ${JSON.stringify(toasts)}`
   );
+
+  // 4. [F-02a] stage2_idle_ready === true never leaks "空闲就绪" into defer reason, toasts, or banner.
+  const readyNoWarnRun = {
+    run_id: 'SIR-READY-NOWARN',
+    trigger_kind: 'MANUAL',
+    status: 'PARTIAL_STAGE1_ONLY',
+    stage1_health_score: 84,
+    stage2_status: 'DEFERRED_BUSY',
+    stage2_summary: null,
+    active_turns_count: 2,
+    duration_ms: 210,
+    warnings: [],
+    findings: [],
+    auto_actions: [],
+  };
+  const summaryReady = {
+    is_running: false,
+    health_score: 84,
+    stage2_mode: 'READONLY_ACP_ON_SELF_WS',
+    pending_stage2_run_id: 'SIR-READY-NOWARN',
+    stage2_idle_ready: true,
+    stage2_idle_reason: '节点 N-1 空闲就绪',
+    latest_run: readyNoWarnRun,
+  };
+  assert.equal(sandbox.extractSiDeferReason(readyNoWarnRun, summaryReady), '');
+  assert.ok(!sandbox.formatSiDeferredToast(readyNoWarnRun, summaryReady).includes('空闲就绪'));
+  const termReady = sandbox.formatSiTerminalToast(summaryReady);
+  assert.ok(!termReady.msg.includes('空闲就绪'));
+  sandbox.state.selfInspectionSummary = summaryReady;
+  sandbox.state.selfInspection.selectedRun = readyNoWarnRun;
+  sandbox.renderSelfInspectionModal();
+  assert.ok(!bodyEl.innerHTML.includes('空闲就绪'));
+  assert.ok(bodyEl.innerHTML.includes('Stage 2 深度诊断因目标工作区繁忙或未就绪已顺延等待空闲窗口'));
+
+  // 5. [F-02b] Agent HTTP 409, RPC error, and unbound-node defer warnings extract even when stage2_idle_ready === true.
+  for (const warnLine of [
+    'Stage 2b Agent 启动返回 HTTP 409: agent busy',
+    'Stage 2b Agent 启动 RPC 失败: tunnel closed',
+    "工作区 'WS-1' 未绑定计算节点，跳过 Stage 2b。",
+  ]) {
+    const warnRun = { ...readyNoWarnRun, run_id: 'SIR-WARN', warnings: [warnLine] };
+    assert.equal(sandbox.extractSiDeferReason(warnRun, summaryReady), warnLine);
+    assert.ok(sandbox.formatSiDeferredToast(warnRun, summaryReady).includes(warnLine));
+    sandbox.state.selfInspection.selectedRun = warnRun;
+    sandbox.renderSelfInspectionModal();
+    assert.ok(bodyEl.innerHTML.includes(warnLine));
+  }
+
+  // 6. [F-03a] Modal-open race: fast poll breaks at RUNNING_STAGE2, then refreshSelfInspectionModalData loads 409 DEFERRED_BUSY.
+  const race409Run = {
+    ...readyNoWarnRun,
+    run_id: 'SIR-RACE-409',
+    warnings: ['Stage 2b Agent 启动返回 HTTP 409: sidecar busy'],
+  };
+  let raceRunFetch = 0;
+  sandbox.api.triggerSelfInspectionRun = async () => ({
+    run_id: 'SIR-RACE-409',
+    status: 'RUNNING_STAGE1',
+  });
+  sandbox.api.getSelfInspectionRun = async () => {
+    raceRunFetch++;
+    if (raceRunFetch === 1) {
+      return { run_id: 'SIR-RACE-409', status: 'RUNNING_STAGE2' };
+    }
+    return race409Run;
+  };
+  sandbox.api.getSelfInspectionSummary = async () => ({
+    ...summaryReady,
+    pending_stage2_run_id: 'SIR-RACE-409',
+    latest_run: race409Run,
+  });
+  sandbox.api.listSelfInspectionRuns = async () => ({ runs: [race409Run] });
+  toasts.length = 0;
+  sandbox.state.selfInspection.open = true;
+  await sandbox.handleSelfInspectionTriggerNow(true);
+  assert.ok(
+    toasts.some(
+      t =>
+        !t.isErr &&
+        t.msg.includes('SIR-RACE-409') &&
+        t.msg.includes('Stage 2b Agent 启动返回 HTTP 409: sidecar busy')
+    ),
+    `expected Agent 409 deferred toast after RUNNING_STAGE2 break, got ${JSON.stringify(toasts)}`
+  );
+
+  // 7. [F-03b] Overview-card race (modal closed, selectedRun === null): falls back to latestSummary.latest_run for DEFERRED_BUSY & FAILED.
+  const overviewDeferredRun = {
+    run_id: 'SIR-OV-DEF',
+    trigger_kind: 'MANUAL',
+    status: 'PARTIAL_STAGE1_ONLY',
+    stage1_health_score: 82,
+    stage2_status: 'DEFERRED_BUSY',
+  };
+  sandbox.state.selfInspection.open = false;
+  sandbox.state.selfInspection.selectedRun = null;
+  sandbox.api.triggerSelfInspectionRun = async () => ({
+    run_id: 'SIR-OV-DEF',
+    status: 'RUNNING_STAGE1',
+  });
+  sandbox.api.getSelfInspectionRun = async () => ({
+    run_id: 'SIR-OV-DEF',
+    status: 'RUNNING_STAGE2',
+  });
+  sandbox.api.getSelfInspectionSummary = async () => ({
+    is_running: false,
+    health_score: 82,
+    pending_stage2_run_id: 'SIR-OV-DEF',
+    stage2_idle_ready: false,
+    stage2_idle_reason: '节点 N-1 忙碌',
+    latest_run: overviewDeferredRun,
+  });
+  toasts.length = 0;
+  await sandbox.handleSelfInspectionTriggerNow(false);
+  assert.ok(
+    toasts.some(
+      t =>
+        !t.isErr &&
+        t.msg.includes('SIR-OV-DEF') &&
+        t.msg.includes('Stage 2 已顺延等待空闲窗口') &&
+        t.msg.includes('节点 N-1 忙碌')
+    ),
+    `expected overview fallback deferred toast, got ${JSON.stringify(toasts)}`
+  );
+
+  const overviewFailedRun = {
+    run_id: 'SIR-OV-FAIL',
+    trigger_kind: 'MANUAL',
+    status: 'FAILED',
+    stage1_health_score: 80,
+    stage2_status: 'FAILED',
+  };
+  sandbox.api.triggerSelfInspectionRun = async () => ({
+    run_id: 'SIR-OV-FAIL',
+    status: 'RUNNING_STAGE1',
+  });
+  sandbox.api.getSelfInspectionRun = async () => ({
+    run_id: 'SIR-OV-FAIL',
+    status: 'RUNNING_STAGE2',
+  });
+  sandbox.api.getSelfInspectionSummary = async () => ({
+    is_running: false,
+    health_score: 80,
+    pending_stage2_run_id: null,
+    stage2_idle_ready: true,
+    stage2_idle_reason: '节点 N-1 空闲就绪',
+    latest_run: overviewFailedRun,
+  });
+  toasts.length = 0;
+  await sandbox.handleSelfInspectionTriggerNow(false);
+  assert.ok(
+    toasts.some(t => t.isErr && t.msg.includes('SIR-OV-FAIL') && t.msg.includes('执行失败')),
+    `expected overview fallback FAILED toast, got ${JSON.stringify(toasts)}`
+  );
 });

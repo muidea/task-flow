@@ -51674,7 +51674,11 @@ function formatSiTerminalToast(summary) {
   }
   if (latest.status === 'PARTIAL_STAGE1_ONLY') {
     if (latest.stage2_status === 'DEFERRED_BUSY') {
-      const reason = String(summary?.stage2_idle_reason || '').trim();
+      const reason =
+        extractSiDeferReason(latest, summary) ||
+        (summary?.stage2_idle_ready === false
+          ? String(summary?.stage2_idle_reason || '').trim()
+          : '');
       return {
         msg: `平台自检 ${id} Stage 1 已完成（${score}），Stage 2 已顺延等待空闲窗口${reason ? `（${reason}）` : ''}`,
         isErr: false,
@@ -51700,15 +51704,27 @@ function formatSiTerminalToast(summary) {
 function extractSiDeferReason(run, summary) {
   const warnings = Array.isArray(run?.warnings) ? run.warnings : [];
   const marker = 'Stage 2b 延后等待空闲窗口：';
-  for (const raw of warnings) {
-    const line = String(raw || '');
+  for (let i = warnings.length - 1; i >= 0; i--) {
+    const line = String(warnings[i] || '');
     const idx = line.indexOf(marker);
     if (idx >= 0) {
       const stripped = line.slice(idx + marker.length).trim();
       if (stripped) return stripped;
     }
   }
+  for (let i = warnings.length - 1; i >= 0; i--) {
+    const trimmed = String(warnings[i] || '').trim();
+    if (
+      trimmed &&
+      (trimmed.startsWith('Stage 2b Agent 启动返回 HTTP ') ||
+        trimmed.startsWith('Stage 2b Agent 启动 RPC 失败:') ||
+        trimmed.includes('未绑定计算节点'))
+    ) {
+      return trimmed;
+    }
+  }
   if (
+    summary?.stage2_idle_ready === false &&
     summary?.pending_stage2_run_id &&
     run?.run_id &&
     summary.pending_stage2_run_id === run.run_id &&
@@ -51725,8 +51741,9 @@ function formatSiDeferredToast(run, summary) {
     run?.stage1_health_score !== undefined && run?.stage1_health_score !== null
       ? `（健康分 ${run.stage1_health_score}）`
       : '';
-  const reason =
-    extractSiDeferReason(run, summary) || String(summary?.stage2_idle_reason || '').trim();
+  const fallbackReason =
+    summary?.stage2_idle_ready === false ? String(summary?.stage2_idle_reason || '').trim() : '';
+  const reason = extractSiDeferReason(run, summary) || fallbackReason;
   return `平台自检 ${id} Stage 1 已完成${scorePart}，Stage 2 已顺延等待空闲窗口${reason ? `（${reason}）` : ''}`;
 }
 
@@ -52895,15 +52912,25 @@ async function handleSelfInspectionTriggerNow(fromModal = false) {
     const latestSummary = state.selfInspectionSummary;
     if (latestSummary?.is_running) {
       syncSelfInspectionLivePollingFromSummary(latestSummary, true);
-    } else if (polledRun) {
-      if (
-        polledRun.status === 'PARTIAL_STAGE1_ONLY' &&
-        polledRun.stage2_status === 'DEFERRED_BUSY'
-      ) {
-        toast(formatSiDeferredToast(polledRun, latestSummary));
-      } else if (polledRun.status === 'FAILED') {
-        const failToast = formatSiTerminalToast({ latest_run: polledRun });
-        toast(typeof failToast === 'string' ? failToast : failToast.msg, true);
+    } else {
+      const isNonTerminalPolled =
+        !polledRun || ['RUNNING_STAGE1', 'RUNNING_STAGE2'].includes(polledRun.status);
+      const effectiveRun =
+        state.selfInspection.selectedRun?.run_id === newRunId
+          ? state.selfInspection.selectedRun
+          : latestSummary?.latest_run?.run_id === newRunId && isNonTerminalPolled
+            ? latestSummary.latest_run
+            : polledRun;
+      if (effectiveRun) {
+        if (
+          effectiveRun.status === 'PARTIAL_STAGE1_ONLY' &&
+          effectiveRun.stage2_status === 'DEFERRED_BUSY'
+        ) {
+          toast(formatSiDeferredToast(effectiveRun, latestSummary));
+        } else if (effectiveRun.status === 'FAILED') {
+          const failToast = formatSiTerminalToast({ latest_run: effectiveRun });
+          toast(typeof failToast === 'string' ? failToast : failToast.msg, true);
+        }
       }
     }
   } catch (err) {

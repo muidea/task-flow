@@ -8058,7 +8058,6 @@ mod tests {
             "/agent/v1/workspaces/WS-1/tmp/stats",
             "/agent/v1/workspaces/WS-1/tmp/clean",
             "/agent/v1/workspaces/WS-1/git/compact",
-            "/agent/v1/upgrade",
             "/agent/v1/upgrade/stage",
             "/agent/v1/workspaces/WS-1/resources/sync",
             "/agent/v1/workspaces/WS-1/shared-context/sync",
@@ -8098,6 +8097,7 @@ mod tests {
             ("/agent/v1/workspaces/activate", "workspaces/activate"),
             ("/agent/v1/workspaces/prefetch", "workspaces/prefetch"),
             ("/agent/v1/triage/run", "triage/run"),
+            ("/agent/v1/upgrade", "upgrade"),
         ] {
             assert_eq!(
                 classify_business_dispatch_path(&reqwest::Method::POST, biz_path),

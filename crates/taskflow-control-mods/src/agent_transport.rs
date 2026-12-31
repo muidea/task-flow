@@ -214,6 +214,7 @@ pub(crate) fn classify_business_dispatch_path(
         "/agent/v1/workspaces/activate" => return Some("workspaces/activate"),
         "/agent/v1/workspaces/prefetch" => return Some("workspaces/prefetch"),
         "/agent/v1/triage/run" => return Some("triage/run"),
+        "/agent/v1/upgrade" => return Some("upgrade"),
         _ => {}
     }
     if clean.starts_with("/agent/v1/workspaces/") {
