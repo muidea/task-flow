@@ -26583,6 +26583,38 @@ const SELF_INSPECTION_AUDIT_GC_SECS: u64 = 1800;
 const MAX_SELF_INSPECTION_AUDIT_OUTPUT_BYTES: usize = 128 * 1024;
 const MAX_SELF_INSPECTION_AUDIT_STEPS: usize = 8;
 
+fn truncate_utf8_suffix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+fn append_bounded_tail_utf8(buf: &mut String, chunk: &str, max_bytes: usize) {
+    if max_bytes == 0 {
+        buf.clear();
+        return;
+    }
+    if chunk.len() >= max_bytes {
+        let tail = truncate_utf8_suffix(chunk, max_bytes);
+        buf.clear();
+        buf.push_str(tail);
+        return;
+    }
+    buf.push_str(chunk);
+    if buf.len() > max_bytes {
+        let mut drop_idx = buf.len() - max_bytes;
+        while drop_idx < buf.len() && !buf.is_char_boundary(drop_idx) {
+            drop_idx += 1;
+        }
+        buf.drain(..drop_idx);
+    }
+}
+
 struct AgentSelfInspectionAuditRecord {
     workspace_id: String,
     status: taskflow_proto::SelfInspectionAuditJobStatus,
@@ -27123,7 +27155,7 @@ async fn run_self_inspection_audit_sidecar(
             let (end_head, end_dirty) = capture_git_head_and_dirty(&git_target).await;
             let redacted_out = raw_out.map(|s| {
                 let r = redactor.redact_str(&s);
-                truncate_utf8_prefix(&r, MAX_SELF_INSPECTION_AUDIT_OUTPUT_BYTES).to_string()
+                truncate_utf8_suffix(&r, MAX_SELF_INSPECTION_AUDIT_OUTPUT_BYTES).to_string()
             });
             let redacted_err = err_msg.map(|s| redactor.redact_str(&s));
             let mut guard = audits.lock().await;
@@ -27398,9 +27430,11 @@ async fn run_self_inspection_audit_sidecar(
                 match ev.kind {
                     SessionUpdateKind::AgentMessageChunk => {
                         if let Some(txt) = extract_acp_update_text(&ev.payload) {
-                            if chunks.len() < MAX_SELF_INSPECTION_AUDIT_OUTPUT_BYTES {
-                                chunks.push_str(&txt);
-                            }
+                            append_bounded_tail_utf8(
+                                &mut chunks,
+                                &txt,
+                                MAX_SELF_INSPECTION_AUDIT_OUTPUT_BYTES,
+                            );
                             if !marked_synthesizing && !txt.trim().is_empty() {
                                 let mut guard = audits_col.lock().await;
                                 if let Some(rec) = guard.get_mut(&job_col)
@@ -27455,26 +27489,37 @@ async fn run_self_inspection_audit_sidecar(
             None => String::new(),
         };
         cur_client.session_close_if_supported(&acp_sid).await;
-        let fallback = prompt_res?;
-        let final_text = if chunks.trim().is_empty() {
-            fallback
-        } else {
-            chunks
-        };
-        if final_text.trim().is_empty() {
-            let tc = tool_calls_counter.load(std::sync::atomic::Ordering::Relaxed);
-            let elapsed_ms = audit_started.elapsed().as_millis();
+        let stop_reason = prompt_res?;
+        let tc = tool_calls_counter.load(std::sync::atomic::Ordering::Relaxed);
+        let elapsed_ms = audit_started.elapsed().as_millis();
+        let stderr_tail = cur_client.redacted_stderr_tail();
+        if chunks.trim().is_empty() {
             tracing::warn!(
                 job_id = %job_id,
+                stop_reason = %stop_reason,
                 tool_calls = tc,
                 elapsed_ms = %elapsed_ms,
+                stderr = %stderr_tail,
                 "self-inspection read-only ACP returned empty output"
             );
             return Err(TaskFlowError::Internal(format!(
-                "ACP returned empty output (tool_calls={tc}, elapsed_ms={elapsed_ms})"
+                "ACP returned empty output (stop_reason={stop_reason}, tool_calls={tc}, elapsed_ms={elapsed_ms}{stderr_tail})"
             )));
         }
-        Ok::<String, TaskFlowError>(final_text)
+        if is_acp_missing_plan_model_output(&chunks) {
+            tracing::warn!(
+                job_id = %job_id,
+                stop_reason = %stop_reason,
+                tool_calls = tc,
+                elapsed_ms = %elapsed_ms,
+                stderr = %stderr_tail,
+                "self-inspection read-only ACP failed with missing plan model"
+            );
+            return Err(TaskFlowError::Internal(format!(
+                "ACP executor missing plan model (cold-start model catalog unready, stop_reason={stop_reason}, tool_calls={tc}, elapsed_ms={elapsed_ms}{stderr_tail})"
+            )));
+        }
+        Ok::<String, TaskFlowError>(chunks)
     };
 
     // Layer 5: hard timeout + cancel/yield + shutdown always terminate child and clean temp_dir.
@@ -50596,6 +50641,219 @@ for line in sys.stdin:
             .await
             .unwrap_err();
         assert!(matches!(err_busy, TaskFlowError::Conflict(_)));
+    }
+
+    #[test]
+    fn bounded_tail_utf8_preserves_trailing_json_block_on_char_boundaries() {
+        // Multibyte UTF-8 truncation always lands on a valid char boundary.
+        let s = "前导中文内容".repeat(20);
+        let tail = super::truncate_utf8_suffix(&s, 17);
+        assert!(tail.len() <= 17);
+        assert!(s.ends_with(tail));
+
+        let mut buf = String::new();
+        let json_tail =
+            "\n```taskflow-self-inspection\n{\"executive_summary\":\"ok\",\"assessments\":[]}\n```";
+        let max_bytes = 256;
+        for _ in 0..50 {
+            super::append_bounded_tail_utf8(&mut buf, "中文前导日志-0123456789\n", max_bytes);
+            assert!(buf.len() <= max_bytes);
+        }
+        super::append_bounded_tail_utf8(&mut buf, json_tail, max_bytes);
+        assert!(buf.len() <= max_bytes);
+        assert!(buf.ends_with(json_tail));
+
+        // Single oversized chunk keeps only suffix within max_bytes.
+        let huge = format!("{}{json_tail}", "汉".repeat(200));
+        super::append_bounded_tail_utf8(&mut buf, &huge, max_bytes);
+        assert!(buf.len() <= max_bytes);
+        assert!(buf.ends_with(json_tail));
+    }
+
+    #[tokio::test]
+    async fn self_inspection_audit_sidecar_fails_on_empty_output_and_missing_plan_model_and_preserves_tail()
+     {
+        let Some(python_bin) = detect_working_python_bin() else {
+            return;
+        };
+        let py_bin = python_bin.to_string_lossy().to_string();
+        let tmp_root = tempfile::tempdir().unwrap();
+        let ws_dir = tmp_root.path().join("ws");
+        let tmp_dir = tmp_root.path().join("tmp");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let script_path = tmp_root.path().join("mock_si_acp.py");
+        let script = r#"import json, os, sys
+mode = os.environ.get("MOCK_SI_MODE", "empty_end_turn")
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    rid = msg.get("id")
+    method = msg.get("method", "")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"closeSession": True}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "si-sid-1"}})
+    elif method == "session/prompt":
+        if mode == "empty_end_turn":
+            sys.stderr.write("diagnostic boom token=secret-stderr-tok-9999\n")
+            sys.stderr.flush()
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        elif mode == "missing_plan_model":
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "si-sid-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "⚠ Failed to construct executor: plan model not specified"}}}})
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        elif mode == "large_prefix_with_trailing_json":
+            prefix = ("中文前导分析日志-0123456789ABCDEF\n" * 4000)
+            for i in range(0, len(prefix), 16000):
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "si-sid-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": prefix[i:i+16000]}}}})
+            tail = '\n```taskflow-self-inspection\n{"executive_summary":"ok","assessments":[]}\n```\n'
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "si-sid-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": tail}}}})
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif rid is not None:
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+"#;
+        std::fs::write(&script_path, script).unwrap();
+
+        let make_profile = |mode: &str| {
+            let mode = mode.to_string();
+            let script_path = script_path.clone();
+            let ws_dir = ws_dir.clone();
+            let py_bin = py_bin.clone();
+            async move {
+                let cfg = AgentProfileConfig {
+                    id: "mock-si".into(),
+                    name: Some("Mock SI".into()),
+                    command: py_bin,
+                    args: vec!["-u".into(), script_path.to_string_lossy().to_string()],
+                    env: BTreeMap::from([("MOCK_SI_MODE".into(), mode)]),
+                    default_permission_mode: AcpPermissionMode::ReadOnly,
+                    default_model: None,
+                    default_thought_level: None,
+                    max_loops: None,
+                    enabled: true,
+                };
+                let reg = AgentProfileRegistry::discover(
+                    &[cfg],
+                    false,
+                    &ws_dir,
+                    crate::host_env::global_host_env(),
+                )
+                .await;
+                reg.get("mock-si").unwrap().clone()
+            }
+        };
+
+        let redactor = Arc::new(
+            crate::runtime_resources::SecretRedactor::default()
+                .with_extra_secret(Some("secret-stderr-tok-9999"), "[REDACTED]"),
+        );
+        let run_case = |mode: &'static str, job_id: &'static str| {
+            let ws_dir = ws_dir.clone();
+            let tmp_dir = tmp_dir.clone();
+            let redactor = redactor.clone();
+            let prof_fut = make_profile(mode);
+            async move {
+                let audits: super::SelfInspectionAuditMap = Arc::new(Mutex::new(HashMap::new()));
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                audits.lock().await.insert(
+                    job_id.into(),
+                    super::AgentSelfInspectionAuditRecord {
+                        workspace_id: "WS-SI".into(),
+                        status: taskflow_proto::SelfInspectionAuditJobStatus::Running,
+                        phase: "STARTING".into(),
+                        tool_calls_count: 0,
+                        recent_steps: VecDeque::new(),
+                        resolved_agent_profile: Some("mock-si".into()),
+                        inspected_git_head_sha: None,
+                        is_dirty: None,
+                        raw_output_redacted: None,
+                        error_message: None,
+                        started_at: std::time::Instant::now(),
+                        finished_at: None,
+                        yielded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        cancel_tx: tx,
+                    },
+                );
+                super::run_self_inspection_audit_sidecar(
+                    audits.clone(),
+                    job_id.into(),
+                    prof_fut.await,
+                    ws_dir,
+                    None,
+                    None,
+                    tmp_dir.clone(),
+                    tmp_dir.join("self-inspection-audit").join(job_id),
+                    redactor,
+                    None,
+                    BTreeMap::new(),
+                    None,
+                    "audit".into(),
+                    None,
+                    Duration::from_secs(15),
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    rx,
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await;
+                super::get_self_inspection_audit_status(&audits, "WS-SI", job_id)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // 1) empty_end_turn -> Failed (never Completed with "end_turn"), includes redacted stderr tail.
+        let st_empty = run_case("empty_end_turn", "SIA-EMPTY").await;
+        assert_eq!(
+            st_empty.status,
+            taskflow_proto::SelfInspectionAuditJobStatus::Failed
+        );
+        assert!(st_empty.raw_output_redacted.is_none());
+        let err_empty = st_empty.error_message.as_deref().unwrap_or("");
+        assert!(
+            err_empty.contains("ACP returned empty output"),
+            "err={err_empty}"
+        );
+        assert!(
+            err_empty.contains("stop_reason=end_turn"),
+            "err={err_empty}"
+        );
+        assert!(err_empty.contains("diagnostic boom"), "err={err_empty}");
+        assert!(
+            !err_empty.contains("secret-stderr-tok-9999"),
+            "stderr secret leaked: {err_empty}"
+        );
+
+        // 2) missing_plan_model -> Failed with clear cold-start marker.
+        let st_plan = run_case("missing_plan_model", "SIA-PLAN").await;
+        assert_eq!(
+            st_plan.status,
+            taskflow_proto::SelfInspectionAuditJobStatus::Failed
+        );
+        assert!(st_plan.raw_output_redacted.is_none());
+        let err_plan = st_plan.error_message.as_deref().unwrap_or("");
+        assert!(err_plan.contains("missing plan model"), "err={err_plan}");
+
+        // 3) large_prefix_with_trailing_json -> Completed and preserves trailing JSON fence intact.
+        let st_large = run_case("large_prefix_with_trailing_json", "SIA-TAIL").await;
+        assert_eq!(
+            st_large.status,
+            taskflow_proto::SelfInspectionAuditJobStatus::Completed,
+            "err={:?}",
+            st_large.error_message
+        );
+        let out_large = st_large.raw_output_redacted.as_deref().unwrap_or("");
+        assert!(out_large.len() <= super::MAX_SELF_INSPECTION_AUDIT_OUTPUT_BYTES);
+        assert!(
+            out_large.contains("```taskflow-self-inspection\n{\"executive_summary\":\"ok\",\"assessments\":[]}\n```"),
+            "trailing JSON fence missing from bounded tail"
+        );
     }
 
     #[tokio::test]

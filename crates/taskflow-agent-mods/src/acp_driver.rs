@@ -865,6 +865,10 @@ impl AcpProcessClient {
         }
     }
 
+    pub(crate) fn redacted_stderr_tail(&self) -> String {
+        self.format_redacted_stderr_tail()
+    }
+
     async fn call(&self, method: &str, params: Value, timeout: Duration) -> TaskFlowResult<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
