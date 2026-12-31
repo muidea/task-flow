@@ -943,7 +943,7 @@ impl TunnelSessionHandle {
     }
 }
 
-type BusinessDispatchHook = Arc<dyn Fn(&str) + Send + Sync>;
+pub type BusinessDispatchHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
 type MetricLabelHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 struct AgentTunnelHubInner {
@@ -986,7 +986,7 @@ impl AgentTunnelHub {
         self.inner.inbound_git_streams_total.load(Ordering::Relaxed)
     }
 
-    pub fn set_business_dispatch_hook(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
+    pub fn set_business_dispatch_hook(&self, hook: BusinessDispatchHook) {
         let mut g = self
             .inner
             .business_dispatch_hook
@@ -995,7 +995,7 @@ impl AgentTunnelHub {
         *g = Some(hook);
     }
 
-    pub fn notify_business_dispatch(&self, node_id: &str) {
+    pub fn notify_business_dispatch_with_source(&self, node_id: &str, source: &str) {
         let hook = {
             let g = self
                 .inner
@@ -1005,8 +1005,13 @@ impl AgentTunnelHub {
             g.clone()
         };
         if let Some(cb) = hook {
-            cb(node_id);
+            cb(node_id, source);
         }
+    }
+
+    #[cfg(test)]
+    pub fn notify_business_dispatch(&self, node_id: &str) {
+        self.notify_business_dispatch_with_source(node_id, "business_dispatch");
     }
 
     pub fn set_tunnel_timeout_hook(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {

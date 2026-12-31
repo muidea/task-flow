@@ -1421,6 +1421,66 @@ impl TaskFlowRepo {
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
+            } else if input.status == SelfInspectionRunStatus::Completed
+                && normalized_stage2_status == SelfInspectionStage2Status::Completed
+            {
+                let _ = ensure_settings_row_tx(&mut tx).await?;
+                let prev_pending: Option<(Option<String>,)> = sqlx::query_as(
+                    "SELECT pending_stage2_run_id FROM platform_self_inspection_settings WHERE id = 1",
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                if let Some((Some(old_pending),)) = prev_pending {
+                    if old_pending != input.run_id {
+                        let old_row: Option<(String,)> = sqlx::query_as(
+                            r#"
+                            SELECT warnings_json FROM platform_self_inspection_runs
+                            WHERE run_id = ?
+                              AND status = 'PARTIAL_STAGE1_ONLY'
+                              AND stage2_status = 'DEFERRED_BUSY'
+                            "#,
+                        )
+                        .bind(&old_pending)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                        if let Some((old_warnings_json,)) = old_row {
+                            let mut old_warnings: Vec<String> =
+                                serde_json::from_str(&old_warnings_json).unwrap_or_default();
+                            let note = "已被更新的 Stage 2 深度自检覆盖。";
+                            if !old_warnings.iter().any(|x| x == note) {
+                                old_warnings.push(note.to_string());
+                            }
+                            let next_old_warnings_json = serde_json::to_string(&old_warnings)
+                                .unwrap_or_else(|_| "[]".into());
+                            sqlx::query(
+                                r#"
+                                UPDATE platform_self_inspection_runs
+                                SET stage2_status = 'SUPERSEDED',
+                                    warnings_json = ?,
+                                    updated_at = ?
+                                WHERE run_id = ?
+                                  AND status = 'PARTIAL_STAGE1_ONLY'
+                                  AND stage2_status = 'DEFERRED_BUSY'
+                                "#,
+                            )
+                            .bind(&next_old_warnings_json)
+                            .bind(&now)
+                            .bind(&old_pending)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(db_err)?;
+                        }
+                    }
+                    sqlx::query(
+                        "UPDATE platform_self_inspection_settings SET pending_stage2_run_id = NULL, updated_at = ? WHERE id = 1",
+                    )
+                    .bind(&now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                }
             }
             // Retain latest 90 runs while exempting runs still referenced by finding_states or pending_stage2_run_id.
             sqlx::query(
@@ -4043,6 +4103,135 @@ mod tests {
                 .unwrap()
                 .pending_stage2_run_id
                 .is_none()
+        );
+
+        // 3b. Registering DEFERRED_BUSY run1, finishing newer run2 with Completed+Skipped preserves run1;
+        //     finishing newer run3 with Completed+Completed supersedes run1 and clears pending slot.
+        let r_pend = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Scheduled,
+                "2026-12-27T02:00:00.000Z",
+                "2026-12-27T06:00:00.000Z",
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            )
+            .await
+            .unwrap();
+        repo.finish_self_inspection_run_registering_pending_stage2(FinishSelfInspectionRunInput {
+            run_id: r_pend.run_id.clone(),
+            status: SelfInspectionRunStatus::PartialStage1Only,
+            inspected_workspace_ids: vec![],
+            active_turns_count: 0,
+            stage1_health_score: 88,
+            stage1_metrics: json!({}),
+            stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            stage2_status: SelfInspectionStage2Status::DeferredBusy,
+            stage2_job_id: None,
+            stage2_summary: None,
+            findings: vec![],
+            auto_actions: vec![],
+            warnings: vec!["quiet window".into()],
+            error_message: None,
+            duration_ms: 10,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            repo.get_or_init_self_inspection_settings()
+                .await
+                .unwrap()
+                .pending_stage2_run_id
+                .as_deref(),
+            Some(r_pend.run_id.as_str())
+        );
+
+        let r_skip = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-27T02:10:00.000Z",
+                "2026-12-27T06:00:00.000Z",
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            )
+            .await
+            .unwrap();
+        repo.finish_self_inspection_run(FinishSelfInspectionRunInput {
+            run_id: r_skip.run_id.clone(),
+            status: SelfInspectionRunStatus::Completed,
+            inspected_workspace_ids: vec![],
+            active_turns_count: 0,
+            stage1_health_score: 90,
+            stage1_metrics: json!({}),
+            stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            stage2_status: SelfInspectionStage2Status::Skipped,
+            stage2_job_id: None,
+            stage2_summary: None,
+            findings: vec![],
+            auto_actions: vec![],
+            warnings: vec![],
+            error_message: None,
+            duration_ms: 10,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            repo.get_or_init_self_inspection_settings()
+                .await
+                .unwrap()
+                .pending_stage2_run_id
+                .as_deref(),
+            Some(r_pend.run_id.as_str()),
+            "Stage-1-only Completed+Skipped run must preserve pending_stage2_run_id"
+        );
+
+        let r_done = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-27T02:20:00.000Z",
+                "2026-12-27T06:00:00.000Z",
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            )
+            .await
+            .unwrap();
+        repo.finish_self_inspection_run(FinishSelfInspectionRunInput {
+            run_id: r_done.run_id.clone(),
+            status: SelfInspectionRunStatus::Completed,
+            inspected_workspace_ids: vec![],
+            active_turns_count: 0,
+            stage1_health_score: 92,
+            stage1_metrics: json!({}),
+            stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            stage2_status: SelfInspectionStage2Status::Completed,
+            stage2_job_id: Some("SIA-DONE".into()),
+            stage2_summary: Some(json!({ "executive_summary": "ok" })),
+            findings: vec![],
+            auto_actions: vec![],
+            warnings: vec![],
+            error_message: None,
+            duration_ms: 20,
+        })
+        .await
+        .unwrap();
+        assert!(
+            repo.get_or_init_self_inspection_settings()
+                .await
+                .unwrap()
+                .pending_stage2_run_id
+                .is_none(),
+            "Completed+Completed run must clear pending_stage2_run_id"
+        );
+        let r_pend_after = repo
+            .get_self_inspection_run(&r_pend.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            r_pend_after.stage2_status,
+            SelfInspectionStage2Status::Superseded
+        );
+        assert!(
+            r_pend_after
+                .warnings
+                .iter()
+                .any(|w| w.contains("已被更新的 Stage 2 深度自检覆盖。"))
         );
 
         // 4. begin_self_inspection_stage2 transitions PARTIAL_STAGE1_ONLY -> RUNNING_STAGE2 and resets counter.

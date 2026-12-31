@@ -1266,7 +1266,7 @@ test('v2.20.1 P0+P1+P2: live progress banner, polling lifecycle, settings preser
   assert.equal(bodyEl.innerHTML, prevBody);
 
   // Findings badges.
-  assert.ok(prevBody.includes('Stage 2 深度诊断因目标工作区繁忙已顺延等待空闲窗口'));
+  assert.ok(prevBody.includes('Stage 2 深度诊断因目标工作区繁忙或未就绪已顺延等待空闲窗口'));
   assert.ok(prevBody.includes('超出 Top-8 核验预算'));
   assert.ok(prevBody.includes('本轮创建草案: DRF-THIS'));
   assert.ok(prevBody.includes('关联草案(他轮/手动): DRF-OTHER'));
@@ -1691,4 +1691,195 @@ test('P2 config auto-todo settings, draft target tooltip, and GOV_WORKSPACE_GUAR
   const reInline = new RegExp('<[a-z][^>]*[ \\t\\r\\n]+on[a-z]+[ \\t\\r\\n]*=', 'i');
   assert.ok(!reInline.test(indexHtml));
   assert.ok(!reInline.test(appSrc));
+});
+
+test('v2.20 deferred quiet-window banner, pending badge title, and immediate deferred toast', async () => {
+  assert.ok(
+    indexHtml.includes('id="si-modal-stage2-badge"') && indexHtml.includes('max-w-[360px] truncate'),
+    '#si-modal-stage2-badge must clamp width and truncate to avoid modal header shift'
+  );
+
+  const start = appSrc.indexOf('const SI_DIM_LABELS = {');
+  const end = appSrc.indexOf("document.addEventListener('click', async e => {", start);
+  assert.ok(start > 0 && end > start, 'self-inspection UI block must exist');
+  const snippet = appSrc.slice(start, end);
+
+  const domById = new Map();
+  const makeEl = (id, init = {}) => {
+    const classes = new Set();
+    const el = {
+      id,
+      innerHTML: '',
+      textContent: '',
+      title: '',
+      value: 'AUTO',
+      disabled: false,
+      scrollTop: 0,
+      classList: {
+        add: c => classes.add(c),
+        remove: c => classes.delete(c),
+        contains: c => classes.has(c),
+      },
+      ...init,
+    };
+    domById.set(id, el);
+    return el;
+  };
+  const s2Badge = makeEl('si-modal-stage2-badge');
+  makeEl('si-modal-health-badge');
+  makeEl('si-trigger-btn');
+  makeEl('si-trigger-stage2-select', { value: 'AUTO' });
+  makeEl('si-cancel-btn');
+  makeEl('si-modal-live-banner');
+  makeEl('si-modal-error');
+  const bodyEl = makeEl('si-modal-body');
+
+  const toasts = [];
+  const quietReason =
+    '节点 N-1 近期有业务派发 (items/execute)，等待静默期 15m（还需等待 6m12s；手动「立即自检」可跳过静默期）';
+  const quietRun = {
+    run_id: 'SIR-QUIET',
+    trigger_kind: 'SCHEDULED',
+    status: 'PARTIAL_STAGE1_ONLY',
+    stage1_health_score: 84,
+    stage2_status: 'DEFERRED_BUSY',
+    stage2_summary: null,
+    active_turns_count: 10,
+    duration_ms: 420,
+    warnings: [`Stage 2b 延后等待空闲窗口：${quietReason}`],
+    findings: [],
+    auto_actions: [],
+  };
+  const activeRun = {
+    run_id: 'SIR-ACTIVE',
+    trigger_kind: 'MANUAL',
+    status: 'PARTIAL_STAGE1_ONLY',
+    stage1_health_score: 84,
+    stage2_status: 'DEFERRED_BUSY',
+    stage2_summary: null,
+    active_turns_count: 10,
+    duration_ms: 410,
+    warnings: ['Stage 2b 延后等待空闲窗口：目标工作区状态为 ACTIVE'],
+    findings: [],
+    auto_actions: [],
+  };
+  const summaryQuiet = {
+    is_running: false,
+    health_score: 84,
+    stage2_mode: 'READONLY_ACP_ON_SELF_WS',
+    pending_stage2_run_id: 'SIR-QUIET',
+    stage2_idle_ready: false,
+    stage2_idle_reason: quietReason,
+    latest_run: quietRun,
+  };
+  const summaryActive = {
+    is_running: false,
+    health_score: 84,
+    stage2_mode: 'READONLY_ACP_ON_SELF_WS',
+    pending_stage2_run_id: 'SIR-ACTIVE',
+    stage2_idle_ready: false,
+    stage2_idle_reason: '目标工作区状态为 ACTIVE',
+    latest_run: activeRun,
+  };
+  let triggerTarget = activeRun;
+  let summaryTarget = summaryActive;
+  const sandbox = {
+    state: {
+      activeTab: 'overview',
+      selfInspectionSummary: summaryQuiet,
+      selfInspection: {
+        open: true,
+        tab: 'findings',
+        dimFilter: 'all',
+        statusFilter: 'open',
+        classFilter: 'all',
+        loading: false,
+        triggering: false,
+        cancelling: false,
+        saving: false,
+        error: null,
+        runs: [quietRun],
+        selectedRun: quietRun,
+        settings: { enabled: true },
+        loadSeq: 0,
+        summarySeq: 0,
+        stepsExpanded: false,
+        livePollTimer: null,
+        liveElapsedTimer: null,
+        livePollSeq: 0,
+        livePollInFlight: false,
+        lastSummaryFetchedAt: Date.now(),
+        liveRunStage1HydratedId: null,
+        wasRunning: false,
+        actionInFlight: new Set(),
+      },
+    },
+    api: {
+      triggerSelfInspectionRun: async () => ({ run_id: triggerTarget.run_id, status: 'RUNNING_STAGE1' }),
+      getSelfInspectionRun: async () => triggerTarget,
+      getSelfInspectionSummary: async () => summaryTarget,
+      listSelfInspectionRuns: async () => ({ runs: [triggerTarget] }),
+      getSelfInspectionSettings: async () => ({ enabled: true }),
+    },
+    document: {
+      getElementById: id => domById.get(id) || null,
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+    },
+    nextSiSummarySeq: () => ++sandbox.state.selfInspection.summarySeq,
+    acceptSiSummaryResponse: (_seq, s) => {
+      if (s) sandbox.state.selfInspectionSummary = s;
+    },
+    setModalBusyUi: () => {},
+    openModal: () => {},
+    closeModal: () => {},
+    renderOverview: () => {},
+    toast: (msg, isErr) => toasts.push({ msg, isErr: Boolean(isErr) }),
+    esc: s =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;'),
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Date,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(snippet, sandbox);
+
+  // 1. Quiet-window banner & pending badge text + title.
+  sandbox.renderSelfInspectionModal();
+  assert.equal(
+    s2Badge.textContent,
+    `Stage 2: 待空闲补跑 (SIR-QUIET) · ${quietReason}`
+  );
+  assert.equal(s2Badge.title, s2Badge.textContent);
+  assert.ok(bodyEl.innerHTML.includes('Stage 2 深度诊断处于静默期等待'));
+  assert.ok(bodyEl.innerHTML.includes('items/execute'));
+  assert.ok(bodyEl.innerHTML.includes('6m12s'));
+
+  // 2. Active/busy deferred banner.
+  sandbox.state.selfInspectionSummary = summaryActive;
+  sandbox.state.selfInspection.selectedRun = activeRun;
+  sandbox.renderSelfInspectionModal();
+  assert.ok(bodyEl.innerHTML.includes('Stage 2 深度诊断因当前节点或工作区未就绪已顺延等待空闲窗口'));
+  assert.ok(bodyEl.innerHTML.includes('目标工作区状态为 ACTIVE'));
+
+  // 3. handleSelfInspectionTriggerNow(true) emits deferred-reason toast when run resolves DEFERRED_BUSY immediately.
+  triggerTarget = activeRun;
+  summaryTarget = summaryActive;
+  await sandbox.handleSelfInspectionTriggerNow(true);
+  assert.ok(
+    toasts.some(
+      t =>
+        !t.isErr &&
+        t.msg.includes('SIR-ACTIVE') &&
+        t.msg.includes('Stage 2 已顺延等待空闲窗口') &&
+        t.msg.includes('目标工作区状态为 ACTIVE')
+    ),
+    `expected deferred toast, got ${JSON.stringify(toasts)}`
+  );
 });

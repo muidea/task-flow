@@ -196,25 +196,55 @@ fn apply_node_connection_state(
     }
 }
 
-pub(crate) fn is_business_dispatch_path(method: &reqwest::Method, path: &str) -> bool {
+pub(crate) fn classify_business_dispatch_path(
+    method: &reqwest::Method,
+    path: &str,
+) -> Option<&'static str> {
     if matches!(
         *method,
         reqwest::Method::GET | reqwest::Method::HEAD | reqwest::Method::OPTIONS
     ) {
-        return false;
+        return None;
     }
-    let clean = path.split('?').next().unwrap_or(path);
-    const NON_BUSINESS_SEGMENTS: &[&str] = &[
-        "/self-inspection/",
-        "/files/verify-paths",
-        "/acp-profile-options",
-        "/context-refresh/audit",
-        "/preflight/",
-        "/git/status",
-        "/git/diff",
-        "/tmp/stats",
-    ];
-    !NON_BUSINESS_SEGMENTS.iter().any(|seg| clean.contains(seg))
+    let clean = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+    if !clean.starts_with("/agent/v1/") {
+        return None;
+    }
+    match clean {
+        "/agent/v1/workspaces/activate" => return Some("workspaces/activate"),
+        "/agent/v1/workspaces/prefetch" => return Some("workspaces/prefetch"),
+        "/agent/v1/triage/run" => return Some("triage/run"),
+        _ => {}
+    }
+    if clean.starts_with("/agent/v1/workspaces/") {
+        if clean.ends_with("/items/execute") {
+            return Some("items/execute");
+        }
+        if clean.ends_with("/input") {
+            return Some("input");
+        }
+        if clean.ends_with("/action") {
+            return Some("action");
+        }
+        if clean.ends_with("/guards/run") {
+            return Some("guards/run");
+        }
+        if clean.ends_with("/data-repo/push") {
+            return Some("data-repo/push");
+        }
+        if clean.ends_with("/data-repo/refresh") {
+            return Some("data-repo/refresh");
+        }
+        if clean.ends_with("/quiesce") {
+            return Some("quiesce");
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+pub(crate) fn is_business_dispatch_path(method: &reqwest::Method, path: &str) -> bool {
+    classify_business_dispatch_path(method, path).is_some()
 }
 
 impl AgentTransport {
@@ -344,8 +374,8 @@ impl AgentTransport {
             && let Some(hub) = self.acquire_hub_cloned().await
             && let Some(session) = hub.get_session(clean_node_id).await
         {
-            if is_business_dispatch_path(&method, path) {
-                hub.notify_business_dispatch(clean_node_id);
+            if let Some(source) = classify_business_dispatch_path(&method, path) {
+                hub.notify_business_dispatch_with_source(clean_node_id, source);
             }
             let path_and_query = build_path_and_query(path, query);
             let mut hdrs: Vec<(String, String)> = extra_headers

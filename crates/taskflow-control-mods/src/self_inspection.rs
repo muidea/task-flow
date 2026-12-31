@@ -4186,6 +4186,21 @@ fn record_stage2_yield_once(yielded: &AtomicBool, total: &std::sync::atomic::Ato
     }
 }
 
+fn format_remaining_quiet_window(remaining_secs: i64) -> String {
+    let secs = remaining_secs.max(1);
+    if secs >= 60 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+#[derive(Clone, Debug)]
+struct NodeDispatchStamp {
+    at: DateTime<Utc>,
+    source: String,
+}
+
 #[derive(Clone)]
 pub struct SelfInspectionCoordinator {
     repo_handle: ServiceHandle<TaskFlowRepo>,
@@ -4196,7 +4211,7 @@ pub struct SelfInspectionCoordinator {
     active_stage2: Arc<std::sync::Mutex<Option<ActiveStage2Handle>>>,
     live_progress: Arc<std::sync::Mutex<Option<LiveProgressState>>>,
     pub counters: Arc<ControlRuntimeAnomalyCounters>,
-    last_dispatch_by_node: Arc<RwLock<HashMap<String, DateTime<Utc>>>>,
+    last_dispatch_by_node: Arc<RwLock<HashMap<String, NodeDispatchStamp>>>,
     yield_count_total: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -4313,26 +4328,53 @@ impl SelfInspectionCoordinator {
     }
 
     pub async fn record_node_dispatch(&self, node_id: &str) {
+        self.record_node_dispatch_with_source(node_id, "business_dispatch")
+            .await;
+    }
+
+    pub async fn record_node_dispatch_with_source(&self, node_id: &str, source: &str) {
         let nid = node_id.trim();
         if nid.is_empty() {
             return;
         }
+        let clean_source = source.trim();
+        let src = if clean_source.is_empty() {
+            "business_dispatch".to_string()
+        } else {
+            clean_source.to_string()
+        };
         let mut g = self.last_dispatch_by_node.write().await;
-        g.insert(nid.to_string(), Utc::now());
+        g.insert(
+            nid.to_string(),
+            NodeDispatchStamp {
+                at: Utc::now(),
+                source: src,
+            },
+        );
     }
 
     /// Non-blocking Control-side Preemptive Yield hook triggered from `AgentTransport::send_request`.
     pub fn on_business_dispatch_to_node(&self, node_id: &str) {
+        self.on_business_dispatch_to_node_with_source(node_id, "business_dispatch");
+    }
+
+    pub fn on_business_dispatch_to_node_with_source(&self, node_id: &str, source: &str) {
         let nid = node_id.trim().to_string();
         if nid.is_empty() {
             return;
         }
+        let clean_source = source.trim();
+        let src = if clean_source.is_empty() {
+            "business_dispatch".to_string()
+        } else {
+            clean_source.to_string()
+        };
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let coord = self.clone();
         rt.spawn(async move {
-            coord.record_node_dispatch(&nid).await;
+            coord.record_node_dispatch_with_source(&nid, &src).await;
             coord.yield_active_stage2_on_node(&nid).await;
         });
     }
@@ -4403,6 +4445,17 @@ impl SelfInspectionCoordinator {
         repo: &TaskFlowRepo,
         settings: &SelfInspectionSettings,
     ) -> (bool, String) {
+        self.evaluate_stage2_idle_readiness_with_options(repo, settings, true)
+            .await
+    }
+
+    /// Evaluates Stage 2 readiness: hard safety checks always apply; soft quiet window applies when `enforce_quiet_window == true`.
+    pub async fn evaluate_stage2_idle_readiness_with_options(
+        &self,
+        repo: &TaskFlowRepo,
+        settings: &SelfInspectionSettings,
+        enforce_quiet_window: bool,
+    ) -> (bool, String) {
         if settings.stage2_mode == SelfInspectionStage2Mode::Off {
             return (false, "Stage 2 未启用（OFF）".to_string());
         }
@@ -4464,25 +4517,41 @@ impl SelfInspectionCoordinator {
                 ),
             );
         }
-        let now = Utc::now();
-        let quiet = ChronoDuration::minutes(i64::from(settings.idle_quiet_mins.clamp(1, 240)));
-        if let Some(ts) = snap.latest_telemetry_at.as_deref().and_then(parse_rfc3339)
-            && now - ts < quiet
-        {
-            return (
-                false,
-                format!("节点 {node_id} 未满静默期 {}m", settings.idle_quiet_mins),
-            );
-        }
-        if let Some(ts) = self
-            .last_dispatch_by_node
-            .read()
-            .await
-            .get(node_id)
-            .copied()
-            && now - ts < quiet
-        {
-            return (false, format!("节点 {node_id} 近期有派发活动，等待静默期"));
+        if enforce_quiet_window {
+            let now = Utc::now();
+            let quiet = ChronoDuration::minutes(i64::from(settings.idle_quiet_mins.clamp(1, 240)));
+            if let Some(ts) = snap.latest_telemetry_at.as_deref().and_then(parse_rfc3339)
+                && now - ts < quiet
+            {
+                let remaining_secs = (quiet - (now - ts)).num_seconds().max(1);
+                return (
+                    false,
+                    format!(
+                        "节点 {node_id} 未满静默期 {}m（最近业务轮次遥测，还需等待 {}；手动「立即自检」可跳过静默期）",
+                        settings.idle_quiet_mins,
+                        format_remaining_quiet_window(remaining_secs)
+                    ),
+                );
+            }
+            if let Some(stamp) = self
+                .last_dispatch_by_node
+                .read()
+                .await
+                .get(node_id)
+                .cloned()
+                && now - stamp.at < quiet
+            {
+                let remaining_secs = (quiet - (now - stamp.at)).num_seconds().max(1);
+                return (
+                    false,
+                    format!(
+                        "节点 {node_id} 近期有业务派发 ({})，等待静默期 {}m（还需等待 {}；手动「立即自检」可跳过静默期）",
+                        stamp.source,
+                        settings.idle_quiet_mins,
+                        format_remaining_quiet_window(remaining_secs)
+                    ),
+                );
+            }
         }
         (true, format!("节点 {node_id} 空闲就绪"))
     }
@@ -4807,6 +4876,7 @@ impl SelfInspectionCoordinator {
                 settings,
                 &secrets,
                 &cancel,
+                true,
             )
             .await;
         for w in &mut run.warnings {
@@ -5092,13 +5162,16 @@ impl SelfInspectionCoordinator {
         settings: &SelfInspectionSettings,
         secrets: &[String],
         cancel: &CancellationToken,
+        enforce_quiet_window: bool,
     ) -> (
         SelfInspectionStage2Status,
         Option<String>,
         Option<Value>,
         bool,
     ) {
-        let (idle_ok, idle_reason) = self.evaluate_stage2_idle_readiness(repo, settings).await;
+        let (idle_ok, idle_reason) = self
+            .evaluate_stage2_idle_readiness_with_options(repo, settings, enforce_quiet_window)
+            .await;
         if !idle_ok {
             warnings.push(redact_self_inspection_text(
                 &format!("Stage 2b 延后等待空闲窗口：{idle_reason}"),
@@ -6182,6 +6255,7 @@ impl SelfInspectionCoordinator {
                                 &settings,
                                 &secrets,
                                 cancel,
+                                trigger_kind != SelfInspectionTriggerKind::Manual,
                             )
                             .await;
                         stage2_status = st;
@@ -7961,37 +8035,96 @@ mod tests {
             .count();
         assert_eq!(skipped, 3);
 
-        // Business dispatch filter excludes read-only/self-inspection RPCs and includes mutating ones.
-        use crate::agent_transport::is_business_dispatch_path;
-        assert!(!is_business_dispatch_path(
-            &reqwest::Method::GET,
-            "/agent/v1/workspaces/WS-1/runtime"
-        ));
-        assert!(!is_business_dispatch_path(
-            &reqwest::Method::POST,
-            "/agent/v1/workspaces/WS-1/self-inspection/audit"
-        ));
-        assert!(!is_business_dispatch_path(
-            &reqwest::Method::POST,
-            "/agent/v1/workspaces/WS-1/files/verify-paths"
-        ));
-        assert!(is_business_dispatch_path(
-            &reqwest::Method::POST,
-            "/agent/v1/workspaces/WS-1/items/execute"
-        ));
-        assert!(is_business_dispatch_path(
-            &reqwest::Method::POST,
-            "/agent/v1/workspaces/WS-1/action"
-        ));
+        // Business dispatch allowlist excludes read-only/sync/upgrade/self-inspection RPCs and labels workload ones statically.
+        use crate::agent_transport::{classify_business_dispatch_path, is_business_dispatch_path};
+        assert_eq!(
+            classify_business_dispatch_path(
+                &reqwest::Method::GET,
+                "/agent/v1/workspaces/WS-1/runtime"
+            ),
+            None
+        );
+        for non_biz in [
+            "/agent/v1/workspaces/WS-1/self-inspection/audit",
+            "/agent/v1/workspaces/WS-1/files/verify-paths",
+            "/agent/v1/workspaces/WS-1/acp-profile-options",
+            "/agent/v1/workspaces/WS-1/context-refresh/audit",
+            "/agent/v1/preflight/tools",
+            "/agent/v1/workspaces/WS-1/git-status",
+            "/agent/v1/workspaces/WS-1/git-status/",
+            "/agent/v1/workspaces/WS-1/git-status?foo=bar",
+            "/agent/v1/workspaces/WS-1/git-diff/files",
+            "/agent/v1/workspaces/WS-1/git-diff/file",
+            "/agent/v1/workspaces/WS-1/tmp/stats",
+            "/agent/v1/workspaces/WS-1/tmp/clean",
+            "/agent/v1/workspaces/WS-1/git/compact",
+            "/agent/v1/upgrade",
+            "/agent/v1/upgrade/stage",
+            "/agent/v1/workspaces/WS-1/resources/sync",
+            "/agent/v1/workspaces/WS-1/shared-context/sync",
+            "/agent/v1/workspaces/WS-1/metadata/sync",
+            "/agent/v1/workspaces/WS-1/data-repo/config",
+            "/agent/v1/profiles/refresh",
+            "/agent/v1/workspaces/gc",
+            "/agent/v1/workspaces/WS-1/sync-files",
+            "/agent/v1/workspaces/WS-1/chat-attachments",
+        ] {
+            assert_eq!(
+                classify_business_dispatch_path(&reqwest::Method::POST, non_biz),
+                None,
+                "expected non-business path: {non_biz}"
+            );
+            assert!(
+                !is_business_dispatch_path(&reqwest::Method::POST, non_biz),
+                "expected is_business_dispatch_path=false for: {non_biz}"
+            );
+        }
+        for (biz_path, expected_src) in [
+            ("/agent/v1/workspaces/WS-1/items/execute", "items/execute"),
+            ("/agent/v1/workspaces/WS-1/items/execute/", "items/execute"),
+            (
+                "/agent/v1/workspaces/WS-1/items/execute?retry=1",
+                "items/execute",
+            ),
+            ("/agent/v1/workspaces/WS-1/input", "input"),
+            ("/agent/v1/workspaces/WS-1/action", "action"),
+            ("/agent/v1/workspaces/WS-1/guards/run", "guards/run"),
+            ("/agent/v1/workspaces/WS-1/data-repo/push", "data-repo/push"),
+            (
+                "/agent/v1/workspaces/WS-1/data-repo/refresh",
+                "data-repo/refresh",
+            ),
+            ("/agent/v1/workspaces/WS-1/quiesce", "quiesce"),
+            ("/agent/v1/workspaces/activate", "workspaces/activate"),
+            ("/agent/v1/workspaces/prefetch", "workspaces/prefetch"),
+            ("/agent/v1/triage/run", "triage/run"),
+        ] {
+            assert_eq!(
+                classify_business_dispatch_path(&reqwest::Method::POST, biz_path),
+                Some(expected_src),
+                "unexpected source label for {biz_path}"
+            );
+            assert!(is_business_dispatch_path(&reqwest::Method::POST, biz_path));
+        }
 
         let hub = crate::agent_tunnel::AgentTunnelHub::new();
-        let hit = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let hit = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
         let hit_c = hit.clone();
-        hub.set_business_dispatch_hook(Arc::new(move |nid| {
-            hit_c.lock().unwrap().push(nid.to_string());
+        hub.set_business_dispatch_hook(Arc::new(move |nid, src| {
+            hit_c
+                .lock()
+                .unwrap()
+                .push((nid.to_string(), src.to_string()));
         }));
-        hub.notify_business_dispatch("node-a");
-        assert_eq!(*hit.lock().unwrap(), vec!["node-a".to_string()]);
+        hub.notify_business_dispatch_with_source("node-a", "items/execute");
+        hub.notify_business_dispatch("node-b");
+        assert_eq!(
+            *hit.lock().unwrap(),
+            vec![
+                ("node-a".to_string(), "items/execute".to_string()),
+                ("node-b".to_string(), "business_dispatch".to_string()),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -11423,5 +11556,332 @@ mod tests {
             "all-unbound authoritative snapshot must filter all stale guard events: {:?}",
             out.findings
         );
+    }
+
+    #[tokio::test]
+    async fn idle_readiness_quiet_window_and_manual_bypass_and_hard_safety_guards() {
+        use modorch::{prelude::*, *};
+        use std::sync::OnceLock;
+        use taskflow_proto::{
+            CommitReason, CommitWorkspaceStateRequest, CreateNodeRequest, CreateTaskItemRequest,
+            CreateWorkTaskRequest, CreateWorkspaceRequest, ExecutionDriverMode, GitRepoSource,
+            InteractionTimeoutPolicy, MigrateWorkspaceRequest, MigrationMode, NodeHeartbeatRequest,
+            SessionMode, TaskItemStatus, TurnTelemetry, WorkspaceStatus,
+        };
+
+        assert_eq!(format_remaining_quiet_window(0), "1s");
+        assert_eq!(format_remaining_quiet_window(42), "42s");
+        assert_eq!(format_remaining_quiet_window(65), "1m05s");
+        assert_eq!(format_remaining_quiet_window(899), "14m59s");
+
+        struct DummyRepoInit(Arc<TaskFlowRepo>);
+        struct DummyRepoInitFactory(Arc<TaskFlowRepo>);
+        impl InitiatorFactory for DummyRepoInitFactory {
+            fn descriptor(&self) -> ComponentDescriptor {
+                ComponentDescriptor::new(ComponentRef::initiator("si-idle-repo"))
+            }
+            fn create(&self, _cfg: &ComponentConfig) -> FrameworkResult<Box<dyn Initiator>> {
+                Ok(Box::new(DummyRepoInit(self.0.clone())))
+            }
+        }
+        #[async_trait]
+        impl Lifecycle for DummyRepoInit {}
+        #[async_trait]
+        impl Initiator for DummyRepoInit {
+            fn descriptor(&self) -> ComponentDescriptor {
+                DummyRepoInitFactory(self.0.clone()).descriptor()
+            }
+            fn export_services(&self, publisher: &mut ServicePublisher) -> FrameworkResult<()> {
+                publisher.publish("repo", self.0.clone())
+            }
+        }
+
+        struct RepoCap(Arc<OnceLock<ServiceHandle<TaskFlowRepo>>>);
+        struct RepoCapFactory(Arc<OnceLock<ServiceHandle<TaskFlowRepo>>>);
+        impl ModuleFactory for RepoCapFactory {
+            fn descriptor(&self) -> ComponentDescriptor {
+                let mut d = ComponentDescriptor::new(ComponentRef::module("si-idle-cap"));
+                d.requires = vec![ComponentRef::initiator("si-idle-repo")];
+                d
+            }
+            fn create(&self, _cfg: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
+                Ok(Box::new(RepoCap(self.0.clone())))
+            }
+        }
+        #[async_trait]
+        impl Lifecycle for RepoCap {
+            async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
+                let h = ctx
+                    .services
+                    .get::<TaskFlowRepo>(&ComponentRef::initiator("si-idle-repo"), "repo")?;
+                let _ = self.0.set(h);
+                Ok(())
+            }
+        }
+        #[async_trait]
+        impl Module for RepoCap {
+            fn descriptor(&self) -> ComponentDescriptor {
+                RepoCapFactory(self.0.clone()).descriptor()
+            }
+        }
+
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let cap_slot = Arc::new(OnceLock::new());
+        let mut builder = ApplicationBuilder::new("si-idle-readiness-test");
+        builder
+            .register_initiator(DummyRepoInitFactory(Arc::new(repo.clone())))
+            .unwrap()
+            .register_module(RepoCapFactory(cap_slot.clone()))
+            .unwrap();
+        let mut sel = ComponentSelection::new();
+        sel.configure(ComponentRef::initiator("si-idle-repo"), json!({}));
+        sel.configure(ComponentRef::module("si-idle-cap"), json!({}));
+        let app = builder
+            .selection(sel)
+            .resolve_dependencies(DependencyResolution::RequireSelected)
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        let repo_handle = cap_slot.get().expect("repo handle captured").clone();
+
+        let hub = Arc::new(crate::agent_tunnel::AgentTunnelHub::new());
+        hub.register_dummy_connected_for_test("n-idle").await;
+        let transport = AgentTransport::for_test_hub(hub.clone(), "tok-idle".into());
+        let coord = SelfInspectionCoordinator::new(repo_handle, None, transport);
+
+        repo.upsert_node(CreateNodeRequest {
+            node_id: Some("n-idle".into()),
+            name: "n-idle".into(),
+            endpoint: "tunnel://n-idle".into(),
+            zone: "AZ-1".into(),
+            capability_tags: vec![],
+            max_slots: 4,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            host_info: None,
+        })
+        .await
+        .unwrap();
+        repo.record_heartbeat(
+            "n-idle",
+            NodeHeartbeatRequest {
+                report_seq: 1,
+                cpu_usage_pct: 1.0,
+                mem_usage_pct: 10.0,
+                disk_used_mb: 1000,
+                disk_total_mb: 50000,
+                hosted_workspaces: vec![],
+                host_info: None,
+                activating_workspace_ids: None,
+            },
+        )
+        .await
+        .unwrap();
+        let (ws, _) = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: Some("WS-IDLE-TEST".into()),
+                    name: "WS-IDLE-TEST".into(),
+                    owner_group: "default".into(),
+                    common_goal: "g".into(),
+                    retention_policy: Default::default(),
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "main".into(),
+                    },
+                    default_input_timeout: InteractionTimeoutPolicy::default(),
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P1,
+                    required_slots: 1,
+                    disk_quota_mb: 512,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    governance_bindings: vec![],
+                    default_acp_profile: None,
+                    acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    context_manifest: None,
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let task = repo
+            .create_work_task(
+                &ws.workspace_id,
+                CreateWorkTaskRequest {
+                    task_id: None,
+                    seq_order: Some(1),
+                    name: "console".into(),
+                    goal_description: String::new(),
+                    priority: TaskPriority::P1,
+                    task_params: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let item = repo
+            .create_task_item(
+                &ws.workspace_id,
+                &task.task_id,
+                CreateTaskItemRequest {
+                    item_id: None,
+                    step_index: Some(1),
+                    name: "main".into(),
+                    exec_type: "ACP_TURN".into(),
+                    driver_mode: ExecutionDriverMode::AcpAgent,
+                    driver_config: Some(json!({
+                        "session_mode": SessionMode::MultiTurn,
+                        "session_key": "main"
+                    })),
+                    exec_command: "hi".into(),
+                    quiesce_hook_cmd: None,
+                    env_overrides: BTreeMap::new(),
+                    depends_on: vec![],
+                    resumable: true,
+                    cross_platform: false,
+                },
+            )
+            .await
+            .unwrap();
+        let order = repo
+            .create_migration_order(
+                &ws.workspace_id,
+                &MigrateWorkspaceRequest {
+                    target_node_id: Some("n-idle".into()),
+                    mode: MigrationMode::LiveCheckpoint,
+                    operator: "test".into(),
+                    reason: "bind".into(),
+                    force_takeover: false,
+                },
+            )
+            .await
+            .unwrap();
+        let (ws_bound, _) = repo
+            .atomic_handover_epoch(
+                &ws.workspace_id,
+                &order.order_id,
+                Some("n-idle"),
+                WorkspaceStatus::Idle,
+            )
+            .await
+            .unwrap();
+
+        let settings = repo
+            .update_self_inspection_settings(taskflow_proto::UpdateSelfInspectionSettingsRequest {
+                stage2_mode: Some(SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs),
+                self_dev_workspace_id: Some(ws.workspace_id.clone()),
+                idle_quiet_mins: Some(15),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // 1. Completely idle node & workspace passes both quiet-window and manual checks.
+        let (ok, reason) = coord.evaluate_stage2_idle_readiness(&repo, &settings).await;
+        assert!(ok, "expected idle ready, got: {reason}");
+
+        // 2. Recent business dispatch blocks quiet-window check with source + remaining wait, but manual bypass passes.
+        coord
+            .record_node_dispatch_with_source("n-idle", "items/execute")
+            .await;
+        let (ok_quiet, reason_quiet) = coord
+            .evaluate_stage2_idle_readiness_with_options(&repo, &settings, true)
+            .await;
+        assert!(!ok_quiet);
+        assert!(
+            reason_quiet.contains("items/execute")
+                && reason_quiet.contains("等待静默期 15m")
+                && reason_quiet.contains("还需等待 ")
+                && reason_quiet.contains("手动「立即自检」可跳过静默期"),
+            "unexpected quiet dispatch reason: {reason_quiet}"
+        );
+        let (ok_manual, reason_manual) = coord
+            .evaluate_stage2_idle_readiness_with_options(&repo, &settings, false)
+            .await;
+        assert!(
+            ok_manual,
+            "manual bypass must pass when node is idle: {reason_manual}"
+        );
+
+        // 3. Recent turn telemetry also blocks quiet-window check with exact hint, while manual bypass still passes.
+        repo.commit_authoritative_state(
+            &ws.workspace_id,
+            CommitWorkspaceStateRequest {
+                epoch: ws_bound.current_epoch,
+                context_revision: ws_bound.context_revision + 1,
+                instance_token: ws_bound.instance_token.clone().unwrap_or_default(),
+                git_branch: "master".into(),
+                git_commit_sha: format!("{:040x}", 11),
+                context_digest_sha256: format!("{:064x}", 11),
+                trigger_task_id: Some(task.task_id.clone()),
+                trigger_item_id: Some(item.item_id.clone()),
+                active_item_cursor: json!({ "turn_count": 1 }),
+                purged_ephemeral_count: 0,
+                purged_ephemeral_paths: vec![],
+                committed_by_node: Some("n-idle".into()),
+                commit_reason: CommitReason::TaskOutcome,
+                item_status: Some(TaskItemStatus::SessionIdle),
+                item_progress_pct: Some(100),
+                structured_outcome: Some(json!({ "status": "idle" })),
+                guard_runs: vec![],
+                item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                data_repos_snapshot: vec![],
+                data_repo_dirty_count: None,
+                data_repos_state: vec![],
+                runtime_seq: 1,
+                item_status_already_reported: false,
+                turn_changed_files: vec![],
+                turn_telemetry: Some(TurnTelemetry::default()),
+                diagnostic_snapshot: None,
+                data_repo_export_snapshots: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let (ok_tel_quiet, reason_tel_quiet) = coord
+            .evaluate_stage2_idle_readiness_with_options(&repo, &settings, true)
+            .await;
+        assert!(!ok_tel_quiet);
+        assert!(
+            reason_tel_quiet.contains("未满静默期 15m")
+                && reason_tel_quiet.contains("最近业务轮次遥测")
+                && reason_tel_quiet.contains("还需等待 ")
+                && reason_tel_quiet.contains("手动「立即自检」可跳过静默期"),
+            "unexpected quiet telemetry reason: {reason_tel_quiet}"
+        );
+        let (ok_tel_manual, reason_tel_manual) = coord
+            .evaluate_stage2_idle_readiness_with_options(&repo, &settings, false)
+            .await;
+        assert!(
+            ok_tel_manual,
+            "manual bypass must pass with historical telemetry on idle node: {reason_tel_manual}"
+        );
+
+        // 4. Hard safety guard: ACTIVE workspace STILL blocks even when enforce_quiet_window == false.
+        repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Active, None)
+            .await
+            .unwrap();
+        let (ok_active_manual, reason_active_manual) = coord
+            .evaluate_stage2_idle_readiness_with_options(&repo, &settings, false)
+            .await;
+        assert!(!ok_active_manual);
+        assert!(
+            reason_active_manual.contains("目标工作区状态为 ACTIVE"),
+            "unexpected active hard-safety reason: {reason_active_manual}"
+        );
+
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }

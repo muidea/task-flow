@@ -51674,8 +51674,9 @@ function formatSiTerminalToast(summary) {
   }
   if (latest.status === 'PARTIAL_STAGE1_ONLY') {
     if (latest.stage2_status === 'DEFERRED_BUSY') {
+      const reason = String(summary?.stage2_idle_reason || '').trim();
       return {
-        msg: `平台自检 ${id} Stage 1 已完成（${score}），Stage 2 因工作区繁忙已顺延等待空闲窗口`,
+        msg: `平台自检 ${id} Stage 1 已完成（${score}），Stage 2 已顺延等待空闲窗口${reason ? `（${reason}）` : ''}`,
         isErr: false,
       };
     }
@@ -51694,6 +51695,39 @@ function formatSiTerminalToast(summary) {
     msg: `平台自检 ${id} 已完成：${score}${s2Label ? ` · Stage 2 ${s2Label}` : ''}`,
     isErr: false,
   };
+}
+
+function extractSiDeferReason(run, summary) {
+  const warnings = Array.isArray(run?.warnings) ? run.warnings : [];
+  const marker = 'Stage 2b 延后等待空闲窗口：';
+  for (const raw of warnings) {
+    const line = String(raw || '');
+    const idx = line.indexOf(marker);
+    if (idx >= 0) {
+      const stripped = line.slice(idx + marker.length).trim();
+      if (stripped) return stripped;
+    }
+  }
+  if (
+    summary?.pending_stage2_run_id &&
+    run?.run_id &&
+    summary.pending_stage2_run_id === run.run_id &&
+    summary?.stage2_idle_reason
+  ) {
+    return String(summary.stage2_idle_reason).trim();
+  }
+  return '';
+}
+
+function formatSiDeferredToast(run, summary) {
+  const id = run?.run_id || '';
+  const scorePart =
+    run?.stage1_health_score !== undefined && run?.stage1_health_score !== null
+      ? `（健康分 ${run.stage1_health_score}）`
+      : '';
+  const reason =
+    extractSiDeferReason(run, summary) || String(summary?.stage2_idle_reason || '').trim();
+  return `平台自检 ${id} Stage 1 已完成${scorePart}，Stage 2 已顺延等待空闲窗口${reason ? `（${reason}）` : ''}`;
 }
 
 function renderSiLiveProgressBannerHtml(summary) {
@@ -51809,12 +51843,16 @@ function patchSiModalHeaderAndBanner() {
     if (s?.is_running) {
       const meta = getSiLiveStageMeta(s?.live_progress?.stage);
       s2El.textContent = `进行中 · ${meta.label}`;
+      s2El.title = s2El.textContent;
     } else if (s?.pending_stage2_run_id) {
-      s2El.textContent = `Stage 2: 待空闲补跑 (${s.pending_stage2_run_id})`;
+      const reasonSuffix = s?.stage2_idle_reason ? ` · ${s.stage2_idle_reason}` : '';
+      s2El.textContent = `Stage 2: 待空闲补跑 (${s.pending_stage2_run_id})${reasonSuffix}`;
+      s2El.title = s2El.textContent;
     } else {
       const modeText = s?.stage2_mode || 'OFF';
       const readyText = s?.stage2_idle_reason ? ` · ${s.stage2_idle_reason}` : '';
       s2El.textContent = `Stage 2: ${modeText}${readyText}`;
+      s2El.title = s2El.textContent;
     }
   }
   const trigBtn = document.getElementById('si-trigger-btn');
@@ -52072,7 +52110,7 @@ function renderOverviewSelfInspectionCardHtml() {
             <span class="font-semibold text-slate-800">平台自检健康</span>
             <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${badge.cls}">${esc(badge.text)}</span>
           </div>
-          <span class="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 text-slate-600 text-[10px]">${esc(s2Status)}</span>
+          <span class="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 text-slate-600 text-[10px]" title="${esc(s?.stage2_idle_reason || s2Status)}">${esc(s2Status)}</span>
         </div>
         ${liveRowHtml}
         <div class="text-slate-500">${esc(subText)}</div>
@@ -52448,9 +52486,14 @@ function renderSiFindingsTabHtml() {
   const preliminaryNoticeHtml = isViewingActiveRun
     ? '<div class="px-3 py-2 rounded-lg border border-indigo-200 bg-indigo-50/60 text-indigo-800 text-[11px]">以下为 Stage 1 初步聚合结果，Stage 2 只读源码核验完成后将自动刷新分类与引用路径。</div>'
     : '';
+  const deferReason = extractSiDeferReason(run, state.selfInspectionSummary);
   const deferredBusyBannerHtml =
     run.stage2_status === 'DEFERRED_BUSY' && !s2Summary
-      ? '<div class="px-3 py-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[11px]">Stage 2 深度诊断因目标工作区繁忙已顺延等待空闲窗口（最多挂起 12 小时自动补跑，也可点击右上角「取消巡检」放弃本次补跑）。</div>'
+      ? deferReason.includes('静默期')
+        ? `<div class="px-3 py-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[11px]">Stage 2 深度诊断处于静默期等待（${esc(deferReason)}），满足条件后将自动补跑（最多挂起 12 小时），也可点击右上角「立即自检」直接执行或「取消巡检」放弃本次补跑。</div>`
+        : deferReason
+          ? `<div class="px-3 py-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[11px]">Stage 2 深度诊断因当前节点或工作区未就绪已顺延等待空闲窗口（${esc(deferReason)}；最多挂起 12 小时自动补跑，也可点击右上角「取消巡检」放弃本次补跑）。</div>`
+          : '<div class="px-3 py-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-[11px]">Stage 2 深度诊断因目标工作区繁忙或未就绪已顺延等待空闲窗口（最多挂起 12 小时自动补跑，也可点击右上角「取消巡检」放弃本次补跑）。</div>'
       : '';
   const dimChips = ['all', 'EXEC_RUNTIME', 'GOVERNANCE', 'KNOWLEDGE', 'PLATFORM_CODE']
     .map(d => {
@@ -52820,9 +52863,13 @@ async function handleSelfInspectionTriggerNow(fromModal = false) {
     } else {
       toast('已启动平台自检（含 Stage 2 深度核验，通常耗时 2–5 分钟，可关闭窗口在后台继续）');
     }
+    let polledRun = null;
     if (newRunId) {
       for (let attempt = 0; attempt < 8; attempt++) {
         const polled = await api.getSelfInspectionRun(newRunId).catch(() => null);
+        if (polled) {
+          polledRun = polled;
+        }
         if (
           polled &&
           ['COMPLETED', 'PARTIAL_STAGE1_ONLY', 'FAILED', 'CANCELLED', 'RUNNING_STAGE2'].includes(
@@ -52848,6 +52895,16 @@ async function handleSelfInspectionTriggerNow(fromModal = false) {
     const latestSummary = state.selfInspectionSummary;
     if (latestSummary?.is_running) {
       syncSelfInspectionLivePollingFromSummary(latestSummary, true);
+    } else if (polledRun) {
+      if (
+        polledRun.status === 'PARTIAL_STAGE1_ONLY' &&
+        polledRun.stage2_status === 'DEFERRED_BUSY'
+      ) {
+        toast(formatSiDeferredToast(polledRun, latestSummary));
+      } else if (polledRun.status === 'FAILED') {
+        const failToast = formatSiTerminalToast({ latest_run: polledRun });
+        toast(typeof failToast === 'string' ? failToast : failToast.msg, true);
+      }
     }
   } catch (err) {
     const msg = err?.message || '触发自检失败';

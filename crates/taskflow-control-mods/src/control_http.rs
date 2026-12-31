@@ -536,8 +536,8 @@ impl Module for ControlHttpModule {
         ));
         if let Ok(hub) = tunnel_handle_for_hook.acquire() {
             let coord = self_inspection.clone();
-            hub.set_business_dispatch_hook(Arc::new(move |node_id: &str| {
-                coord.on_business_dispatch_to_node(node_id);
+            hub.set_business_dispatch_hook(Arc::new(move |node_id: &str, source: &str| {
+                coord.on_business_dispatch_to_node_with_source(node_id, source);
             }));
             let coord_timeout = self_inspection.clone();
             hub.set_tunnel_timeout_hook(Arc::new(move |endpoint_class: &str| {
@@ -12124,7 +12124,9 @@ async fn post_submit_workspace_turn(
         && let Ok(ws) = lease.get_workspace(&ws_id).await
         && let Some(ref node_id) = ws.assigned_node_id
     {
-        s.self_inspection.record_node_dispatch(node_id).await;
+        s.self_inspection
+            .record_node_dispatch_with_source(node_id, "submit_turn")
+            .await;
     }
     Ok(Json(resp))
 }
