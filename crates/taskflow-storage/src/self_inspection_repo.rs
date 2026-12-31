@@ -449,6 +449,89 @@ pub struct ReconcileFindingsOutcome {
     pub reopened_fingerprints: Vec<String>,
 }
 
+#[derive(Debug, Default)]
+pub struct ReconcileFindingsContext<'a> {
+    pub window_from: Option<&'a str>,
+    /// Active non-completed workspace IDs in the cluster (`None` = legacy/unspecified).
+    pub live_workspace_ids: Option<&'a HashSet<String>>,
+    /// Authoritative currently enabled guard rule IDs per workspace (`Some` = compiled_gov_authoritative).
+    pub active_guard_rule_ids_by_ws: Option<&'a BTreeMap<String, HashSet<String>>>,
+}
+
+fn is_finding_authoritatively_refuted(
+    prev_finding: &SelfInspectionFinding,
+    live_workspace_ids: Option<&HashSet<String>>,
+    active_guard_rule_ids_by_ws: &BTreeMap<String, HashSet<String>>,
+) -> bool {
+    if prev_finding.affected_workspace_ids.is_empty() {
+        return false;
+    }
+    let threshold = if prev_finding.affected_workspace_ids.len() >= 2 {
+        2
+    } else {
+        1
+    };
+    let rule_ids: Vec<&str> = match prev_finding.code.as_str() {
+        "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED" | "GLOBAL_RULE_CROSS_WS_TIMEOUT_OR_MISSING_TOOL" => {
+            match prev_finding
+                .evidence
+                .get("rule_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(r) => vec![r],
+                None => return false,
+            }
+        }
+        "PLATFORM_BUILTIN_PROFILE_MISMATCH_PATTERN" => {
+            let mut ids = Vec::new();
+            if let Some(single) = prev_finding
+                .evidence
+                .get("rule_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ids.push(single);
+            }
+            if let Some(arr) = prev_finding
+                .evidence
+                .get("rule_ids")
+                .and_then(serde_json::Value::as_array)
+            {
+                for item in arr {
+                    if let Some(s) = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && !ids.contains(&s)
+                    {
+                        ids.push(s);
+                    }
+                }
+            }
+            if ids.is_empty() {
+                return false;
+            }
+            ids
+        }
+        _ => return false,
+    };
+
+    let active_bound_count = prev_finding
+        .affected_workspace_ids
+        .iter()
+        .filter(|ws_id| {
+            live_workspace_ids.is_none_or(|live| live.contains(ws_id.as_str()))
+                && active_guard_rule_ids_by_ws
+                    .get(ws_id.as_str())
+                    .is_some_and(|rules| rule_ids.iter().any(|rid| rules.contains(*rid)))
+        })
+        .count();
+    active_bound_count < threshold
+}
+
 #[derive(Debug, Clone)]
 pub struct NodeIdleActivitySnapshot {
     pub active_workspaces: i64,
@@ -1855,6 +1938,26 @@ impl TaskFlowRepo {
         inspected_workspace_ids: &[String],
         findings: &mut [SelfInspectionFinding],
     ) -> TaskFlowResult<ReconcileFindingsOutcome> {
+        self.reconcile_self_inspection_finding_states_after_run_with_context(
+            run_id,
+            trigger_kind,
+            window_to,
+            inspected_workspace_ids,
+            findings,
+            &ReconcileFindingsContext::default(),
+        )
+        .await
+    }
+
+    pub async fn reconcile_self_inspection_finding_states_after_run_with_context(
+        &self,
+        run_id: &str,
+        trigger_kind: SelfInspectionTriggerKind,
+        window_to: &str,
+        inspected_workspace_ids: &[String],
+        findings: &mut [SelfInspectionFinding],
+        ctx: &ReconcileFindingsContext<'_>,
+    ) -> TaskFlowResult<ReconcileFindingsOutcome> {
         let mut tx = self.begin_write().await?;
         let now_dt = Utc::now();
         let now = now_dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -1874,6 +1977,17 @@ impl TaskFlowRepo {
             .map(|r| (r.finding_fingerprint.clone(), r))
             .collect();
 
+        let effective_window_from: Option<String> = match ctx.window_from {
+            Some(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            _ => sqlx::query_scalar::<_, String>(
+                "SELECT window_from FROM platform_self_inspection_runs WHERE run_id = ?",
+            )
+            .bind(run_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?,
+        };
+        let window_from_dt = effective_window_from.as_deref().and_then(parse_utc);
         let window_to_dt = parse_utc(window_to);
         for finding in findings.iter_mut() {
             let fp = finding.finding_fingerprint.clone();
@@ -1923,10 +2037,19 @@ impl TaskFlowRepo {
 
                 let overlapping_manual = trigger_kind == SelfInspectionTriggerKind::Manual
                     && state.last_seen_window_to.as_deref().is_some_and(|prev_to| {
-                        match (parse_utc(prev_to), window_to_dt) {
+                        let prev_to_dt = parse_utc(prev_to);
+                        let cur_to_le_prev = match (prev_to_dt, window_to_dt) {
                             (Some(p), Some(cur)) => cur <= p,
                             _ => window_to <= prev_to,
-                        }
+                        };
+                        let cur_from_lt_prev =
+                            effective_window_from.as_deref().is_some_and(|cur_from| {
+                                match (prev_to_dt, window_from_dt) {
+                                    (Some(p), Some(cur)) => cur < p,
+                                    _ => cur_from < prev_to,
+                                }
+                            });
+                        cur_to_le_prev || cur_from_lt_prev
                     });
                 let next_occurrence = if overlapping_manual {
                     state.occurrence_count
@@ -2005,144 +2128,178 @@ impl TaskFlowRepo {
             }
         }
 
-        // Only SCHEDULED runs advance consecutive_missed_runs and trigger K=2 auto-RESOLVED.
-        if trigger_kind == SelfInspectionTriggerKind::Scheduled {
-            let inspected_set: HashSet<&str> =
-                inspected_workspace_ids.iter().map(String::as_str).collect();
-            let mut cached_run_findings: BTreeMap<String, Vec<SelfInspectionFinding>> =
-                BTreeMap::new();
-            for (fp, state) in existing_map {
-                if detected_set.contains(&fp) {
-                    continue;
-                }
-                if state.status == SelfInspectionFindingStatus::Snoozed
-                    && state
-                        .snoozed_until
-                        .as_deref()
-                        .and_then(parse_utc)
-                        .is_some_and(|until| now_dt >= until)
-                {
-                    sqlx::query(
-                        r#"
-                        UPDATE platform_self_inspection_finding_states
-                        SET status = 'OPEN', snoozed_until = NULL, updated_at = ?
-                        WHERE finding_fingerprint = ?
-                        "#,
-                    )
-                    .bind(&now)
-                    .bind(&fp)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
-                    continue;
-                }
-                if !matches!(
-                    state.status,
-                    SelfInspectionFindingStatus::Open | SelfInspectionFindingStatus::Acknowledged
+        // Advance stale finding resolution across SCHEDULED (K=2) and MANUAL (authoritative
+        // rule/profile refutation or full disjoint clean window) runs.
+        let inspected_set: HashSet<&str> =
+            inspected_workspace_ids.iter().map(String::as_str).collect();
+        let mut cached_run_findings: BTreeMap<String, Vec<SelfInspectionFinding>> =
+            BTreeMap::new();
+        for (fp, state) in existing_map {
+            if detected_set.contains(&fp) {
+                continue;
+            }
+            if trigger_kind == SelfInspectionTriggerKind::Scheduled
+                && state.status == SelfInspectionFindingStatus::Snoozed
+                && state
+                    .snoozed_until
+                    .as_deref()
+                    .and_then(parse_utc)
+                    .is_some_and(|until| now_dt >= until)
+            {
+                sqlx::query(
+                    r#"
+                    UPDATE platform_self_inspection_finding_states
+                    SET status = 'OPEN', snoozed_until = NULL, updated_at = ?
+                    WHERE finding_fingerprint = ?
+                    "#,
+                )
+                .bind(&now)
+                .bind(&fp)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                continue;
+            }
+            if !matches!(
+                state.status,
+                SelfInspectionFindingStatus::Open | SelfInspectionFindingStatus::Acknowledged
+            ) {
+                continue;
+            }
+            if !cached_run_findings.contains_key(&state.last_seen_run_id) {
+                let raw: Option<(String,)> = sqlx::query_as(
+                    "SELECT findings_json FROM platform_self_inspection_runs WHERE run_id = ?",
+                )
+                .bind(&state.last_seen_run_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                let parsed = raw
+                    .and_then(|(s,)| serde_json::from_str::<Vec<SelfInspectionFinding>>(&s).ok())
+                    .unwrap_or_default();
+                cached_run_findings.insert(state.last_seen_run_id.clone(), parsed);
+            }
+            let Some(prev_finding) = cached_run_findings
+                .get(&state.last_seen_run_id)
+                .and_then(|list| list.iter().find(|f| f.finding_fingerprint == fp))
+            else {
+                // Fail-closed when prior run findings_json cannot confirm affected workspaces.
+                continue;
+            };
+            let authoritatively_refuted = ctx.active_guard_rule_ids_by_ws.is_some_and(|rules| {
+                is_finding_authoritatively_refuted(prev_finding, ctx.live_workspace_ids, rules)
+            });
+            let covered = if prev_finding.affected_workspace_ids.is_empty() {
+                !inspected_set.is_empty()
+            } else {
+                prev_finding.affected_workspace_ids.iter().all(|w| {
+                    inspected_set.contains(w.as_str())
+                        || ctx
+                            .live_workspace_ids
+                            .is_some_and(|live| !live.contains(w.as_str()))
+                })
+            };
+            let (missed, resolve_note): (i64, Option<&'static str>) = if authoritatively_refuted {
+                (
+                    SELF_INSPECTION_AUTO_RESOLVE_MISSED_RUNS,
+                    Some("auto-resolved: rule/profile binding no longer active on affected workspaces"),
+                )
+            } else if trigger_kind == SelfInspectionTriggerKind::Scheduled && covered {
+                let next_missed = state.consecutive_missed_runs.saturating_add(1);
+                let note = (next_missed >= SELF_INSPECTION_AUTO_RESOLVE_MISSED_RUNS)
+                    .then_some("auto-resolved after K=2 consecutive clean self-inspections");
+                (next_missed, note)
+            } else if trigger_kind == SelfInspectionTriggerKind::Manual && covered {
+                let disjoint_clean_window = match (
+                    effective_window_from.as_deref(),
+                    state.last_seen_window_to.as_deref(),
                 ) {
-                    continue;
-                }
-                // Check coverage: cluster-wide (empty affected_workspace_ids) or intersects inspected_workspace_ids.
-                if !cached_run_findings.contains_key(&state.last_seen_run_id) {
-                    let raw: Option<(String,)> = sqlx::query_as(
-                        "SELECT findings_json FROM platform_self_inspection_runs WHERE run_id = ?",
-                    )
-                    .bind(&state.last_seen_run_id)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
-                    let parsed = raw
-                        .and_then(|(s,)| {
-                            serde_json::from_str::<Vec<SelfInspectionFinding>>(&s).ok()
-                        })
-                        .unwrap_or_default();
-                    cached_run_findings.insert(state.last_seen_run_id.clone(), parsed);
-                }
-                let affected_ws_opt: Option<Vec<&str>> = cached_run_findings
-                    .get(&state.last_seen_run_id)
-                    .and_then(|list| list.iter().find(|f| f.finding_fingerprint == fp))
-                    .map(|f| {
-                        f.affected_workspace_ids
-                            .iter()
-                            .map(String::as_str)
-                            .collect()
-                    });
-                let covered = match affected_ws_opt {
-                    None => false,
-                    Some(ref ws_list) if ws_list.is_empty() => !inspected_set.is_empty(),
-                    Some(ref ws_list) => ws_list.iter().all(|w| inspected_set.contains(w)),
-                };
-                if !covered {
-                    continue;
-                }
-                let missed = state.consecutive_missed_runs.saturating_add(1);
-                if missed >= SELF_INSPECTION_AUTO_RESOLVE_MISSED_RUNS {
-                    sqlx::query(
-                        r#"
-                        UPDATE platform_self_inspection_finding_states
-                        SET status = 'RESOLVED',
-                            consecutive_missed_runs = ?,
-                            updated_at = ?
-                        WHERE finding_fingerprint = ?
-                        "#,
-                    )
-                    .bind(missed)
-                    .bind(&now)
-                    .bind(&fp)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
-                    outcome.resolved_fingerprints.push(fp.clone());
-
-                    let dedup_key = format!("self-inspect:{fp}");
-                    let todo_ids: Vec<(String,)> = sqlx::query_as(
-                        r#"
-                        SELECT todo_id FROM workspace_todos
-                        WHERE dedup_key = ?
-                          AND created_by = 'SELF_INSPECTION'
-                          AND status = 'OPEN'
-                        "#,
-                    )
-                    .bind(&dedup_key)
-                    .fetch_all(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
-                    for (todo_id,) in todo_ids {
-                        sqlx::query(
-                            r#"
-                            UPDATE workspace_todos
-                            SET status = 'RESOLVED',
-                                resolution_kind = ?,
-                                resolution_note = 'auto-resolved after K=2 consecutive clean self-inspections',
-                                updated_at = ?,
-                                resolved_at = ?
-                            WHERE todo_id = ? AND status = 'OPEN'
-                            "#,
-                        )
-                        .bind(TodoResolutionKind::AutoSuperseded.as_str())
-                        .bind(&now)
-                        .bind(&now)
-                        .bind(&todo_id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(db_err)?;
-                        outcome.cascade_closed_todo_ids.push(todo_id);
+                    (Some(cur_from), Some(prev_to)) => {
+                        match (window_from_dt, parse_utc(prev_to)) {
+                            (Some(cf), Some(pt)) => cf >= pt,
+                            _ => cur_from >= prev_to,
+                        }
                     }
+                    _ => false,
+                };
+                if disjoint_clean_window {
+                    (
+                        SELF_INSPECTION_AUTO_RESOLVE_MISSED_RUNS,
+                        Some("auto-resolved after full disjoint clean self-inspection window"),
+                    )
                 } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            if let Some(note_text) = resolve_note {
+                sqlx::query(
+                    r#"
+                    UPDATE platform_self_inspection_finding_states
+                    SET status = 'RESOLVED',
+                        consecutive_missed_runs = ?,
+                        updated_at = ?
+                    WHERE finding_fingerprint = ?
+                    "#,
+                )
+                .bind(missed)
+                .bind(&now)
+                .bind(&fp)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                outcome.resolved_fingerprints.push(fp.clone());
+
+                let dedup_key = format!("self-inspect:{fp}");
+                let todo_ids: Vec<(String,)> = sqlx::query_as(
+                    r#"
+                    SELECT todo_id FROM workspace_todos
+                    WHERE dedup_key = ?
+                      AND created_by = 'SELF_INSPECTION'
+                      AND status = 'OPEN'
+                    "#,
+                )
+                .bind(&dedup_key)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                for (todo_id,) in todo_ids {
                     sqlx::query(
                         r#"
-                        UPDATE platform_self_inspection_finding_states
-                        SET consecutive_missed_runs = ?, updated_at = ?
-                        WHERE finding_fingerprint = ?
+                        UPDATE workspace_todos
+                        SET status = 'RESOLVED',
+                            resolution_kind = ?,
+                            resolution_note = ?,
+                            updated_at = ?,
+                            resolved_at = ?
+                        WHERE todo_id = ? AND status = 'OPEN'
                         "#,
                     )
-                    .bind(missed)
+                    .bind(TodoResolutionKind::AutoSuperseded.as_str())
+                    .bind(note_text)
                     .bind(&now)
-                    .bind(&fp)
+                    .bind(&now)
+                    .bind(&todo_id)
                     .execute(&mut *tx)
                     .await
                     .map_err(db_err)?;
+                    outcome.cascade_closed_todo_ids.push(todo_id);
                 }
+            } else {
+                sqlx::query(
+                    r#"
+                    UPDATE platform_self_inspection_finding_states
+                    SET consecutive_missed_runs = ?, updated_at = ?
+                    WHERE finding_fingerprint = ?
+                    "#,
+                )
+                .bind(missed)
+                .bind(&now)
+                .bind(&fp)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
             }
         }
 
@@ -4594,5 +4751,369 @@ mod tests {
                 .as_deref(),
             Some(r2.run_id.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn s02_manual_overlap_guard_prevents_sliding_window_inflation() {
+        let (repo, ws_id, _task_id, _item_id) = setup_repo().await;
+        let mk_finding = || {
+            vec![SelfInspectionFinding {
+                finding_fingerprint: "fp-s02".into(),
+                dimension: SelfInspectionDimension::Governance,
+                code: "T2_INDEX_DOCS_BLOAT".into(),
+                severity: SelfInspectionSeverity::P2,
+                title: "T2 bloat".into(),
+                summary: "s".into(),
+                affected_workspace_ids: vec![ws_id.clone()],
+                occurrences: 1,
+                classification: None,
+                confidence: None,
+                evidence_refs: vec![],
+                recommended_action: None,
+                evidence: json!({}),
+                status: SelfInspectionFindingStatus::Open,
+                snoozed_until: None,
+                note: None,
+                linked_draft_id: None,
+                linked_todo_id: None,
+                reopened_from_draft_id: None,
+                occurrence_count: 1,
+            }]
+        };
+
+        let r1 = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-30T02:00:00.000Z",
+                "2026-12-31T02:00:00.000Z",
+                SelfInspectionStage2Mode::Off,
+            )
+            .await
+            .unwrap();
+        let mut f1 = mk_finding();
+        repo.reconcile_self_inspection_finding_states_after_run_with_context(
+            &r1.run_id,
+            SelfInspectionTriggerKind::Manual,
+            "2026-12-31T02:00:00.000Z",
+            std::slice::from_ref(&ws_id),
+            &mut f1,
+            &ReconcileFindingsContext {
+                window_from: Some("2026-12-30T02:00:00.000Z"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(f1[0].occurrence_count, 1);
+
+        // 25 seconds later: window_to advanced, but window_from < prev_window_to -> MUST NOT increment.
+        let r2 = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-30T02:00:25.000Z",
+                "2026-12-31T02:00:25.000Z",
+                SelfInspectionStage2Mode::Off,
+            )
+            .await
+            .unwrap();
+        let mut f2 = mk_finding();
+        repo.reconcile_self_inspection_finding_states_after_run_with_context(
+            &r2.run_id,
+            SelfInspectionTriggerKind::Manual,
+            "2026-12-31T02:00:25.000Z",
+            std::slice::from_ref(&ws_id),
+            &mut f2,
+            &ReconcileFindingsContext {
+                window_from: Some("2026-12-30T02:00:25.000Z"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(f2[0].occurrence_count, 1);
+        assert_eq!(
+            repo.get_self_inspection_finding_state("fp-s02")
+                .await
+                .unwrap()
+                .unwrap()
+                .last_seen_window_to
+                .as_deref(),
+            Some("2026-12-31T02:00:00.000Z"),
+            "overlapping manual run must not ratchet last_seen_window_to forward"
+        );
+
+        // Full disjoint window (window_from >= prev_window_to) MUST increment occurrence_count.
+        let r3 = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-31T02:00:00.000Z",
+                "2027-01-01T02:00:00.000Z",
+                SelfInspectionStage2Mode::Off,
+            )
+            .await
+            .unwrap();
+        let mut f3 = mk_finding();
+        repo.reconcile_self_inspection_finding_states_after_run_with_context(
+            &r3.run_id,
+            SelfInspectionTriggerKind::Manual,
+            "2027-01-01T02:00:00.000Z",
+            std::slice::from_ref(&ws_id),
+            &mut f3,
+            &ReconcileFindingsContext {
+                window_from: Some("2026-12-31T02:00:00.000Z"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(f3[0].occurrence_count, 2);
+    }
+
+    #[tokio::test]
+    async fn s03_authoritative_refutation_disjoint_manual_and_retired_ws_converge_todos() {
+        let (repo, ws_a, _task_id, _item_id) = setup_repo().await;
+        let ws_b = "WS-S03-B".to_string();
+        let ws_retired = "WS-S03-RETIRED".to_string();
+        let now = "2026-12-27T00:00:00Z";
+        for wid in [&ws_b, &ws_retired] {
+            sqlx::query(
+                r#"
+                INSERT INTO workspaces (
+                    workspace_id, name, work_dir, owner_group, common_goal, retention_policy_json,
+                    git_source_json, status, current_epoch, context_revision, created_at, updated_at
+                ) VALUES (?, ?, ?, 'core', 'g', '{"mode":"CONTEXT_ONLY"}', '{"type":"BUILTIN_MANAGED","base_ref":"master"}', 'IDLE', 1, 0, ?, ?)
+                "#,
+            )
+            .bind(wid)
+            .bind(wid)
+            .bind(wid.to_lowercase())
+            .bind(now)
+            .bind(now)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        }
+
+        let mk = |fp: &str, code: &str, ws: Vec<String>, ev: serde_json::Value| {
+            SelfInspectionFinding {
+                finding_fingerprint: fp.into(),
+                dimension: SelfInspectionDimension::Governance,
+                code: code.into(),
+                severity: SelfInspectionSeverity::P1,
+                title: fp.into(),
+                summary: fp.into(),
+                affected_workspace_ids: ws,
+                occurrences: 2,
+                classification: None,
+                confidence: None,
+                evidence_refs: vec![],
+                recommended_action: None,
+                evidence: ev,
+                status: SelfInspectionFindingStatus::Open,
+                snoozed_until: None,
+                note: None,
+                linked_draft_id: None,
+                linked_todo_id: None,
+                reopened_from_draft_id: None,
+                occurrence_count: 1,
+            }
+        };
+
+        let r1 = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Scheduled,
+                "2026-12-26T00:00:00.000Z",
+                "2026-12-27T00:00:00.000Z",
+                SelfInspectionStage2Mode::Off,
+            )
+            .await
+            .unwrap();
+        let mut init = vec![
+            mk(
+                "fp-rule",
+                "GLOBAL_RULE_CROSS_WS_ALWAYS_SKIPPED",
+                vec![ws_a.clone(), ws_b.clone()],
+                json!({ "rule_id": "fe-csp-inline-scan" }),
+            ),
+            mk(
+                "fp-telemetry",
+                "REANCHOR_STORM_OR_COLD_FALLBACK",
+                vec![ws_a.clone()],
+                json!({}),
+            ),
+            mk(
+                "fp-retired",
+                "REANCHOR_STORM_OR_COLD_FALLBACK",
+                vec![ws_a.clone(), ws_retired.clone()],
+                json!({}),
+            ),
+        ];
+        repo.reconcile_self_inspection_finding_states_after_run(
+            &r1.run_id,
+            SelfInspectionTriggerKind::Scheduled,
+            "2026-12-27T00:00:00.000Z",
+            &[ws_a.clone(), ws_b.clone(), ws_retired.clone()],
+            &mut init,
+        )
+        .await
+        .unwrap();
+        repo.finish_self_inspection_run(FinishSelfInspectionRunInput {
+            run_id: r1.run_id.clone(),
+            status: SelfInspectionRunStatus::Completed,
+            inspected_workspace_ids: vec![ws_a.clone(), ws_b.clone(), ws_retired.clone()],
+            active_turns_count: 3,
+            stage1_health_score: 60,
+            stage1_metrics: json!({}),
+            stage2_mode: SelfInspectionStage2Mode::Off,
+            stage2_status: SelfInspectionStage2Status::Skipped,
+            stage2_job_id: None,
+            stage2_summary: None,
+            findings: init.clone(),
+            auto_actions: vec![],
+            warnings: vec![],
+            error_message: None,
+            duration_ms: 1,
+        })
+        .await
+        .unwrap();
+
+        let todo_rule = repo
+            .create_or_dedup_workspace_todo(crate::CreateWorkspaceTodoInput {
+                workspace_id: ws_a.clone(),
+                kind: TodoKind::ManualFollowup,
+                priority: TaskPriority::P1,
+                title: "Rule todo".into(),
+                summary: "s".into(),
+                options: vec![],
+                session_key: "main".into(),
+                task_id: None,
+                item_id: None,
+                turn_index: None,
+                draft_id: None,
+                dedup_key: "self-inspect:fp-rule".into(),
+                created_by: TodoCreatedBy::SelfInspection,
+            })
+            .await
+            .unwrap()
+            .record
+            .todo_id;
+        let todo_tel = repo
+            .create_or_dedup_workspace_todo(crate::CreateWorkspaceTodoInput {
+                workspace_id: ws_a.clone(),
+                kind: TodoKind::ManualFollowup,
+                priority: TaskPriority::P1,
+                title: "Tel todo".into(),
+                summary: "s".into(),
+                options: vec![],
+                session_key: "main".into(),
+                task_id: None,
+                item_id: None,
+                turn_index: None,
+                draft_id: None,
+                dedup_key: "self-inspect:fp-telemetry".into(),
+                created_by: TodoCreatedBy::SelfInspection,
+            })
+            .await
+            .unwrap()
+            .record
+            .todo_id;
+
+        // 1. Overlapping MANUAL run with rule STILL bound on both ws_a & ws_b -> NOTHING resolves.
+        let mut live_ws: HashSet<String> = [ws_a.clone(), ws_b.clone()].into_iter().collect();
+        let mut rules_bound = BTreeMap::new();
+        rules_bound.insert(
+            ws_a.clone(),
+            ["fe-csp-inline-scan".to_string()].into_iter().collect(),
+        );
+        rules_bound.insert(
+            ws_b.clone(),
+            ["fe-csp-inline-scan".to_string()].into_iter().collect(),
+        );
+        let r2 = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-26T12:00:00.000Z",
+                "2026-12-27T12:00:00.000Z",
+                SelfInspectionStage2Mode::Off,
+            )
+            .await
+            .unwrap();
+        let o2 = repo
+            .reconcile_self_inspection_finding_states_after_run_with_context(
+                &r2.run_id,
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-27T12:00:00.000Z",
+                std::slice::from_ref(&ws_a),
+                &mut [],
+                &ReconcileFindingsContext {
+                    window_from: Some("2026-12-26T12:00:00.000Z"),
+                    live_workspace_ids: Some(&live_ws),
+                    active_guard_rule_ids_by_ws: Some(&rules_bound),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(o2.resolved_fingerprints.is_empty());
+
+        // 2. Overlapping MANUAL run where ws_b unbound fe-csp-inline-scan -> fp-rule resolves immediately
+        // even though ws_b had 0 turns in inspected_workspace_ids! fp-telemetry & fp-retired stay OPEN.
+        rules_bound.remove(&ws_b);
+        let r3 = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-26T13:00:00.000Z",
+                "2026-12-27T13:00:00.000Z",
+                SelfInspectionStage2Mode::Off,
+            )
+            .await
+            .unwrap();
+        let o3 = repo
+            .reconcile_self_inspection_finding_states_after_run_with_context(
+                &r3.run_id,
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-27T13:00:00.000Z",
+                std::slice::from_ref(&ws_a),
+                &mut [],
+                &ReconcileFindingsContext {
+                    window_from: Some("2026-12-26T13:00:00.000Z"),
+                    live_workspace_ids: Some(&live_ws),
+                    active_guard_rule_ids_by_ws: Some(&rules_bound),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(o3.resolved_fingerprints, vec!["fp-rule".to_string()]);
+        assert_eq!(o3.cascade_closed_todo_ids, vec![todo_rule]);
+
+        // 3. Full disjoint clean MANUAL run (window_from >= last_seen_window_to) covering ws_a
+        // resolves BOTH fp-telemetry and fp-retired (since ws_retired is no longer in live_ws).
+        live_ws.remove(&ws_retired);
+        let r4 = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-27T00:00:00.000Z",
+                "2026-12-28T00:00:00.000Z",
+                SelfInspectionStage2Mode::Off,
+            )
+            .await
+            .unwrap();
+        let o4 = repo
+            .reconcile_self_inspection_finding_states_after_run_with_context(
+                &r4.run_id,
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-28T00:00:00.000Z",
+                std::slice::from_ref(&ws_a),
+                &mut [],
+                &ReconcileFindingsContext {
+                    window_from: Some("2026-12-27T00:00:00.000Z"),
+                    live_workspace_ids: Some(&live_ws),
+                    active_guard_rule_ids_by_ws: Some(&rules_bound),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(o4.resolved_fingerprints.contains(&"fp-telemetry".to_string()));
+        assert!(o4.resolved_fingerprints.contains(&"fp-retired".to_string()));
+        assert_eq!(o4.cascade_closed_todo_ids, vec![todo_tel]);
     }
 }

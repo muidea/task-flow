@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration as StdDuration, Instant};
@@ -40,7 +40,7 @@ use taskflow_proto::{
 use taskflow_storage::{
     CreateWorkspaceTodoInput, TaskFlowRepo,
     self_inspection_repo::{
-        CreateSelfInspectionDraftInput, FinishSelfInspectionRunInput,
+        CreateSelfInspectionDraftInput, FinishSelfInspectionRunInput, ReconcileFindingsContext,
         SaveSelfInspectionStage1SnapshotInput, SelfInspectionContextRefreshJobRow,
         SelfInspectionErrorSample, SelfInspectionExportRow, SelfInspectionGovBindingRow,
         SelfInspectionPackRow, SelfInspectionReviewCycleRow, SelfInspectionSharedBindingRow,
@@ -2849,19 +2849,34 @@ async fn collect_all_self_inspection_redaction_secrets(
     secrets
 }
 
-/// Selects at most `top_k` highest-priority findings for Stage 2 and marks remaining ones
-/// with `evidence["stage2_skipped_budget"] = true`.
+fn is_stage2_eligible_status(status: SelfInspectionFindingStatus) -> bool {
+    matches!(
+        status,
+        SelfInspectionFindingStatus::Open | SelfInspectionFindingStatus::Acknowledged
+    )
+}
+
+/// Selects at most `top_k` highest-priority eligible (`OPEN` / `ACKNOWLEDGED`) findings for
+/// Stage 2, prioritizing `OPEN` strictly ahead of `ACKNOWLEDGED`, clearing stale
+/// `stage2_skipped_budget` markers, and marking only overflow eligible findings as budget-skipped.
 pub fn select_stage2_top_k_findings(
     findings: &mut [SelfInspectionFinding],
     top_k: usize,
 ) -> Vec<usize> {
-    let mut indices: Vec<usize> = (0..findings.len()).collect();
+    for f in findings.iter_mut() {
+        if let Some(obj) = f.evidence.as_object_mut() {
+            obj.remove("stage2_skipped_budget");
+        }
+    }
+    let mut indices: Vec<usize> = (0..findings.len())
+        .filter(|&i| is_stage2_eligible_status(findings[i].status))
+        .collect();
     indices.sort_by(|&a, &b| {
         let fa = &findings[a];
         let fb = &findings[b];
-        fa.severity
-            .rank()
-            .cmp(&fb.severity.rank())
+        (fa.status != SelfInspectionFindingStatus::Open)
+            .cmp(&(fb.status != SelfInspectionFindingStatus::Open))
+            .then_with(|| fa.severity.rank().cmp(&fb.severity.rank()))
             .then_with(|| {
                 (fa.dimension != SelfInspectionDimension::PlatformCode)
                     .cmp(&(fb.dimension != SelfInspectionDimension::PlatformCode))
@@ -2901,7 +2916,7 @@ fn should_trigger_stage2(
         return (true, "manual_force");
     }
     let has_sev_trigger = findings.iter().any(|f| {
-        f.status.counts_against_health_score()
+        is_stage2_eligible_status(f.status)
             && f.severity.rank() <= settings.stage2_trigger_min_severity.rank()
     });
     if has_sev_trigger {
@@ -2909,7 +2924,7 @@ fn should_trigger_stage2(
     }
     if settings.deep_full_review_interval_runs > 0
         && runs_since_deep >= settings.deep_full_review_interval_runs
-        && !findings.is_empty()
+        && findings.iter().any(|f| is_stage2_eligible_status(f.status))
     {
         return (true, "deep_full_review_interval");
     }
@@ -2928,6 +2943,18 @@ fn build_stage2_evidence_bundle_json(
     selected_indices: &[usize],
     secrets: &[String],
 ) -> String {
+    let total_findings = findings.len();
+    let open_findings = findings
+        .iter()
+        .filter(|f| f.status == SelfInspectionFindingStatus::Open)
+        .count();
+    let acknowledged_findings = findings
+        .iter()
+        .filter(|f| f.status == SelfInspectionFindingStatus::Acknowledged)
+        .count();
+    let eligible_findings = open_findings + acknowledged_findings;
+    let suppressed_findings = total_findings.saturating_sub(eligible_findings);
+
     let mut compact_findings: Vec<Value> = selected_indices
         .iter()
         .filter_map(|&idx| findings.get(idx))
@@ -2937,6 +2964,7 @@ fn build_stage2_evidence_bundle_json(
                 "dimension": f.dimension.as_str(),
                 "code": f.code,
                 "severity": f.severity.as_str(),
+                "status": f.status.as_str(),
                 "title": truncate_utf8_bytes(&f.title, 200),
                 "summary": truncate_utf8_bytes(&f.summary, 480),
                 "affected_workspace_ids": f.affected_workspace_ids,
@@ -2948,12 +2976,23 @@ fn build_stage2_evidence_bundle_json(
 
     let ws_bindings = stage1_metrics.get("workspace_current_bindings").cloned();
     let build_redacted = |items: &[Value], include_metrics: bool| -> String {
+        let selected_for_stage2 = items.len();
+        let skipped_by_budget = eligible_findings.saturating_sub(selected_for_stage2);
+        let findings_scope = json!({
+            "total_findings": total_findings,
+            "open_findings": open_findings,
+            "acknowledged_findings": acknowledged_findings,
+            "suppressed_findings": suppressed_findings,
+            "selected_for_stage2": selected_for_stage2,
+            "skipped_by_budget": skipped_by_budget,
+        });
         let mut payload = json!({
             "run_id": run_id,
             "window_from": window_from,
             "window_to": window_to,
             "inspected_workspace_ids": inspected_ws_ids,
             "active_turns_count": active_turns_count,
+            "findings_scope": findings_scope,
             "stage1_metrics": if include_metrics { stage1_metrics.clone() } else { json!({}) },
             "findings": items,
         });
@@ -3007,6 +3046,7 @@ fn build_stage2_prompts(
 3. 对每条输入发现给出三分归因（CONFIG_OR_OPS | PLATFORM_CODE_IMPROVEMENT | EXTERNAL_OR_ENV），置信度 0.0~1.0，并给出根因与可执行建议。
 4. 仅输出一个 ```taskflow-self-inspection JSON 代码块，符合以下结构：
 5. 若输入包含 workspace_current_bindings，请将其视为各工作区当前权威已启用规程绑定，切勿建议解绑当前已不存在的规程。
+6. executive_summary 引用发现总数时请以 findings_scope 为准，不要将仅送审的 selected_for_stage2 误称为全部发现。
 {
   "executive_summary": "一句话总结",
   "inspected_git_head_sha": null,
@@ -4161,11 +4201,11 @@ pub async fn apply_auto_actions_for_run_with_window(
     if p2_skipped_severity_count > 0 {
         if !settings.auto_create_p2_config_todos {
             warnings.push(format!(
-                "自动动作跳过：{p2_skipped_severity_count} 项为 P2 级别（自动建平台开发草案仅对 P0/P1 生效；可在「定时与自动阈值策略」开启「高频确定性 P2 配置项自动转待办」，或使用单条「转待办/转草案」收口）"
+                "自动动作跳过：{p2_skipped_severity_count} 项为 P2 级别（仅统计未关闭/未确认 P2；自动建平台开发草案仅对 P0/P1 生效；可在「定时与自动阈值策略」开启「高频确定性 P2 配置项自动转待办」，或使用单条「转待办/转草案」收口）"
             ));
         } else {
             warnings.push(format!(
-                "自动动作跳过：{p2_skipped_severity_count} 项为 P2 非确定性/非配置类发现（自动建平台开发草案仅对 P0/P1 生效，可按需手动确认/静默或转待办）"
+                "自动动作跳过：{p2_skipped_severity_count} 项为 P2 非确定性/非配置类发现（仅统计未关闭/未确认 P2；自动建平台开发草案仅对 P0/P1 生效，可按需手动确认/静默或转待办）"
             ));
         }
     }
@@ -4175,6 +4215,43 @@ pub async fn apply_auto_actions_for_run_with_window(
 fn is_stage2_timeout_error_message(raw_msg: &str) -> bool {
     let raw_low = raw_msg.to_ascii_lowercase();
     raw_low.contains("timeout") || raw_low.contains("timed out") || raw_msg.contains("超时")
+}
+
+fn finalize_resumed_stage2_completed(
+    stage1_metrics: &Value,
+    stage2_summary: &mut Option<Value>,
+    warnings: &mut Vec<String>,
+) {
+    warnings.retain(|w| {
+        !w.starts_with("Stage 2b 延后等待空闲窗口：")
+            && !w.contains("未绑定计算节点，跳过 Stage 2b。")
+            && !w.contains("Agent 繁忙延后")
+    });
+    let Some(Value::Object(obj)) = stage2_summary.as_mut() else {
+        return;
+    };
+    obj.insert("resumed_from_deferred".to_string(), json!(true));
+    let old_head = stage1_metrics
+        .get("stage1_self_dev_git_head_sha")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let new_head = obj
+        .get("inspected_git_head_sha")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let (Some(old_sha), Some(new_sha)) = (old_head, new_head.as_deref())
+        && old_sha != new_sha
+    {
+        let old8: String = old_sha.chars().take(8).collect();
+        let new8: String = new_sha.chars().take(8).collect();
+        obj.insert("head_advanced_since_stage1".to_string(), json!(true));
+        warnings.push(format!(
+            "提示：Stage 2b 补跑期间平台源码 HEAD 已由 {old8} 推进至 {new8}，核验基于最新源码。"
+        ));
+    }
 }
 
 fn record_stage2_yield_once(yielded: &AtomicBool, total: &std::sync::atomic::AtomicU64) -> bool {
@@ -4949,8 +5026,14 @@ impl SelfInspectionCoordinator {
                 .await;
             return;
         }
+        let mut stage2_summary = stage2_summary;
         let verified_acp = stage2_status == SelfInspectionStage2Status::Completed;
         if verified_acp {
+            finalize_resumed_stage2_completed(
+                &run.stage1_metrics,
+                &mut stage2_summary,
+                &mut run.warnings,
+            );
             let _ = repo.reset_stage1_runs_since_deep_review().await;
         }
         let should_run_auto_actions = !(cancel.is_cancelled()
@@ -5045,6 +5128,13 @@ impl SelfInspectionCoordinator {
             warnings.push("未配置 stage2_llm_endpoint_resource_id，跳过 Stage 2a LLM_API。".into());
             return (SelfInspectionStage2Status::Failed, None);
         };
+        let selected = select_stage2_top_k_findings(findings, STAGE2_TOP_K_FINDINGS);
+        if selected.is_empty() {
+            warnings.push(
+                "本轮无待核验的未关闭发现（均已静默/结单/忽略），跳过 Stage 2 深度诊断。".into(),
+            );
+            return (SelfInspectionStage2Status::Skipped, None);
+        }
         match repo
             .begin_self_inspection_stage2(run_id, SelfInspectionStage2Mode::LlmApi, None)
             .await
@@ -5062,7 +5152,6 @@ impl SelfInspectionCoordinator {
                 return (SelfInspectionStage2Status::Failed, None);
             }
         }
-        let selected = select_stage2_top_k_findings(findings, STAGE2_TOP_K_FINDINGS);
         let bundle = build_stage2_evidence_bundle_json(
             run_id,
             window_from,
@@ -5169,6 +5258,13 @@ impl SelfInspectionCoordinator {
         Option<Value>,
         bool,
     ) {
+        let selected = select_stage2_top_k_findings(findings, STAGE2_TOP_K_FINDINGS);
+        if selected.is_empty() {
+            warnings.push(
+                "本轮无待核验的未关闭发现（均已静默/结单/忽略），跳过 Stage 2 深度诊断。".into(),
+            );
+            return (SelfInspectionStage2Status::Skipped, None, None, false);
+        }
         let (idle_ok, idle_reason) = self
             .evaluate_stage2_idle_readiness_with_options(repo, settings, enforce_quiet_window)
             .await;
@@ -5202,7 +5298,6 @@ impl SelfInspectionCoordinator {
             "SIA-{}",
             uuid::Uuid::new_v4().simple().to_string()[..12].to_uppercase()
         );
-        let selected = select_stage2_top_k_findings(findings, STAGE2_TOP_K_FINDINGS);
         let bundle = build_stage2_evidence_bundle_json(
             run_id,
             window_from,
@@ -6022,13 +6117,30 @@ impl SelfInspectionCoordinator {
             return Ok(());
         }
 
+        let live_workspace_ids: HashSet<String> = workspaces
+            .iter()
+            .filter(|w| w.status != "COMPLETED")
+            .map(|w| w.workspace_id.clone())
+            .collect();
+        let active_guard_rule_ids_by_ws: BTreeMap<String, HashSet<String>> = compiled_gov_by_ws
+            .iter()
+            .map(|(ws_id, pol)| {
+                let rule_ids = pol.guard_rules.iter().map(|r| r.rule_id.clone()).collect();
+                (ws_id.clone(), rule_ids)
+            })
+            .collect();
         let reconcile = repo
-            .reconcile_self_inspection_finding_states_after_run(
+            .reconcile_self_inspection_finding_states_after_run_with_context(
                 run_id,
                 trigger_kind,
                 &to_str,
                 &output.inspected_workspace_ids,
                 &mut output.findings,
+                &ReconcileFindingsContext {
+                    window_from: Some(&from_str),
+                    live_workspace_ids: Some(&live_workspace_ids),
+                    active_guard_rule_ids_by_ws: Some(&active_guard_rule_ids_by_ws),
+                },
             )
             .await?;
 
@@ -6086,6 +6198,16 @@ impl SelfInspectionCoordinator {
                 json!(reconcile.reopened_fingerprints),
             );
             obj.insert("health_score_breakdown".to_string(), health_score_breakdown);
+            if let Some(ref self_ws_id) = settings.self_dev_workspace_id
+                && let Ok(self_ws) = repo.get_workspace(self_ws_id).await
+                && let Some(ref head_sha) = self_ws
+                    .data_repo_head_sha
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                obj.insert("stage1_self_dev_git_head_sha".to_string(), json!(head_sha));
+            }
             if let Some(c) = coord {
                 obj.insert(
                     "yield_count_total".to_string(),
@@ -9839,7 +9961,28 @@ mod tests {
                         stage2_status: SelfInspectionStage2Status::DeferredBusy,
                         stage2_job_id: None,
                         stage2_summary: None,
-                        findings: vec![],
+                        findings: vec![SelfInspectionFinding {
+                            finding_fingerprint: "fp-rcy-13dee".into(),
+                            dimension: SelfInspectionDimension::Governance,
+                            code: "T2_INDEX_DOCS_BLOAT".into(),
+                            severity: SelfInspectionSeverity::P2,
+                            title: "dummy open finding".into(),
+                            summary: "ensures Stage 2 has an eligible finding to audit".into(),
+                            affected_workspace_ids: vec!["WS-F01".into()],
+                            occurrences: 1,
+                            classification: None,
+                            confidence: None,
+                            evidence_refs: vec![],
+                            recommended_action: None,
+                            evidence: json!({}),
+                            status: SelfInspectionFindingStatus::Open,
+                            snoozed_until: None,
+                            note: None,
+                            linked_draft_id: None,
+                            linked_todo_id: None,
+                            reopened_from_draft_id: None,
+                            occurrence_count: 1,
+                        }],
                         auto_actions: vec![],
                         warnings: vec![],
                         error_message: None,
@@ -11883,5 +12026,147 @@ mod tests {
         );
 
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[test]
+    fn stage2_selection_excludes_suppressed_prioritizes_open_and_tracks_scope() {
+        let mk = |fp: &str,
+                  status: SelfInspectionFindingStatus,
+                  sev: SelfInspectionSeverity,
+                  ev: Value| {
+            SelfInspectionFinding {
+                finding_fingerprint: fp.into(),
+                dimension: SelfInspectionDimension::Governance,
+                code: "TEST_CODE".into(),
+                severity: sev,
+                title: fp.into(),
+                summary: "s".into(),
+                affected_workspace_ids: vec!["WS-1".into()],
+                occurrences: 3,
+                classification: None,
+                confidence: None,
+                evidence_refs: vec![],
+                recommended_action: None,
+                evidence: ev,
+                status,
+                snoozed_until: None,
+                note: None,
+                linked_draft_id: None,
+                linked_todo_id: None,
+                reopened_from_draft_id: None,
+                occurrence_count: 1,
+            }
+        };
+
+        let mut findings = vec![
+            mk(
+                "snoozed-p0",
+                SelfInspectionFindingStatus::Snoozed,
+                SelfInspectionSeverity::P0,
+                json!({ "stage2_skipped_budget": true }),
+            ),
+            mk(
+                "wontfix-p1",
+                SelfInspectionFindingStatus::WontFix,
+                SelfInspectionSeverity::P1,
+                json!({}),
+            ),
+            mk(
+                "resolved-p1",
+                SelfInspectionFindingStatus::Resolved,
+                SelfInspectionSeverity::P1,
+                json!({}),
+            ),
+            mk(
+                "drafted-p1",
+                SelfInspectionFindingStatus::DraftCreated,
+                SelfInspectionSeverity::P1,
+                json!({}),
+            ),
+            mk(
+                "ack-p0",
+                SelfInspectionFindingStatus::Acknowledged,
+                SelfInspectionSeverity::P0,
+                json!({}),
+            ),
+            mk(
+                "open-p2-a",
+                SelfInspectionFindingStatus::Open,
+                SelfInspectionSeverity::P2,
+                json!({}),
+            ),
+            mk(
+                "open-p2-b",
+                SelfInspectionFindingStatus::Open,
+                SelfInspectionSeverity::P2,
+                json!({}),
+            ),
+        ];
+
+        let selected = select_stage2_top_k_findings(&mut findings, 2);
+        assert_eq!(selected, vec![5, 6], "OPEN must strictly precede ACKNOWLEDGED");
+        assert_eq!(
+            findings[4].evidence.get("stage2_skipped_budget"),
+            Some(&json!(true)),
+            "overflow eligible ACKNOWLEDGED finding gets stage2_skipped_budget"
+        );
+        for i in 0..4 {
+            assert!(
+                findings[i].evidence.get("stage2_skipped_budget").is_none(),
+                "excluded status at idx={i} must not carry stale stage2_skipped_budget"
+            );
+        }
+
+        let bundle = build_stage2_evidence_bundle_json(
+            "SIR-TEST",
+            "2026-12-30T00:00:00Z",
+            "2026-12-31T00:00:00Z",
+            &["WS-1".into()],
+            5,
+            &json!({}),
+            &findings,
+            &selected,
+            &[],
+        );
+        let parsed: Value = serde_json::from_str(&bundle).unwrap();
+        assert_eq!(parsed["findings_scope"]["total_findings"], json!(7));
+        assert_eq!(parsed["findings_scope"]["open_findings"], json!(2));
+        assert_eq!(parsed["findings_scope"]["acknowledged_findings"], json!(1));
+        assert_eq!(parsed["findings_scope"]["suppressed_findings"], json!(4));
+        assert_eq!(parsed["findings_scope"]["selected_for_stage2"], json!(2));
+        assert_eq!(parsed["findings_scope"]["skipped_by_budget"], json!(1));
+
+        // When every finding is suppressed, selection is empty and Stage 2 should not trigger.
+        let mut all_suppressed = vec![findings[0].clone(), findings[1].clone()];
+        assert!(select_stage2_top_k_findings(&mut all_suppressed, 8).is_empty());
+        let mut cfg = SelfInspectionSettings::default();
+        cfg.stage2_mode = SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs;
+        assert_eq!(
+            should_trigger_stage2(&cfg, SelfInspectionRunStage2Directive::Auto, &all_suppressed, 99),
+            (false, "no_trigger_signal")
+        );
+    }
+
+    #[test]
+    fn resumed_stage2_completed_clears_defer_warnings_and_flags_head_advance() {
+        let mut warnings = vec![
+            "Stage 2b 延后等待空闲窗口：节点 busy".to_string(),
+            "工作区 'WS-1' 未绑定计算节点，跳过 Stage 2b。".to_string(),
+            "Agent 繁忙延后，等待下一轮空闲窗口".to_string(),
+            "保留的业务告警".to_string(),
+        ];
+        let metrics = json!({ "stage1_self_dev_git_head_sha": "11111111aaaaaaaabbbbbbbbccccccccdddddddd" });
+        let mut summary = Some(json!({
+            "inspected_git_head_sha": "22222222eeeeeeeffffffff0000000011111111"
+        }));
+        finalize_resumed_stage2_completed(&metrics, &mut summary, &mut warnings);
+        assert_eq!(summary.as_ref().unwrap()["resumed_from_deferred"], json!(true));
+        assert_eq!(
+            summary.as_ref().unwrap()["head_advanced_since_stage1"],
+            json!(true)
+        );
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(warnings[0], "保留的业务告警");
+        assert!(warnings[1].contains("11111111") && warnings[1].contains("22222222"));
     }
 }
