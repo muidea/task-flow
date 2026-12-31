@@ -1307,6 +1307,317 @@ impl BuiltinGitService {
         }
     }
 
+    /// Returns `true` if `commit_oid` exists and has at least one `parent ` header line.
+    /// Returns `Ok(false)` when the bare repo does not exist yet or when `commit_oid` is a root commit.
+    pub async fn commit_has_parents(
+        &self,
+        workspace_id: &str,
+        commit_oid: &str,
+    ) -> TaskFlowResult<bool> {
+        let clean_ws = Self::validate_workspace_id(workspace_id)?.to_string();
+        let oid = commit_oid.trim().to_string();
+        if oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(false);
+        }
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let _ws_guard = ws_lock.read_owned().await;
+        let repo = self.repo_path(&clean_ws)?;
+        if !repo.join("objects").is_dir() {
+            return Ok(false);
+        }
+        tokio::task::spawn_blocking(move || {
+            let _ws_guard = _ws_guard;
+            let (kind, data) =
+                Self::read_object_with_depth(&repo, &oid, MAX_PACKED_OBJECT_BYTES, 0)?;
+            if kind != GitObjKind::Commit {
+                return Ok(false);
+            }
+            let text = String::from_utf8_lossy(&data);
+            for line in text.lines() {
+                if line.is_empty() {
+                    break;
+                }
+                if line.starts_with("parent ") {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("commit_has_parents task failed: {e}")))?
+    }
+
+    /// Creates an orphan root snapshot commit on `branch` preserving 100% of files & modes at
+    /// `expected_head_oid` (strict CAS). Does NOT delete old refs or run `git gc` yet so the
+    /// caller can safely roll back via `rollback_branch_ref_if_matches` if SQLite commit fails.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn squash_branch_history_to_root_snapshot(
+        &self,
+        workspace_id: &str,
+        branch: &str,
+        expected_head_oid: &str,
+        epoch: i64,
+        new_context_revision: i64,
+        common_goal: &str,
+        retention_policy: &WorkspaceRetentionPolicy,
+        commit_message: &str,
+    ) -> TaskFlowResult<ControlContextCommitOutput> {
+        let clean_ws = Self::validate_workspace_id(workspace_id)?.to_string();
+        let clean_branch = Self::validate_target_branch(branch)?.to_string();
+        let expected_oid = expected_head_oid.trim().to_string();
+        if expected_oid.len() != 40 || !expected_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(TaskFlowError::InvalidRequest(
+                "expected_head_oid must be a 40-char hex hash".into(),
+            ));
+        }
+
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let _ws_guard = ws_lock.write_owned().await;
+        self.cancel_inflight_repack(&clean_ws);
+        let gc_lock = self.repo_gc_lock(&clean_ws).await;
+        let _gc_guard = gc_lock.write_owned().await;
+        let repo = self.repo_path(&clean_ws)?;
+        let common_goal = common_goal.to_string();
+        let retention_policy = retention_policy.clone();
+        let commit_message = commit_message.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let _ws_guard = _ws_guard;
+            let _gc_guard = _gc_guard;
+            Self::init_bare_repo_on_disk(&repo)?;
+            let ControlCommitBase {
+                effective_parent,
+                mut files,
+                mut modes,
+            } = Self::resolve_control_commit_parent_and_tree(
+                &repo,
+                &clean_branch,
+                Some(&expected_oid),
+            )?;
+
+            let existing_ctx: Option<WorkspaceContextFile> = files
+                .get(".taskflow/context.json")
+                .and_then(|e| Self::read_commit_entry_bytes(&repo, e).ok())
+                .and_then(|b| serde_json::from_slice(&b).ok());
+            let updated_ctx = WorkspaceContextFile {
+                schema_version: "2.0".to_string(),
+                workspace_id: clean_ws.clone(),
+                epoch,
+                context_revision: new_context_revision,
+                common_goal,
+                retention_policy,
+                shared_facts: existing_ctx
+                    .as_ref()
+                    .map(|c| c.shared_facts.clone())
+                    .unwrap_or_else(|| serde_json::json!({})),
+                completed_task_refs: existing_ctx
+                    .as_ref()
+                    .map(|c| c.completed_task_refs.clone())
+                    .unwrap_or_default(),
+                active_execution: existing_ctx
+                    .as_ref()
+                    .and_then(|c| c.active_execution.clone()),
+                retained_files_hashes: existing_ctx
+                    .as_ref()
+                    .map(|c| c.retained_files_hashes.clone())
+                    .unwrap_or_default(),
+                process_data_anchor: existing_ctx
+                    .as_ref()
+                    .and_then(|c| c.process_data_anchor.clone()),
+                process_data_anchors: existing_ctx
+                    .as_ref()
+                    .map(|c| c.process_data_anchors.clone())
+                    .unwrap_or_default(),
+                updated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            };
+            let ctx_bytes = serde_json::to_vec_pretty(&updated_ctx).map_err(|e| {
+                TaskFlowError::Internal(format!("serialize .taskflow/context.json: {e}"))
+            })?;
+            files.insert(
+                ".taskflow/context.json".to_string(),
+                CommitFileEntry::NewBytes(ctx_bytes),
+            );
+            modes.insert(".taskflow/context.json".to_string(), "100644");
+
+            let context_digest_sha256 = Self::compute_context_digest_from_entries(&repo, &files)?;
+            let file_refs: BTreeMap<&str, &CommitFileEntry> =
+                files.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let mode_refs: BTreeMap<&str, &'static str> =
+                modes.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+            let root_tree_oid = Self::write_tree_map(&repo, &file_refs, &mode_refs)?;
+
+            let ts = Utc::now().timestamp();
+            let commit_payload = format!(
+                "tree {root_tree_oid}\n\
+                 author TaskFlow Control <taskflow-control@localhost> {ts} +0000\n\
+                 committer TaskFlow Control <taskflow-control@localhost> {ts} +0000\n\n\
+                 {}\n",
+                commit_message.trim()
+            );
+            let commit_sha =
+                Self::write_loose_object(&repo, GitObjKind::Commit, commit_payload.as_bytes())?;
+
+            let refname = format!("refs/heads/{clean_branch}");
+            let ref_path = repo.join("refs").join("heads").join(&clean_branch);
+            if let Some(parent_dir) = ref_path.parent() {
+                fs::create_dir_all(parent_dir)
+                    .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            }
+            let tmp_ref = ref_path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
+            if let Err(e) = fs::write(&tmp_ref, format!("{commit_sha}\n")) {
+                let _ = fs::remove_file(&tmp_ref);
+                return Err(TaskFlowError::Internal(e.to_string()));
+            }
+            atomic_rename_with_retry(&tmp_ref, &ref_path)
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            let _ = fs::write(repo.join("HEAD"), format!("ref: {refname}\n"));
+
+            Ok(ControlContextCommitOutput {
+                git_branch: clean_branch,
+                commit_sha,
+                context_digest_sha256,
+                context_revision: new_context_revision,
+                parent_commit_sha: effective_parent,
+                pruned_delivery_count: 0,
+                no_op: false,
+            })
+        })
+        .await
+        .map_err(|e| {
+            TaskFlowError::Internal(format!(
+                "squash_branch_history_to_root_snapshot failed: {e}"
+            ))
+        })?
+    }
+
+    /// Deletes every ref other than `refs/heads/{active_branch}`, clears bare-repo `logs/`,
+    /// and runs `git gc --prune=now` under strict lock ordering. Call ONLY after SQLite commit!
+    pub async fn prune_non_active_refs_and_compact_repo(
+        &self,
+        workspace_id: &str,
+        active_branch: &str,
+    ) -> TaskFlowResult<(u64, u64)> {
+        let clean_ws = Self::validate_workspace_id(workspace_id)?.to_string();
+        let clean_branch = Self::validate_target_branch(active_branch)?.to_string();
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let _ws_guard = ws_lock.write_owned().await;
+        self.cancel_inflight_repack(&clean_ws);
+        let gc_lock = self.repo_gc_lock(&clean_ws).await;
+        let _gc_guard = gc_lock.write_owned().await;
+        let repo = self.repo_path(&clean_ws)?;
+        if !repo.join("objects").is_dir() {
+            return Ok((0, 0));
+        }
+
+        let repo_before = repo.clone();
+        let keep_ref = format!("refs/heads/{clean_branch}");
+        let keep_ref_task = keep_ref.clone();
+        let before = tokio::task::spawn_blocking(move || -> TaskFlowResult<u64> {
+            let before_health = inspect_git_objects_health(&repo_before);
+            let before_bytes = before_health
+                .loose_bytes
+                .saturating_add(before_health.pack_bytes);
+            let out = std::process::Command::new("git")
+                .current_dir(&repo_before)
+                .args([
+                    "-c",
+                    "safe.directory=*",
+                    "for-each-ref",
+                    "--format=%(refname)",
+                ])
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GCM_INTERACTIVE", "never")
+                .env("GIT_ASKPASS", "")
+                .output()
+                .map_err(|e| TaskFlowError::Internal(format!("git for-each-ref failed: {e}")))?;
+            if !out.status.success() {
+                return Err(TaskFlowError::Internal(format!(
+                    "git for-each-ref failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            for r in String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != keep_ref_task.as_str())
+            {
+                let del = std::process::Command::new("git")
+                    .current_dir(&repo_before)
+                    .args(["-c", "safe.directory=*", "update-ref", "-d", r])
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .env("GCM_INTERACTIVE", "never")
+                    .env("GIT_ASKPASS", "")
+                    .output();
+                if let Ok(d) = del
+                    && !d.status.success()
+                {
+                    tracing::warn!(
+                        ref_name = %r,
+                        stderr = %String::from_utf8_lossy(&d.stderr).trim(),
+                        "failed deleting non-active bare repo ref during squash compaction"
+                    );
+                }
+            }
+            let logs_dir = repo_before.join("logs");
+            if logs_dir.exists() {
+                let _ = fs::remove_dir_all(&logs_dir);
+            }
+            let _ = fs::write(repo_before.join("HEAD"), format!("ref: {keep_ref_task}\n"));
+            Ok(before_bytes)
+        })
+        .await
+        .map_err(|e| {
+            TaskFlowError::Internal(format!("prune_non_active_refs task failed: {e}"))
+        })??;
+
+        let mut gc_cmd = tokio::process::Command::new("git");
+        gc_cmd
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "safe.directory=*",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "pack.threads=1",
+                "-c",
+                "pack.windowMemory=256m",
+                "gc",
+                "--prune=now",
+            ])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env("GIT_ASKPASS", "");
+        match run_repack_process_tree(gc_cmd, BUILTIN_GIT_AUTO_REPACK_TIMEOUT, None).await {
+            Ok(RepackExecOutcome::Completed) => {
+                let repo_after = repo;
+                let after_health =
+                    tokio::task::spawn_blocking(move || inspect_git_objects_health(&repo_after))
+                        .await
+                        .map_err(|e| {
+                            TaskFlowError::Internal(format!("inspect git objects failed: {e}"))
+                        })?;
+                let after = after_health
+                    .loose_bytes
+                    .saturating_add(after_health.pack_bytes);
+                Ok((before, after))
+            }
+            Ok(RepackExecOutcome::GitNotFound) => Err(TaskFlowError::Internal(
+                "native git binary unavailable for builtin-git gc".into(),
+            )),
+            Ok(RepackExecOutcome::Cancelled) => {
+                cleanup_orphan_repack_temps(&repo);
+                Err(TaskFlowError::Conflict(
+                    "builtin-git gc was cancelled by repository lifecycle operation".into(),
+                ))
+            }
+            Err(err) => {
+                cleanup_orphan_repack_temps(&repo);
+                Err(err)
+            }
+        }
+    }
+
     async fn run_native_repack(
         repo: &Path,
         consolidate_all_packs: bool,
@@ -10483,5 +10794,104 @@ mod tests {
             .await
             .unwrap();
         assert!(empty_refs.branches.is_empty());
+    }
+
+    #[tokio::test]
+    async fn squash_branch_history_and_prune_reclaims_removed_large_blob() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = BuiltinGitService::new(BuiltinGitConfig {
+            repos_dir: tmp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let ws_id = "WS-SQUASH-BARE";
+        let branch = format!("ws/{ws_id}/epoch-1");
+        let old_branch = format!("ws/{ws_id}/epoch-0");
+        svc.ensure_repo(ws_id).await.unwrap();
+        let policy = WorkspaceRetentionPolicy::default();
+
+        let big_bytes: Vec<u8> = (0..512 * 1024)
+            .map(|i| ((i * 37 + 11) % 251) as u8)
+            .collect();
+        let (c1, _) = svc
+            .mutate_workspace_files_extended(
+                ws_id,
+                &branch,
+                None,
+                1,
+                1,
+                "goal",
+                &policy,
+                &[
+                    WorkspaceFileOp::UpsertBytes {
+                        path: "artifacts/huge.bin".into(),
+                        content: big_bytes,
+                    },
+                    WorkspaceFileOp::Upsert {
+                        path: "README.md".into(),
+                        content: "keep".to_string(),
+                        base_sha256: None,
+                    },
+                ],
+                "add big blob",
+            )
+            .await
+            .unwrap();
+        assert!(!svc.commit_has_parents(ws_id, &c1.commit_sha).await.unwrap());
+
+        let (c2, _) = svc
+            .mutate_workspace_files_extended(
+                ws_id,
+                &branch,
+                Some(&c1.commit_sha),
+                1,
+                2,
+                "goal",
+                &policy,
+                &[WorkspaceFileOp::Delete {
+                    path: "artifacts/huge.bin".into(),
+                    recursive: false,
+                }],
+                "remove big blob",
+            )
+            .await
+            .unwrap();
+        assert!(svc.commit_has_parents(ws_id, &c2.commit_sha).await.unwrap());
+
+        // Plant a stale epoch ref pointing to c1 so ordinary gc cannot drop big_bytes.
+        let repo_path = svc.repo_path(ws_id).unwrap();
+        let old_ref = repo_path.join("refs/heads").join(&old_branch);
+        fs::create_dir_all(old_ref.parent().unwrap()).unwrap();
+        fs::write(&old_ref, format!("{}\n", c1.commit_sha)).unwrap();
+
+        let sq = svc
+            .squash_branch_history_to_root_snapshot(
+                ws_id,
+                &branch,
+                &c2.commit_sha,
+                1,
+                3,
+                "goal",
+                &policy,
+                "squash root",
+            )
+            .await
+            .unwrap();
+        assert!(!svc.commit_has_parents(ws_id, &sq.commit_sha).await.unwrap());
+        let readme = svc
+            .read_file_at_commit(ws_id, &sq.commit_sha, "README.md")
+            .await
+            .unwrap();
+        assert_eq!(readme.as_deref(), Some(&b"keep"[..]));
+
+        let (before, after) = svc
+            .prune_non_active_refs_and_compact_repo(ws_id, &branch)
+            .await
+            .unwrap();
+        assert!(!old_ref.exists(), "old epoch ref must be pruned");
+        assert!(
+            after < before,
+            "expected prune+gc after squash to reclaim history blob: before={before} after={after}"
+        );
     }
 }

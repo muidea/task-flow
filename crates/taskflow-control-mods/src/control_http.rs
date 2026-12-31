@@ -771,7 +771,7 @@ pub(crate) struct HttpState {
     runtime_health: RuntimeHealthSlot,
     update_coord: Arc<UpdateCoordinator>,
     local_health_url: String,
-    control_advertise_url: Option<String>,
+    pub(crate) control_advertise_url: Option<String>,
     pub(crate) admin_api_token: String,
     pub(crate) cluster_token: String,
     pub(crate) draft_attachments_dir: std::path::PathBuf,

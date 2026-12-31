@@ -41786,7 +41786,7 @@ async function applyWorkspaceStorageCleanupTmpNow(wsId) {
   }
 }
 
-async function applyWorkspaceStorageCleanupSelection(wsId) {
+async function executeWorkspaceStorageCleanupSelection(wsId, preview, categories) {
   if (
     !wsId ||
     state.wsStorageCleanupApplyingByWs[wsId] ||
@@ -41796,17 +41796,6 @@ async function applyWorkspaceStorageCleanupSelection(wsId) {
     state.wsHarvestAuditCleaningByWs?.[wsId] ||
     state.wsHarvestAuditRunningGuardsByWs?.[wsId]
   ) {
-    return;
-  }
-  const preview = state.wsStorageCleanupByWs?.[wsId];
-  const selSet = state.wsStorageCleanupSelectionByWs?.[wsId];
-  const categories = preview && selSet instanceof Set
-    ? (preview.categories || [])
-        .filter(c => c?.kind && c.can_apply !== false && selSet.has(c.kind))
-        .map(c => c.kind)
-    : [];
-  if (!categories.length) {
-    toast('请先勾选至少一个可执行清理类别', true);
     return;
   }
   state.wsStorageCleanupApplyingByWs[wsId] = true;
@@ -41849,6 +41838,44 @@ async function applyWorkspaceStorageCleanupSelection(wsId) {
       renderHarvestAuditModal(wsId);
     }
   }
+}
+
+async function applyWorkspaceStorageCleanupSelection(wsId) {
+  if (
+    !wsId ||
+    state.wsStorageCleanupApplyingByWs[wsId] ||
+    state.wsStorageCleanupLoadingByWs[wsId] ||
+    state.wsHarvestAuditLoading?.[wsId] ||
+    state.wsHarvestAuditSyncingByWs?.[wsId] ||
+    state.wsHarvestAuditCleaningByWs?.[wsId] ||
+    state.wsHarvestAuditRunningGuardsByWs?.[wsId]
+  ) {
+    return;
+  }
+  const preview = state.wsStorageCleanupByWs?.[wsId];
+  const selSet = state.wsStorageCleanupSelectionByWs?.[wsId];
+  const categories = preview && selSet instanceof Set
+    ? (preview.categories || [])
+        .filter(c => c?.kind && c.can_apply !== false && selSet.has(c.kind))
+        .map(c => c.kind)
+    : [];
+  if (!categories.length) {
+    toast('请先勾选至少一个可执行清理类别', true);
+    return;
+  }
+  if (categories.includes('SQUASH_WORKSPACE_GIT_HISTORY') && typeof openConfirm === 'function') {
+    openConfirm({
+      title: '压实工作区 Git 历史（重建根快照）',
+      sub: '此操作会丢弃旧 Git 提交历史并清理非活跃分支/标签',
+      message: '当前 HEAD 的全部文件与权威文档会被完整保留，但历史提交链（含旧会话大日志对象）将不可逆移除，并同时压实控制面裸仓与节点本地 .git。确认继续？',
+      target: wsId,
+      confirmText: '确认压实历史',
+      danger: true,
+      onConfirm: () => executeWorkspaceStorageCleanupSelection(wsId, preview, categories),
+    });
+    return;
+  }
+  await executeWorkspaceStorageCleanupSelection(wsId, preview, categories);
 }
 
 document.getElementById('harvest-audit-modal')?.addEventListener('change', e => {

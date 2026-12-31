@@ -4209,6 +4209,73 @@ test('Batch 2 P1-3: ACTIVE cleanup modal promotes CLEAN_TMP_DIR quick action and
   assert.ok(toasts.some(t => String(t.msg || '').includes('Git 压缩释放')));
 });
 
+test('SQUASH_WORKSPACE_GIT_HISTORY renders destructive badge, offline block, and confirms before apply', async () => {
+  const applyPayloads = [];
+  const { app, dispatchDocEvent } = createV25ConsoleHarness({
+    applyWorkspaceStorageCleanup: async (wsId, payload) => {
+      applyPayloads.push({ wsId, payload });
+      return {
+        workspace_id: wsId,
+        metadata_version: 2,
+        git_reclaimed_bytes: 500 * 1024 * 1024,
+        warnings: [],
+      };
+    },
+    previewWorkspaceStorageCleanup: async () => ({
+      workspace_id: 'WS-SQ',
+      metadata_version: 2,
+      can_apply_workspace_file_ops: true,
+      categories: [],
+      warnings: [],
+    }),
+  });
+  app.state.allWorkspaces = [
+    { workspace_id: 'WS-SQ', name: 'Squash', status: 'IDLE', common_goal: 'g' },
+  ];
+  app.state.workspaces = [...app.state.allWorkspaces];
+  app.state.wsHarvestAuditModalWsId = 'WS-SQ';
+  app.state.wsStorageCleanupByWs['WS-SQ'] = {
+    metadata_version: 2,
+    can_apply_workspace_file_ops: true,
+    categories: [
+      {
+        kind: 'SQUASH_WORKSPACE_GIT_HISTORY',
+        label: '压实工作区 Git 历史（重建根快照）',
+        description: '保留当前 HEAD 全量文件，丢弃旧提交历史',
+        item_count: 1,
+        file_count: 1,
+        total_bytes: 696 * 1024 * 1024,
+        destructive: true,
+        can_apply: false,
+        blocked_reason: '承载节点离线，历史压实需节点在线同步重置本地 .git',
+        sample_paths: ['.git/objects/pack'],
+      },
+    ],
+  };
+  const offHtml = app.renderHarvestStorageCleanupSectionHtml('WS-SQ', false);
+  assert.ok(offHtml.includes('破坏性'));
+  assert.ok(offHtml.includes('节点离线'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(offHtml), 'zero inline CSP handlers');
+
+  app.state.wsStorageCleanupByWs['WS-SQ'].categories[0].can_apply = true;
+  app.state.wsStorageCleanupByWs['WS-SQ'].categories[0].blocked_reason = null;
+  app.state.wsStorageCleanupSelectionByWs['WS-SQ'] = new Set(['SQUASH_WORKSPACE_GIT_HISTORY']);
+  dispatchDocEvent({
+    type: 'click',
+    target: {
+      getAttribute: k => (k === 'data-harvest-action' ? 'cleanup-apply' : null),
+      closest(sel) { return sel === '[data-harvest-action]' ? this : null; },
+    },
+  });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(applyPayloads.length, 0, 'must wait for confirm modal before squashing');
+  assert.equal(typeof app.state.confirmCallback, 'function');
+  await app.state.confirmCallback();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(applyPayloads.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(applyPayloads[0].payload.categories)), ['SQUASH_WORKSPACE_GIT_HISTORY']);
+});
+
 test('Batch 3 P2-2: getCrwGovDiagActionSpec maps GUARD_HEAVY_DURATION_WARNING timeout_secs step-ups', () => {
   const { app } = createV25ConsoleHarness({});
   app.state.ctxRefreshWizard = { ...(app.state.ctxRefreshWizard || {}), wsId: 'WS-HEAVY' };

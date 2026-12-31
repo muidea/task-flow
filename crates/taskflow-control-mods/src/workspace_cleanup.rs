@@ -4,11 +4,12 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 use taskflow_proto::{
-    CleanWorkspaceTmpResponse, DraftStatus, GitRepoSource, ManagedSubsessionStatus,
-    NodeAdminStatus, NodeHealthStatus, TaskFlowError, Workspace, WorkspaceCleanupCategoryKind,
-    WorkspaceFileTreeResponse, WorkspaceStatus, WorkspaceStorageCleanupApplyRequest,
-    WorkspaceStorageCleanupApplyResponse, WorkspaceStorageCleanupCategory,
-    WorkspaceStorageCleanupPreviewResponse, WorkspaceTmpStatsResponse,
+    CleanWorkspaceTmpResponse, CommitReason, CompactWorkspaceGitRequest, DraftStatus,
+    GitRepoSource, ManagedSubsessionStatus, NodeAdminStatus, NodeHealthStatus, TaskFlowError,
+    Workspace, WorkspaceCleanupCategoryKind, WorkspaceFileTreeResponse, WorkspaceStatus,
+    WorkspaceStorageCleanupApplyRequest, WorkspaceStorageCleanupApplyResponse,
+    WorkspaceStorageCleanupCategory, WorkspaceStorageCleanupPreviewResponse,
+    WorkspaceTmpStatsResponse,
 };
 
 use crate::builtin_git::WorkspaceFileOp;
@@ -25,6 +26,7 @@ use crate::control_http::{
 const MAX_SAMPLE_PATHS: usize = 5;
 const KEEP_SESSION_ARCHIVE_CHUNKS: usize = 2;
 const COMPACT_GIT_MIN_BYTES: u64 = 128 * 1024 * 1024;
+const SQUASH_GIT_HISTORY_MIN_BYTES: u64 = 256 * 1024 * 1024;
 const COMPACT_GIT_MIN_LOOSE_COUNT: usize = 1000;
 const COMPACT_GIT_MIN_PACK_COUNT: usize = 6;
 const COMPACT_WORKSPACE_GIT_RPC_TIMEOUT: Duration = Duration::from_secs(130);
@@ -41,6 +43,7 @@ struct CleanupPlan {
     old_session_archives: Vec<(String, u64)>,
     git_objects_bytes: u64,
     git_needs_compact: bool,
+    git_can_squash_history: bool,
 }
 
 fn push_sample(samples: &mut Vec<String>, path: String) {
@@ -227,6 +230,7 @@ fn plan_to_categories(
     plan: &CleanupPlan,
     can_live: bool,
     can_apply_ws_ops: bool,
+    can_squash_history_live: bool,
     ws_blocked_reason: Option<&str>,
 ) -> Vec<WorkspaceStorageCleanupCategory> {
     let mut out = Vec::new();
@@ -385,8 +389,31 @@ fn plan_to_categories(
             total_bytes: plan.git_objects_bytes,
             destructive: false,
             can_apply: can_apply_ws_ops,
-            blocked_reason: ws_reason,
+            blocked_reason: ws_reason.clone(),
             sample_paths: vec![".git/objects".into()],
+            cache_bytes: 0,
+        });
+    }
+
+    if plan.git_can_squash_history {
+        let squash_blocked = if !can_apply_ws_ops {
+            ws_reason
+        } else if !can_squash_history_live {
+            Some("承载节点离线，历史压实需节点在线同步重置本地 .git".into())
+        } else {
+            None
+        };
+        out.push(WorkspaceStorageCleanupCategory {
+            kind: WorkspaceCleanupCategoryKind::SquashWorkspaceGitHistory,
+            label: "压实工作区 Git 历史（重建根快照）".into(),
+            description: "保留当前 HEAD 全量文件与产物，丢弃旧提交历史并清理非活跃分支/ref 后执行 git gc --prune=now，用于回收历史可达的大体积会话日志包".into(),
+            item_count: 1,
+            file_count: 1,
+            total_bytes: plan.git_objects_bytes,
+            destructive: true,
+            can_apply: can_apply_ws_ops && can_squash_history_live,
+            blocked_reason: squash_blocked,
+            sample_paths: vec![".git/objects/pack".into()],
             cache_bytes: 0,
         });
     }
@@ -642,11 +669,20 @@ pub(crate) async fn preview_workspace_storage_cleanup(
         plan.git_needs_compact = total >= COMPACT_GIT_MIN_BYTES
             || health.loose_count >= COMPACT_GIT_MIN_LOOSE_COUNT
             || health.pack_count >= COMPACT_GIT_MIN_PACK_COUNT;
+        if total >= SQUASH_GIT_HISTORY_MIN_BYTES
+            && let Some(ref sha) = ws.head_commit_sha
+            && matches!(gl.commit_has_parents(&ws.workspace_id, sha).await, Ok(true))
+        {
+            plan.git_can_squash_history = true;
+        }
     }
+    let can_squash_history_live =
+        ws.assigned_node_id.is_none() || ws.current_epoch <= 0 || can_live;
     let categories = plan_to_categories(
         &plan,
         can_live,
         can_apply_ws_ops,
+        can_squash_history_live,
         ws_blocked_reason.as_deref(),
     );
     if let Ok(lease) = s.repo_handle.acquire()
@@ -859,7 +895,9 @@ pub(crate) async fn apply_workspace_storage_cleanup(
             cleaned_files_count += plan.old_session_archives.len();
         }
 
-        if !ops.is_empty() {
+        let ran_file_ops = !ops.is_empty();
+        let mut file_ops_sync_failed = false;
+        if ran_file_ops {
             let auto_dispatch = matches!(
                 cur_ws.status,
                 WorkspaceStatus::Idle | WorkspaceStatus::Completed
@@ -881,6 +919,7 @@ pub(crate) async fn apply_workspace_storage_cleanup(
             if let Some(outcome) = commit_outcome {
                 workspace_commit_sha = Some(outcome.commit_sha.clone());
                 if !outcome.conflicts.is_empty() || outcome.pending_sync {
+                    file_ops_sync_failed = true;
                     warnings.push(format!(
                         "已完成原子清理提交（{}），节点文件同步状态：{}",
                         &outcome.commit_sha[..outcome.commit_sha.len().min(8)],
@@ -894,7 +933,231 @@ pub(crate) async fn apply_workspace_storage_cleanup(
             }
         }
 
-        if selected.contains(&WorkspaceCleanupCategoryKind::CompactWorkspaceGit) {
+        let wants_squash_git =
+            selected.contains(&WorkspaceCleanupCategoryKind::SquashWorkspaceGitHistory);
+        if wants_squash_git {
+            let needs_live_node = cur_ws.assigned_node_id.is_some() && cur_ws.current_epoch > 0;
+            if needs_live_node && file_ops_sync_failed {
+                warnings.push(
+                    "前置文件清理提交尚未同步至节点，已跳过本次历史压实；请先完成同步后再执行"
+                        .into(),
+                );
+            } else {
+                let old_head_sha = cur_ws.head_commit_sha.clone().ok_or_else(|| {
+                    TaskFlowError::Conflict(format!(
+                        "workspace '{ws_id}' has no HEAD commit to squash"
+                    ))
+                })?;
+                if needs_live_node && !can_live {
+                    return Err(TaskFlowError::Conflict(format!(
+                    "workspace '{ws_id}' assigned node is offline; git history squash requires live node sync"
+                ))
+                .into());
+                }
+                if needs_live_node
+                    && !ran_file_ops
+                    && cur_ws.node_synced_commit_sha.is_some()
+                    && cur_ws.node_synced_commit_sha.as_deref() != Some(old_head_sha.as_str())
+                {
+                    return Err(TaskFlowError::Conflict(format!(
+                    "workspace '{ws_id}' node HEAD is out of sync with control plane; sync before squashing git history"
+                ))
+                .into());
+                }
+                let base_ref = match &cur_ws.git_source {
+                    GitRepoSource::BuiltinManaged { base_ref } => base_ref.clone(),
+                    GitRepoSource::External { .. } => {
+                        return Err(TaskFlowError::InvalidRequest(
+                            "git history squash requires a BUILTIN_MANAGED workspace".into(),
+                        )
+                        .into());
+                    }
+                };
+                let branch = if cur_ws.current_epoch > 0 {
+                    format!("ws/{}/epoch-{}", cur_ws.workspace_id, cur_ws.current_epoch)
+                } else {
+                    let lease = s
+                        .repo_handle
+                        .acquire()
+                        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+                    lease
+                        .list_workspace_states(&cur_ws.workspace_id)
+                        .await
+                        .ok()
+                        .and_then(|states| states.into_iter().next())
+                        .map(|st| st.git_branch)
+                        .filter(|b| !b.is_empty())
+                        .unwrap_or(base_ref)
+                };
+                let gl = s
+                    .git_handle
+                    .acquire()
+                    .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+                let sq_out = gl
+                    .squash_branch_history_to_root_snapshot(
+                        &cur_ws.workspace_id,
+                        &branch,
+                        &old_head_sha,
+                        cur_ws.current_epoch,
+                        cur_ws.context_revision + 1,
+                        &cur_ws.common_goal,
+                        &cur_ws.retention_policy,
+                        "chore(storage): squash workspace git history to root snapshot",
+                    )
+                    .await?;
+                let updated_ws = {
+                    let lease = s
+                        .repo_handle
+                        .acquire()
+                        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+                    match lease
+                        .record_workspace_file_commit_and_patch_metadata(
+                            &cur_ws.workspace_id,
+                            cur_ws.current_epoch,
+                            Some(&old_head_sha),
+                            sq_out.context_revision,
+                            &sq_out.git_branch,
+                            &sq_out.commit_sha,
+                            &sq_out.context_digest_sha256,
+                            CommitReason::ManualEdit,
+                            None,
+                            None,
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(w) => w,
+                        Err(db_err) => {
+                            let _ = gl
+                                .rollback_branch_ref_if_matches(
+                                    &cur_ws.workspace_id,
+                                    &sq_out.git_branch,
+                                    &sq_out.commit_sha,
+                                    Some(&old_head_sha),
+                                )
+                                .await;
+                            return Err(db_err.into());
+                        }
+                    }
+                };
+                cur_ws = updated_ws;
+                workspace_commit_sha = Some(sq_out.commit_sha.clone());
+                match gl
+                    .prune_non_active_refs_and_compact_repo(&cur_ws.workspace_id, &branch)
+                    .await
+                {
+                    Ok((before, after)) => {
+                        git_reclaimed_bytes =
+                            git_reclaimed_bytes.saturating_add(before.saturating_sub(after));
+                    }
+                    Err(err) => {
+                        warnings.push(format!("压实后清理 BuiltinGit 旧引用/gc 失败：{err}"));
+                    }
+                }
+                if can_live
+                    && matches!(
+                        cur_ws.status,
+                        WorkspaceStatus::Idle | WorkspaceStatus::Completed
+                    )
+                    && let Some(ref n) = node
+                {
+                    let effective_adv = s
+                        .transport
+                        .resolve_control_base_for_node(
+                            s.control_advertise_url.as_deref(),
+                            &n.node.node_id,
+                        )
+                        .await;
+                    let repo_url =
+                        gl.resolve_git_repo_url(&cur_ws.workspace_id, effective_adv.as_deref());
+                    let scoped_tok = gl
+                        .issue_scoped_token(
+                            &cur_ws.workspace_id,
+                            &n.node.node_id,
+                            cur_ws.current_epoch,
+                            None,
+                        )
+                        .await;
+                    let rpc_body = serde_json::to_vec(&CompactWorkspaceGitRequest {
+                        squash_to_commit_sha: Some(sq_out.commit_sha.clone()),
+                        expected_old_head_sha: Some(old_head_sha),
+                        branch: Some(branch),
+                        git_repo_url: Some(repo_url),
+                        scoped_git_token: Some(scoped_tok),
+                    })
+                    .unwrap_or_default();
+                    let url_path =
+                        format!("/agent/v1/workspaces/{}/git/compact", cur_ws.workspace_id);
+                    let qp = vec![("work_dir", cur_ws.work_dir.as_str())];
+                    match s
+                        .transport
+                        .send_request(
+                            &n.node.node_id,
+                            reqwest::Method::POST,
+                            &url_path,
+                            &qp,
+                            &[(reqwest::header::CONTENT_TYPE.as_str(), "application/json")],
+                            Bytes::from(rpc_body),
+                            Some(COMPACT_WORKSPACE_GIT_RPC_TIMEOUT),
+                            false,
+                        )
+                        .await
+                    {
+                        Ok(resp) if resp.status().is_success() => {
+                            if let Ok(bytes) = resp.bytes().await
+                                && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+                            {
+                                if let Some(freed) = v.get("freed_bytes").and_then(Value::as_u64) {
+                                    git_reclaimed_bytes = git_reclaimed_bytes.saturating_add(freed);
+                                }
+                                if let Ok(lease) = s.repo_handle.acquire() {
+                                    let _ = lease
+                                        .mark_workspace_node_synced(
+                                            &cur_ws.workspace_id,
+                                            &sq_out.commit_sha,
+                                        )
+                                        .await;
+                                    if let Some(after) =
+                                        v.get("after_bytes").and_then(Value::as_u64)
+                                    {
+                                        let _ = lease
+                                            .merge_workspace_diagnostic_snapshot(
+                                                &cur_ws.workspace_id,
+                                                None,
+                                                Some(after),
+                                                None,
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(resp) => {
+                            let status = resp.status();
+                            let body = resp.bytes().await.unwrap_or_default();
+                            let msg = serde_json::from_slice::<Value>(&body)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("message").and_then(Value::as_str).map(str::to_string)
+                                })
+                                .unwrap_or_else(|| format!("HTTP {status}"));
+                            warnings.push(format!(
+                                "控制面历史已压实，但节点本地 .git 同步压实未成功：{msg}"
+                            ));
+                        }
+                        Err(err) => {
+                            warnings.push(format!(
+                                "控制面历史已压实，但节点本地 .git 同步压实请求失败：{err}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if selected.contains(&WorkspaceCleanupCategoryKind::CompactWorkspaceGit)
+            && !wants_squash_git
+        {
             match s.git_handle.acquire() {
                 Ok(gl) => match gl.compact_repo_now(ws_id).await {
                     Ok((before, after)) => {
@@ -1191,7 +1454,7 @@ mod tests {
         let plan_fc = build_cleanup_plan(&ws, &ws_files, &terminal_drafts, None, &[], 0, 0, 0);
         assert!(plan_fc.orphan_subsession_dirs.is_empty());
 
-        let cats = plan_to_categories(&plan, true, true, None);
+        let cats = plan_to_categories(&plan, true, true, true, None);
         assert_eq!(cats.len(), 6);
         assert_eq!(cats[0].kind, WorkspaceCleanupCategoryKind::CleanTmpDir);
         assert_eq!(cats[0].cache_bytes, 4096);
@@ -1206,7 +1469,7 @@ mod tests {
             completed_draft_dirs: vec![("drafts/DRF-DONE".into(), 2, 1024)],
             ..Default::default()
         };
-        let cats = plan_to_categories(&plan, true, false, Some("外部仓库禁止清理"));
+        let cats = plan_to_categories(&plan, true, false, true, Some("外部仓库禁止清理"));
         let tmp_cat = cats
             .iter()
             .find(|c| c.kind == WorkspaceCleanupCategoryKind::CleanTmpDir)
@@ -1254,7 +1517,7 @@ mod tests {
             ..Default::default()
         };
 
-        let blocked = plan_to_categories(&plan, true, false, Some("工作区处于 ACTIVE 状态"));
+        let blocked = plan_to_categories(&plan, true, false, true, Some("工作区处于 ACTIVE 状态"));
         assert_eq!(blocked.len(), 1);
         assert_eq!(
             blocked[0].kind,
@@ -1267,7 +1530,7 @@ mod tests {
             Some("工作区处于 ACTIVE 状态")
         );
 
-        let allowed = plan_to_categories(&plan, true, true, None);
+        let allowed = plan_to_categories(&plan, true, true, true, None);
         assert_eq!(allowed.len(), 1);
         assert!(allowed[0].can_apply);
         assert_eq!(allowed[0].total_bytes, COMPACT_GIT_MIN_BYTES + 1024);
@@ -1275,5 +1538,37 @@ mod tests {
             COMPACT_WORKSPACE_GIT_RPC_TIMEOUT > Duration::from_secs(120),
             "control /git/compact RPC timeout must exceed Agent-side 120s budget"
         );
+    }
+
+    #[test]
+    fn squash_workspace_git_history_category_is_destructive_and_gates_offline_node() {
+        let plan = CleanupPlan {
+            git_objects_bytes: SQUASH_GIT_HISTORY_MIN_BYTES + 1024,
+            git_needs_compact: true,
+            git_can_squash_history: true,
+            ..Default::default()
+        };
+        let offline = plan_to_categories(&plan, false, true, false, None);
+        let sq_off = offline
+            .iter()
+            .find(|c| c.kind == WorkspaceCleanupCategoryKind::SquashWorkspaceGitHistory)
+            .unwrap();
+        assert!(sq_off.destructive);
+        assert!(!sq_off.can_apply);
+        assert!(
+            sq_off
+                .blocked_reason
+                .as_deref()
+                .unwrap()
+                .contains("节点离线")
+        );
+
+        let online = plan_to_categories(&plan, true, true, true, None);
+        let sq_on = online
+            .iter()
+            .find(|c| c.kind == WorkspaceCleanupCategoryKind::SquashWorkspaceGitHistory)
+            .unwrap();
+        assert!(sq_on.destructive);
+        assert!(sq_on.can_apply);
     }
 }

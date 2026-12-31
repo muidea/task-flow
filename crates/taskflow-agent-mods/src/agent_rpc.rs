@@ -2856,10 +2856,18 @@ async fn post_compact_workspace_git(
     headers: HeaderMap,
     AxumPath(ws_id): AxumPath<String>,
     Query(q): Query<TmpScopeQuery>,
+    body: Bytes,
 ) -> Result<Json<serde_json::Value>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
     reject_if_upgrading(&s.upgrade_in_progress)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
+    let req: taskflow_proto::CompactWorkspaceGitRequest = if body.is_empty() {
+        taskflow_proto::CompactWorkspaceGitRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| {
+            TaskFlowError::InvalidRequest(format!("invalid compact git request: {e}"))
+        })?
+    };
     let map_err = |e: modorch::FrameworkError| TaskFlowError::Internal(e.to_string());
     let snap_handle = request_agent_hub::<_, Vec<HostedWorkspaceReport>>(
         &s.external,
@@ -2896,15 +2904,16 @@ async fn post_compact_workspace_git(
         .git_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let (before_bytes, after_bytes) = git_svc
-        .compact_workspace_git_repo(&ws_id, q.work_dir.as_deref())
+    let outcome = git_svc
+        .compact_workspace_git_repo_with_options(&ws_id, q.work_dir.as_deref(), &req)
         .await?;
-    let freed_bytes = before_bytes.saturating_sub(after_bytes);
+    let freed_bytes = outcome.before_bytes.saturating_sub(outcome.after_bytes);
     Ok(Json(serde_json::json!({
         "workspace_id": ws_id,
-        "before_bytes": before_bytes,
-        "after_bytes": after_bytes,
+        "before_bytes": outcome.before_bytes,
+        "after_bytes": outcome.after_bytes,
         "freed_bytes": freed_bytes,
+        "synced_commit_sha": outcome.synced_commit_sha,
     })))
 }
 

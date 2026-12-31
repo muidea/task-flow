@@ -13546,7 +13546,11 @@ fn sample_workspace_diagnostic_snapshot_blocking(
     tmp_dir: &Path,
     tier2_index_files: &[String],
 ) -> taskflow_proto::WorkspaceDiagnosticSnapshot {
-    let tmp_bytes = bounded_dir_bytes(tmp_dir, &["runtime", "tool-cache", "gh-cli-cache"], 5000);
+    let tmp_bytes = bounded_dir_bytes(
+        tmp_dir,
+        crate::git_workspace::DIAGNOSTIC_TMP_EXCLUDED_CHILDREN,
+        5000,
+    );
     let git_dir = ws_dir.join(".git");
     let git_bytes = git_dir
         .exists()
@@ -53007,5 +53011,25 @@ for raw in sys.stdin:
 
         srv.abort();
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[test]
+    fn sample_workspace_diagnostic_snapshot_excludes_protected_and_managed_tmp_children() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let tmp_dir = tmp.path().join("scratch");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        for excluded in crate::git_workspace::DIAGNOSTIC_TMP_EXCLUDED_CHILDREN {
+            let d = tmp_dir.join(excluded);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("blob.bin"), vec![0u8; 4096]).unwrap();
+        }
+        let stray = tmp_dir.join("extensions-v0.3.10");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join("pkg.tgz"), vec![1u8; 1234]).unwrap();
+
+        let snap = super::sample_workspace_diagnostic_snapshot_blocking(&ws_dir, &tmp_dir, &[]);
+        assert_eq!(snap.tmp_dir_bytes, Some(1234));
     }
 }

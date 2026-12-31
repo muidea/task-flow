@@ -2451,6 +2451,21 @@ pub enum WorkspaceCleanupCategoryKind {
     DeleteOrphanSubsessions,
     PruneOldSessionArchives,
     CompactWorkspaceGit,
+    SquashWorkspaceGitHistory,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompactWorkspaceGitRequest {
+    #[serde(default)]
+    pub squash_to_commit_sha: Option<String>,
+    #[serde(default)]
+    pub expected_old_head_sha: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub git_repo_url: Option<String>,
+    #[serde(default)]
+    pub scoped_git_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

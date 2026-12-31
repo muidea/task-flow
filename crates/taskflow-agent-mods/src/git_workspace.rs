@@ -26,25 +26,25 @@ use std::{
 use taskflow_proto::{
     ActivateWorkspaceRequest, ActiveExecutionContext, AgentUploadChatAttachmentsRequest,
     AgentWorkspaceGitDiffFileRequest, AgentWorkspaceGitDiffFilesRequest,
-    AgentWorkspaceGitStatusRequest, CleanWorkspaceTmpResponse, CommitReason, ConflictFileDetail,
-    DataRepoAnchor, DataRepoConfig, DataRepoOpResult, DataRepoRole, DataRepoRuntimeState,
-    DataRepoSyncPolicy, DataRootConfig, DataRootInfo, GcWorkspaceResponse, GitDiffCompareMode,
-    GitDiffFileStatus, GitDiffFileSummary, GitDiffRepoSummary, GitDirtyFileEntry,
-    GitRemoteSyncState, GitRepoScope, GitStatusSource, MigrationMode, NamedRepoGitStatus,
-    PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, ProcessDataAnchor, ProcessDataStoreConfig,
-    PushDataRepoRequest, PushDataRepoResponse, RefreshDataRepoRequest, RefreshDataRepoResponse,
-    RepoGitStatus, SealedDataRepoRef, SessionUpdateRecord, SyncDataRepoConfigRequest,
-    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult,
-    TurnAttachmentRef, UploadChatAttachmentsResponse, WorkspaceContextFile,
-    WorkspaceFileContentResponse, WorkspaceFileEntry, WorkspaceFileScope,
-    WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileZone,
-    WorkspaceGitDiffFileResponse, WorkspaceGitDiffFilesResponse, WorkspaceGitStatusResponse,
-    WorkspaceRetentionPolicy, WorkspaceTmpStatsResponse, build_content_disposition_attachment,
-    classify_workspace_file_zone, compact_session_update_payload, decode_bounded_utf8_preview,
-    detect_is_binary, guess_mime_type, normalize_and_validate_dir_path,
-    normalize_and_validate_repo_mount_path, normalize_and_validate_work_dir,
-    normalize_and_validate_workspace_file_path, resolve_preview_mode_and_limit,
-    sanitize_attachment_filename, sanitize_git_url_for_display,
+    AgentWorkspaceGitStatusRequest, CleanWorkspaceTmpResponse, CommitReason,
+    CompactWorkspaceGitRequest, ConflictFileDetail, DataRepoAnchor, DataRepoConfig,
+    DataRepoOpResult, DataRepoRole, DataRepoRuntimeState, DataRepoSyncPolicy, DataRootConfig,
+    DataRootInfo, GcWorkspaceResponse, GitDiffCompareMode, GitDiffFileStatus, GitDiffFileSummary,
+    GitDiffRepoSummary, GitDirtyFileEntry, GitRemoteSyncState, GitRepoScope, GitStatusSource,
+    MigrationMode, NamedRepoGitStatus, PrefetchWorkspaceRequest, PrefetchWorkspaceResponse,
+    ProcessDataAnchor, ProcessDataStoreConfig, PushDataRepoRequest, PushDataRepoResponse,
+    RefreshDataRepoRequest, RefreshDataRepoResponse, RepoGitStatus, SealedDataRepoRef,
+    SessionUpdateRecord, SyncDataRepoConfigRequest, SyncWorkspaceFilesRequest,
+    SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult, TurnAttachmentRef,
+    UploadChatAttachmentsResponse, WorkspaceContextFile, WorkspaceFileContentResponse,
+    WorkspaceFileEntry, WorkspaceFileScope, WorkspaceFileSearchResponse, WorkspaceFileSource,
+    WorkspaceFileZone, WorkspaceGitDiffFileResponse, WorkspaceGitDiffFilesResponse,
+    WorkspaceGitStatusResponse, WorkspaceRetentionPolicy, WorkspaceTmpStatsResponse,
+    build_content_disposition_attachment, classify_workspace_file_zone,
+    compact_session_update_payload, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
+    normalize_and_validate_dir_path, normalize_and_validate_repo_mount_path,
+    normalize_and_validate_work_dir, normalize_and_validate_workspace_file_path,
+    resolve_preview_mode_and_limit, sanitize_attachment_filename, sanitize_git_url_for_display,
     topics::{AGENT_WORKSPACE_GC, AGENT_WORKSPACE_PREFETCH},
     validate_process_data_store_config, validate_workspace_id_segment,
 };
@@ -2948,6 +2948,84 @@ fn build_std_git_command(cwd: &Path) -> std::process::Command {
         cmd.current_dir(cwd);
         cmd
     }
+}
+
+pub(crate) const PROTECTED_TMP_RUNTIME_CHILDREN: &[&str] = &[
+    "runtime",
+    "runtime.staging",
+    "runtime.old",
+    "chat-attachments",
+];
+
+pub(crate) const MANAGED_TMP_CACHE_CHILDREN: &[&str] = &[
+    "tool-cache",
+    "node-compile-cache",
+    "gh-cli-cache",
+    "go-build-cache",
+    "npm-cache",
+    "pnpm-store",
+    "pip-cache",
+];
+
+pub(crate) const DIAGNOSTIC_TMP_EXCLUDED_CHILDREN: &[&str] = &[
+    "runtime",
+    "runtime.staging",
+    "runtime.old",
+    "chat-attachments",
+    "tool-cache",
+    "node-compile-cache",
+    "gh-cli-cache",
+    "go-build-cache",
+    "npm-cache",
+    "pnpm-store",
+    "pip-cache",
+];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactWorkspaceGitOutcome {
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub synced_commit_sha: Option<String>,
+}
+
+fn parse_porcelain_tracked_dirty_paths(porcelain_z_out: &str) -> Vec<String> {
+    let mut tracked = Vec::new();
+    let mut parts = porcelain_z_out.split('\0').filter(|p| !p.is_empty());
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let code = &entry[..2];
+        let path = entry[3..].trim().replace('\\', "/");
+        if code.starts_with('R')
+            || code.starts_with('C')
+            || code.ends_with('R')
+            || code.ends_with('C')
+        {
+            let _ = parts.next();
+        }
+        if code != "??" && code != "!!" && !path.is_empty() && path != ".taskflow/context.json" {
+            tracked.push(path);
+        }
+    }
+    tracked
+}
+
+fn is_valid_git_oid_hex(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_safe_branch_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && !s.starts_with('/')
+        && !s.ends_with('/')
+        && !s.contains("..")
+        && !s.contains('\0')
+        && !s.contains("//")
+        && s.bytes().all(|b| {
+            b.is_ascii_graphic() && !matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
 }
 
 impl GitWorkspaceService {
@@ -7751,24 +7829,13 @@ impl GitWorkspaceService {
     }
 
     fn is_protected_tmp_runtime_child(name: &std::ffi::OsStr) -> bool {
-        matches!(
-            name.to_str(),
-            Some("runtime" | "runtime.staging" | "runtime.old" | "chat-attachments")
-        )
+        name.to_str()
+            .is_some_and(|s| PROTECTED_TMP_RUNTIME_CHILDREN.contains(&s))
     }
 
     fn is_managed_tmp_cache_child(name: &std::ffi::OsStr) -> bool {
-        matches!(
-            name.to_str(),
-            Some(
-                "node-compile-cache"
-                    | "gh-cli-cache"
-                    | "go-build-cache"
-                    | "npm-cache"
-                    | "pnpm-store"
-                    | "pip-cache"
-            )
-        )
+        name.to_str()
+            .is_some_and(|s| MANAGED_TMP_CACHE_CHILDREN.contains(&s))
     }
 
     pub fn is_ephemeral_tool_tmp_name(name: &str) -> bool {
@@ -7909,6 +7976,24 @@ impl GitWorkspaceService {
         workspace_id: &str,
         work_dir: Option<&str>,
     ) -> TaskFlowResult<(u64, u64)> {
+        let out = self
+            .compact_workspace_git_repo_with_options(
+                workspace_id,
+                work_dir,
+                &CompactWorkspaceGitRequest::default(),
+            )
+            .await?;
+        Ok((out.before_bytes, out.after_bytes))
+    }
+
+    /// Runs either standard `git gc --prune=now` or controlled orphan-history squash sync + prune + gc
+    /// under strict lock ordering: `workspace_locks` -> `cancel_inflight_workspace_repack` -> `workspace_gc_locks`.
+    pub async fn compact_workspace_git_repo_with_options(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        req: &CompactWorkspaceGitRequest,
+    ) -> TaskFlowResult<CompactWorkspaceGitOutcome> {
         validate_workspace_id_segment(workspace_id)?;
         let lock = self.lock_for_workspace(workspace_id).await;
         let _guard = lock.lock().await;
@@ -7920,7 +8005,7 @@ impl GitWorkspaceService {
         let ws_dir = self.workspace_dir(workspace_id, work_dir);
         let git_dir = ws_dir.join(".git");
         if !git_dir.exists() {
-            return Ok((0, 0));
+            return Ok(CompactWorkspaceGitOutcome::default());
         }
         let git_dir_before = git_dir.clone();
         let before_health =
@@ -7932,6 +8017,134 @@ impl GitWorkspaceService {
         let before = before_health
             .loose_bytes
             .saturating_add(before_health.pack_bytes);
+
+        let mut synced_commit_sha = None;
+        if let Some(target_sha_raw) = req
+            .squash_to_commit_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !is_valid_git_oid_hex(target_sha_raw) {
+                return Err(TaskFlowError::InvalidRequest(
+                    "squash_to_commit_sha must be a 40-char hex OID".into(),
+                ));
+            }
+            let target_sha = target_sha_raw.to_ascii_lowercase();
+            let branch = req
+                .branch
+                .as_deref()
+                .map(str::trim)
+                .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b))
+                .filter(|b| !b.is_empty())
+                .ok_or_else(|| {
+                    TaskFlowError::InvalidRequest(
+                        "branch is required when squash_to_commit_sha is specified".into(),
+                    )
+                })?;
+            if !is_valid_safe_branch_name(branch) {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "invalid branch name '{branch}'"
+                )));
+            }
+
+            let dirty_raw = self
+                .run_git_raw(
+                    &ws_dir,
+                    &[],
+                    &[
+                        "--no-optional-locks",
+                        "status",
+                        "--porcelain",
+                        "-uall",
+                        "-z",
+                    ],
+                )
+                .await?;
+            let tracked_dirty = parse_porcelain_tracked_dirty_paths(&dirty_raw);
+            if !tracked_dirty.is_empty() {
+                return Err(TaskFlowError::Conflict(
+                    "workspace has uncommitted tracked changes; commit or clean before squashing git history".into(),
+                ));
+            }
+
+            let local_head = self.read_head_sha(&ws_dir).await;
+            if let Some(exp_old) = req
+                .expected_old_head_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(ref cur_head) = local_head
+                && !cur_head.eq_ignore_ascii_case(exp_old)
+                && !cur_head.eq_ignore_ascii_case(&target_sha)
+            {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace local HEAD {cur_head} does not match expected old HEAD {exp_old}"
+                )));
+            }
+
+            let already_at_target = local_head
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(&target_sha));
+            if !already_at_target {
+                if let Some(repo_url) = req
+                    .git_repo_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.ensure_git_origin(&ws_dir, repo_url).await?;
+                }
+                let auth = if let Some(repo_url) = req
+                    .git_repo_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.resolve_effective_git_auth_env(repo_url, req.scoped_git_token.as_deref())
+                        .await
+                } else {
+                    Vec::new()
+                };
+                let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+                let _ = self
+                    .run_git(&ws_dir, &auth, &["fetch", "--no-tags", "origin", &refspec])
+                    .await;
+                if self
+                    .run_git(&ws_dir, &[], &["cat-file", "-e", &target_sha])
+                    .await
+                    .is_err()
+                {
+                    self.run_git(
+                        &ws_dir,
+                        &auth,
+                        &["fetch", "--no-tags", "origin", &target_sha],
+                    )
+                    .await?;
+                }
+                self.run_git(&ws_dir, &[], &["checkout", "-f", "-B", branch, &target_sha])
+                    .await?;
+            }
+
+            let keep_local = format!("refs/heads/{branch}");
+            let keep_remote = format!("refs/remotes/origin/{branch}");
+            let refs_raw = self
+                .run_git_raw(&ws_dir, &[], &["for-each-ref", "--format=%(refname)"])
+                .await?;
+            for r in refs_raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                if r != keep_local && r != keep_remote {
+                    let _ = self.run_git(&ws_dir, &[], &["update-ref", "-d", r]).await;
+                }
+            }
+            let _ = self
+                .run_git(&ws_dir, &[], &["update-ref", &keep_remote, &target_sha])
+                .await;
+            let _ = self
+                .run_git(&ws_dir, &[], &["reflog", "expire", "--expire=now", "--all"])
+                .await;
+            synced_commit_sha = Some(target_sha);
+        }
+
         let mut cmd = build_tokio_git_command(&ws_dir).await;
         cmd.args([
             "-c",
@@ -7962,7 +8175,11 @@ impl GitWorkspaceService {
                 let after = after_health
                     .loose_bytes
                     .saturating_add(after_health.pack_bytes);
-                Ok((before, after))
+                Ok(CompactWorkspaceGitOutcome {
+                    before_bytes: before,
+                    after_bytes: after,
+                    synced_commit_sha,
+                })
             }
             Ok(WorkspaceRepackExecOutcome::Cancelled) => {
                 cleanup_orphan_repack_temps(&git_dir);
@@ -27417,5 +27634,119 @@ mod tests {
         assert!(err.is_err());
         assert!(!orphan_tmp.exists());
         assert!(!orphan_pack.exists());
+    }
+
+    #[tokio::test]
+    async fn compact_workspace_git_repo_squash_rejects_dirty_and_reclaims_history_blobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--bare", bare.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().join("work").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        let ws_id = "WS-SQUASH-AGENT";
+        let branch = "ws/WS-SQUASH-AGENT/epoch-1";
+        let ws_dir = svc.workspace_dir(ws_id, None);
+        fs::create_dir_all(&ws_dir).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(["-c", "user.email=t@l", "-c", "user.name=t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&ws_dir, &["init", "-b", branch]);
+        run_git(
+            &ws_dir,
+            &["remote", "add", "origin", bare.to_str().unwrap()],
+        );
+        fs::create_dir_all(ws_dir.join(".taskflow/sessions")).unwrap();
+        let big_blob: Vec<u8> = (0..512 * 1024)
+            .map(|i| ((i * 73 + 19) % 251) as u8)
+            .collect();
+        fs::write(ws_dir.join(".taskflow/sessions/main.jsonl"), &big_blob).unwrap();
+        fs::write(ws_dir.join("README.md"), b"hello").unwrap();
+        run_git(&ws_dir, &["add", "."]);
+        run_git(&ws_dir, &["commit", "-m", "big blob"]);
+        fs::remove_file(ws_dir.join(".taskflow/sessions/main.jsonl")).unwrap();
+        run_git(&ws_dir, &["add", "-A"]);
+        run_git(&ws_dir, &["commit", "-m", "remove big blob"]);
+        let old_head = run_git(&ws_dir, &["rev-parse", "HEAD"]);
+        run_git(&ws_dir, &["push", "origin", branch]);
+        run_git(&ws_dir, &["gc", "--prune=now"]);
+
+        // Build an orphan root snapshot commit in origin matching current tree.
+        let tree_oid = run_git(&ws_dir, &["rev-parse", "HEAD^{tree}"]);
+        let orphan_sha = run_git(&ws_dir, &["commit-tree", &tree_oid, "-m", "orphan root"]);
+        run_git(
+            &ws_dir,
+            &[
+                "push",
+                "--force",
+                "origin",
+                &format!("{orphan_sha}:refs/heads/{branch}"),
+            ],
+        );
+        // Untracked local file must survive squash cleanly.
+        fs::write(ws_dir.join("local-note.txt"), b"keep me").unwrap();
+
+        // Tracked dirty file must fail-closed with Conflict.
+        fs::write(ws_dir.join("README.md"), b"dirty").unwrap();
+        let req = CompactWorkspaceGitRequest {
+            squash_to_commit_sha: Some(orphan_sha.clone()),
+            expected_old_head_sha: Some(old_head.clone()),
+            branch: Some(branch.to_string()),
+            git_repo_url: Some(bare.to_string_lossy().to_string()),
+            scoped_git_token: None,
+        };
+        let dirty_err = svc
+            .compact_workspace_git_repo_with_options(ws_id, None, &req)
+            .await
+            .unwrap_err();
+        assert!(matches!(dirty_err, TaskFlowError::Conflict(_)));
+
+        // Clean tracked change and execute squash.
+        fs::write(ws_dir.join("README.md"), b"hello").unwrap();
+        let out = svc
+            .compact_workspace_git_repo_with_options(ws_id, None, &req)
+            .await
+            .unwrap();
+        assert_eq!(out.synced_commit_sha.as_deref(), Some(orphan_sha.as_str()));
+        assert!(
+            out.after_bytes < out.before_bytes,
+            "expected squash+gc to shrink .git: before={} after={}",
+            out.before_bytes,
+            out.after_bytes
+        );
+        assert_eq!(run_git(&ws_dir, &["rev-parse", "HEAD"]), orphan_sha);
+        assert!(
+            run_git(&ws_dir, &["rev-list", "--parents", "-n", "1", "HEAD"])
+                .split_whitespace()
+                .count()
+                == 1,
+            "squashed HEAD must have zero parents"
+        );
+        assert_eq!(
+            fs::read_to_string(ws_dir.join("README.md")).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            fs::read_to_string(ws_dir.join("local-note.txt")).unwrap(),
+            "keep me"
+        );
     }
 }
