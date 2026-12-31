@@ -495,16 +495,18 @@ fn is_finding_authoritatively_refuted(
             {
                 ids.push(single);
             }
-            if let Some(arr) = prev_finding
-                .evidence
-                .get("rule_ids")
-                .and_then(serde_json::Value::as_array)
-            {
-                for item in arr {
-                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
-                        && !ids.contains(&s)
-                    {
-                        ids.push(s);
+            for key in ["rule_ids", "builtin_rules"] {
+                if let Some(arr) = prev_finding
+                    .evidence
+                    .get(key)
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for item in arr {
+                        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                            && !ids.contains(&s)
+                        {
+                            ids.push(s);
+                        }
                     }
                 }
             }
@@ -2584,6 +2586,23 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
         Ok(())
+    }
+
+    pub async fn get_workspace_diagnostic_snapshot(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Option<WorkspaceDiagnosticSnapshot>> {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT last_diagnostic_snapshot_json FROM workspaces WHERE workspace_id = ?",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row
+            .and_then(|(json,)| json)
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<WorkspaceDiagnosticSnapshot>(s).ok()))
     }
 
     pub async fn merge_workspace_diagnostic_snapshot_full(
@@ -4931,6 +4950,12 @@ mod tests {
                 json!({ "rule_id": "fe-csp-inline-scan" }),
             ),
             mk(
+                "fp-builtin-mismatch",
+                "PLATFORM_BUILTIN_PROFILE_MISMATCH_PATTERN",
+                vec![ws_a.clone(), ws_b.clone()],
+                json!({ "builtin_rules": ["fe-csp-inline-scan"] }),
+            ),
+            mk(
                 "fp-telemetry",
                 "REANCHOR_STORM_OR_COLD_FALLBACK",
                 vec![ws_a.clone()],
@@ -4986,6 +5011,26 @@ mod tests {
                 turn_index: None,
                 draft_id: None,
                 dedup_key: "self-inspect:fp-rule".into(),
+                created_by: TodoCreatedBy::SelfInspection,
+            })
+            .await
+            .unwrap()
+            .record
+            .todo_id;
+        let todo_builtin = repo
+            .create_or_dedup_workspace_todo(crate::CreateWorkspaceTodoInput {
+                workspace_id: ws_a.clone(),
+                kind: TodoKind::ManualFollowup,
+                priority: TaskPriority::P1,
+                title: "Builtin rule todo".into(),
+                summary: "s".into(),
+                options: vec![],
+                session_key: "main".into(),
+                task_id: None,
+                item_id: None,
+                turn_index: None,
+                draft_id: None,
+                dedup_key: "self-inspect:fp-builtin-mismatch".into(),
                 created_by: TodoCreatedBy::SelfInspection,
             })
             .await
@@ -5077,8 +5122,13 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(o3.resolved_fingerprints, vec!["fp-rule".to_string()]);
-        assert_eq!(o3.cascade_closed_todo_ids, vec![todo_rule]);
+        assert_eq!(
+            o3.resolved_fingerprints,
+            vec!["fp-builtin-mismatch".to_string(), "fp-rule".to_string()]
+        );
+        assert_eq!(o3.cascade_closed_todo_ids.len(), 2);
+        assert!(o3.cascade_closed_todo_ids.contains(&todo_rule));
+        assert!(o3.cascade_closed_todo_ids.contains(&todo_builtin));
 
         // 3. Full disjoint clean MANUAL run (window_from >= last_seen_window_to) covering ws_a
         // resolves BOTH fp-telemetry and fp-retired (since ws_retired is no longer in live_ws).

@@ -17170,3 +17170,475 @@ async fn e2e_workspace_top_bar_quick_capture_auto_binds_project_draft_without_al
 
     shutdown_app(ctrl_h).await;
 }
+
+#[tokio::test]
+async fn e2e_rcy_19135_squash_sync_validation_and_node_retry() {
+    use taskflow_proto::{
+        ActivateWorkspaceRequest, ActivateWorkspaceResponse, CompactWorkspaceGitRequest,
+        CreateNodeRequest, HostedWorkspaceReport, MigrateWorkspaceRequest, MigrationMode,
+        MigrationOrder, NodeHeartbeatRequest, PrefetchWorkspaceRequest, PrefetchWorkspaceResponse,
+        Workspace, WorkspaceCleanupCategoryKind, WorkspaceDetailResponse, WorkspaceFileScope,
+        WorkspaceFileSource, WorkspaceFileTreeResponse, WorkspaceSeedFile,
+        WorkspaceStorageCleanupApplyRequest, WorkspaceStorageCleanupApplyResponse,
+        WorkspaceStorageCleanupPreviewResponse,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let adm = "adm-tok";
+    let cls = "cls-tok";
+    let ctrl_root = tmp.path().join("ctrl");
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let client = no_proxy_client();
+
+    let node_id = "mock-node-sq";
+    let compact_mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mode_for_route = Arc::clone(&compact_mode);
+    let compact_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_for_route = Arc::clone(&compact_calls);
+    let mock_reports: Arc<std::sync::Mutex<Vec<HostedWorkspaceReport>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reports_activate = Arc::clone(&mock_reports);
+
+    let mock_agent = axum::Router::new()
+        .route(
+            "/agent/v1/workspaces/prefetch",
+            post(|Json(req): Json<PrefetchWorkspaceRequest>| async move {
+                Json(PrefetchWorkspaceResponse {
+                    workspace_id: req.workspace_id,
+                    fetched_sha: req.target_sha,
+                    duration_ms: 1,
+                    selected_data_root: None,
+                    fetched_data_sha: None,
+                    fetched_data_shas: Default::default(),
+                })
+            }),
+        )
+        .route(
+            "/agent/v1/workspaces/activate",
+            post(move |Json(req): Json<ActivateWorkspaceRequest>| {
+                let state = Arc::clone(&reports_activate);
+                async move {
+                    let sha = req.checkout_sha.unwrap_or_else(|| "0".repeat(40));
+                    let rev = req.expected_context_revision.unwrap_or(1);
+                    let digest = req
+                        .expected_context_digest
+                        .unwrap_or_else(|| "0".repeat(64));
+                    let branch = req.source_branch.unwrap_or_else(|| "main".into());
+                    {
+                        let mut guard = state.lock().unwrap();
+                        guard.retain(|w| w.workspace_id != req.workspace_id);
+                        guard.push(HostedWorkspaceReport {
+                            workspace_id: req.workspace_id.clone(),
+                            epoch: req.new_epoch,
+                            instance_token: req.instance_token.clone(),
+                            status: WorkspaceStatus::Idle,
+                            active_item_id: None,
+                            local_context_revision: rev,
+                            local_head_sha: Some(sha.clone()),
+                            has_active_execution: false,
+                            synced_commit_sha: Some(sha.clone()),
+                            ..Default::default()
+                        });
+                    }
+                    Json(ActivateWorkspaceResponse {
+                        workspace_id: req.workspace_id,
+                        epoch: req.new_epoch,
+                        git_branch: branch,
+                        checked_out_sha: sha,
+                        context_digest_sha256: digest,
+                        context_revision: rev,
+                        status: WorkspaceStatus::Idle,
+                        pid: None,
+                        active_data_dir: None,
+                        data_repo_branch: None,
+                        checked_out_data_sha: None,
+                        data_repo_dirty_count: 0,
+                        data_disk_used_mb: 0,
+                        data_repos_state: Vec::new(),
+                    })
+                }
+            }),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/files/tree",
+            axum::routing::get(
+                |axum::extract::Path(ws_id): axum::extract::Path<String>| async move {
+                    Json(json!(WorkspaceFileTreeResponse {
+                        workspace_id: ws_id,
+                        work_dir: "ws-rcy-19135-sq".into(),
+                        scope: WorkspaceFileScope::Workspace,
+                        dir: String::new(),
+                        source: WorkspaceFileSource::AgentLive,
+                        can_live: true,
+                        node_id: Some("mock-node-sq".into()),
+                        epoch: 1,
+                        commit_sha: None,
+                        root_display_path: "/tmp/ws".into(),
+                        notice: None,
+                        entries: vec![],
+                        truncated: false,
+                        total_in_dir: Some(0),
+                        has_more: false,
+                        next_offset: None,
+                        data_repo_summary: None,
+                        data_layout_mode: Default::default(),
+                        data_repo_summaries: Vec::new(),
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/tmp/stats",
+            axum::routing::get(|| async move {
+                Json(json!({
+                    "file_count": 0,
+                    "total_bytes": 0,
+                    "cache_bytes": 0
+                }))
+            }),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/git/compact",
+            post(move |Json(req): Json<CompactWorkspaceGitRequest>| {
+                let mode = Arc::clone(&mode_for_route);
+                let calls = Arc::clone(&calls_for_route);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if mode.load(Ordering::SeqCst) == 0 {
+                        // Simulate legacy Agent returning 200 OK without synced_commit_sha.
+                        Json(json!({
+                            "before_bytes": 300 * 1024 * 1024u64,
+                            "after_bytes": 512u64,
+                            "freed_bytes": 1024u64
+                        }))
+                    } else {
+                        Json(json!({
+                            "before_bytes": 300 * 1024 * 1024u64,
+                            "after_bytes": 256u64,
+                            "freed_bytes": 2048u64,
+                            "synced_commit_sha": req.squash_to_commit_sha
+                        }))
+                    }
+                }
+            }),
+        );
+    let mock_tunnel = spawn_mock_agent_tunnel_loop(&ctrl_url, node_id, cls, mock_agent);
+
+    client
+        .post(format!("{ctrl_url}/internal/v1/nodes"))
+        .header("X-TaskFlow-Cluster-Token", cls)
+        .json(&CreateNodeRequest {
+            node_id: Some(node_id.into()),
+            name: "Mock Squash Node".into(),
+            endpoint: format!("tunnel://{node_id}"),
+            zone: "local".into(),
+            capability_tags: vec![],
+            max_slots: 2,
+            disk_total_mb: 100_000,
+            disk_used_mb: 1000,
+            host_info: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mock_hb_stop = Arc::new(AtomicBool::new(false));
+    let hb_stop_flag = Arc::clone(&mock_hb_stop);
+    let hb_reports = Arc::clone(&mock_reports);
+    let hb_client = client.clone();
+    let hb_ctrl_url = ctrl_url.clone();
+    let mock_hb_h = tokio::spawn(async move {
+        let mut seq = 1i64;
+        while !hb_stop_flag.load(Ordering::Relaxed) {
+            let snapshot = hb_reports.lock().unwrap().clone();
+            let _ = hb_client
+                .post(format!(
+                    "{hb_ctrl_url}/internal/v1/nodes/{node_id}/heartbeat"
+                ))
+                .header("X-TaskFlow-Cluster-Token", cls)
+                .json(&NodeHeartbeatRequest {
+                    report_seq: seq,
+                    cpu_usage_pct: 5.0,
+                    mem_usage_pct: 10.0,
+                    disk_total_mb: 100_000,
+                    disk_used_mb: 1000,
+                    hosted_workspaces: snapshot,
+                    host_info: None,
+                    activating_workspace_ids: None,
+                })
+                .send()
+                .await;
+            seq += 1;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    });
+    wait_for_node(&client, &ctrl_url, adm, node_id).await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-rcy-19135-sq".into()),
+            name: "rcy-19135-sq".into(),
+            owner_group: "core".into(),
+            common_goal: "Verify squash synced_commit_sha validation and node retry".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-rcy-19135-sq".into()),
+            seed_files: vec![WorkspaceSeedFile {
+                path: "README.md".into(),
+                content: "# Root\n".into(),
+            }],
+            process_data_store: None,
+            resource_bindings: vec![],
+            governance_bindings: vec![],
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some(node_id.into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind for squash retry e2e".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+    let started: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let root_sha = started.workspace.head_commit_sha.clone().unwrap();
+    let stale_sha = "a".repeat(40);
+    {
+        let mut guard = mock_reports.lock().unwrap();
+        for w in guard.iter_mut() {
+            w.local_head_sha = Some(stale_sha.clone());
+            w.synced_commit_sha = Some(stale_sha.clone());
+        }
+    }
+
+    // Seed node diagnostic snapshot git_dir_bytes = 300 MiB and stale node_synced_commit_sha
+    // while control commit is already root.
+    let db_url = format!("sqlite://{}", ctrl_root.join("control.db").display());
+    let direct_repo = taskflow_storage::TaskFlowRepo::connect(&db_url)
+        .await
+        .unwrap();
+    direct_repo
+        .mark_workspace_node_synced(&ws.workspace_id, &stale_sha)
+        .await
+        .unwrap();
+    direct_repo
+        .merge_workspace_diagnostic_snapshot(&ws.workspace_id, None, Some(300 * 1024 * 1024), None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let preview_url = format!(
+        "{ctrl_url}/api/v1/workspaces/{}/storage/cleanup-preview",
+        ws.workspace_id
+    );
+    let apply_url = format!(
+        "{ctrl_url}/api/v1/workspaces/{}/storage/cleanup-apply",
+        ws.workspace_id
+    );
+
+    let p1: WorkspaceStorageCleanupPreviewResponse = client
+        .get(&preview_url)
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sq1 = p1
+        .categories
+        .iter()
+        .find(|c| c.kind == WorkspaceCleanupCategoryKind::SquashWorkspaceGitHistory)
+        .expect("preview must surface node-only retry when control is root and node git_dir_bytes >= 256 MiB");
+    assert!(sq1.label.contains("重试压实节点"), "label={}", sq1.label);
+    assert!(sq1.can_apply);
+
+    // Mode 0: legacy Agent omits synced_commit_sha -> warning emitted, git_dir_bytes NOT overwritten,
+    // and retry stays visible in preview!
+    let a1: WorkspaceStorageCleanupApplyResponse = client
+        .post(&apply_url)
+        .bearer_auth(adm)
+        .json(&WorkspaceStorageCleanupApplyRequest {
+            categories: vec![WorkspaceCleanupCategoryKind::SquashWorkspaceGitHistory],
+            include_tmp_caches: false,
+            expected_metadata_version: Some(p1.metadata_version),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(compact_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        a1.warnings.iter().any(|w| w.contains("synced_commit_sha")),
+        "expected synced_commit_sha warning, got: {:?}",
+        a1.warnings
+    );
+    assert_eq!(a1.git_reclaimed_bytes, 0);
+
+    let ws_mid: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ws_mid.workspace.node_synced_commit_sha.as_deref(),
+        Some(stale_sha.as_str()),
+        "legacy Agent response without synced_commit_sha must not advance node_synced_commit_sha"
+    );
+
+    let p2: WorkspaceStorageCleanupPreviewResponse = client
+        .get(&preview_url)
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        p2.categories
+            .iter()
+            .any(|c| c.kind == WorkspaceCleanupCategoryKind::SquashWorkspaceGitHistory),
+        "node-only squash retry must stay available after unverified Agent response"
+    );
+
+    // Mode 1: upgraded Agent returns matching synced_commit_sha and shrunk after_bytes.
+    compact_mode.store(1, Ordering::SeqCst);
+    let a2: WorkspaceStorageCleanupApplyResponse = client
+        .post(&apply_url)
+        .bearer_auth(adm)
+        .json(&WorkspaceStorageCleanupApplyRequest {
+            categories: vec![WorkspaceCleanupCategoryKind::SquashWorkspaceGitHistory],
+            include_tmp_caches: false,
+            expected_metadata_version: Some(p2.metadata_version),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(compact_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        !a2.warnings.iter().any(|w| w.contains("synced_commit_sha")),
+        "unexpected synced_commit_sha warning: {:?}",
+        a2.warnings
+    );
+    assert_eq!(a2.git_reclaimed_bytes, 2048);
+    assert_eq!(
+        a2.workspace_commit_sha, None,
+        "node-only retry must not create a new control commit"
+    );
+
+    let ws_after: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ws_after.workspace.node_synced_commit_sha.as_deref(),
+        Some(root_sha.as_str())
+    );
+    assert_eq!(
+        ws_after.workspace.head_commit_sha.as_deref(),
+        Some(root_sha.as_str())
+    );
+
+    let p3: WorkspaceStorageCleanupPreviewResponse = client
+        .get(&preview_url)
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !p3.categories
+            .iter()
+            .any(|c| c.kind == WorkspaceCleanupCategoryKind::SquashWorkspaceGitHistory),
+        "retry category should clear once node synced and git_dir_bytes shrunk"
+    );
+
+    mock_hb_stop.store(true, Ordering::Relaxed);
+    let _ = mock_hb_h.await;
+    drop(mock_tunnel);
+    shutdown_app(ctrl_h).await;
+}

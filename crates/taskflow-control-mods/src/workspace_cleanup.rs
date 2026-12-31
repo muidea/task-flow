@@ -44,6 +44,7 @@ struct CleanupPlan {
     git_objects_bytes: u64,
     git_needs_compact: bool,
     git_can_squash_history: bool,
+    git_squash_node_retry_only: bool,
 }
 
 fn push_sample(samples: &mut Vec<String>, path: String) {
@@ -403,10 +404,21 @@ fn plan_to_categories(
         } else {
             None
         };
+        let (label, description) = if plan.git_squash_node_retry_only {
+            (
+                "重试压实节点本地 Git 历史（同步根快照）".into(),
+                "控制面已是单提交根快照，但节点本地 .git 尚未完成同步或仍存在大体积历史包；执行后将把节点工作区安全切换至控制面根快照并运行 git gc --prune=now".into(),
+            )
+        } else {
+            (
+                "压实工作区 Git 历史（重建根快照）".into(),
+                "保留当前 HEAD 全量文件与产物，丢弃旧提交历史并清理非活跃分支/ref 后执行 git gc --prune=now，用于回收历史可达的大体积会话日志包".into(),
+            )
+        };
         out.push(WorkspaceStorageCleanupCategory {
             kind: WorkspaceCleanupCategoryKind::SquashWorkspaceGitHistory,
-            label: "压实工作区 Git 历史（重建根快照）".into(),
-            description: "保留当前 HEAD 全量文件与产物，丢弃旧提交历史并清理非活跃分支/ref 后执行 git gc --prune=now，用于回收历史可达的大体积会话日志包".into(),
+            label,
+            description,
             item_count: 1,
             file_count: 1,
             total_bytes: plan.git_objects_bytes,
@@ -648,6 +660,13 @@ pub(crate) async fn preview_workspace_storage_cleanup(
     }
     let active_subs =
         fetch_active_subsession_ids(&lease, &ws.workspace_id, false, &mut warnings).await?;
+    let cached_git_dir_bytes = lease
+        .get_workspace_diagnostic_snapshot(&ws.workspace_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|snap| snap.git_dir_bytes)
+        .unwrap_or(0);
     drop(lease);
 
     let mut plan = build_cleanup_plan(
@@ -660,21 +679,43 @@ pub(crate) async fn preview_workspace_storage_cleanup(
         tmp_bytes,
         tmp_cache_bytes,
     );
+    let mut snapshot_git_bytes = None;
     if matches!(ws.git_source, GitRepoSource::BuiltinManaged { .. })
         && let Ok(gl) = s.git_handle.acquire()
         && let Ok(health) = gl.inspect_repo_objects_health(&ws.workspace_id).await
     {
         let total = health.loose_bytes.saturating_add(health.pack_bytes);
-        plan.git_objects_bytes = total;
+        let has_bound_node = ws.assigned_node_id.is_some() && ws.current_epoch > 0;
+        let (squash_control_eligible, retry_pending) = if let Some(ref sha) = ws.head_commit_sha {
+            let has_parents =
+                matches!(gl.commit_has_parents(&ws.workspace_id, sha).await, Ok(true));
+            let control_ok =
+                has_parents && total.max(cached_git_dir_bytes) >= SQUASH_GIT_HISTORY_MIN_BYTES;
+            let retry_ok = !has_parents
+                && has_bound_node
+                && (ws.node_synced_commit_sha.as_deref() != Some(sha.as_str())
+                    || cached_git_dir_bytes >= SQUASH_GIT_HISTORY_MIN_BYTES);
+            (control_ok, retry_ok)
+        } else {
+            (false, false)
+        };
+        plan.git_objects_bytes = if retry_pending || squash_control_eligible {
+            total.max(cached_git_dir_bytes)
+        } else {
+            total
+        };
         plan.git_needs_compact = total >= COMPACT_GIT_MIN_BYTES
             || health.loose_count >= COMPACT_GIT_MIN_LOOSE_COUNT
             || health.pack_count >= COMPACT_GIT_MIN_PACK_COUNT;
-        if total >= SQUASH_GIT_HISTORY_MIN_BYTES
-            && let Some(ref sha) = ws.head_commit_sha
-            && matches!(gl.commit_has_parents(&ws.workspace_id, sha).await, Ok(true))
-        {
-            plan.git_can_squash_history = true;
-        }
+        plan.git_can_squash_history = squash_control_eligible || retry_pending;
+        plan.git_squash_node_retry_only = retry_pending;
+        snapshot_git_bytes = if retry_pending {
+            None
+        } else if has_bound_node {
+            Some(total.max(cached_git_dir_bytes))
+        } else {
+            Some(total)
+        };
     }
     let can_squash_history_live =
         ws.assigned_node_id.is_none() || ws.current_epoch <= 0 || can_live;
@@ -685,12 +726,13 @@ pub(crate) async fn preview_workspace_storage_cleanup(
         can_squash_history_live,
         ws_blocked_reason.as_deref(),
     );
-    if let Ok(lease) = s.repo_handle.acquire()
+    if (can_live || snapshot_git_bytes.is_some())
+        && let Ok(lease) = s.repo_handle.acquire()
         && let Err(err) = lease
             .merge_workspace_diagnostic_snapshot(
                 &ws.workspace_id,
                 can_live.then_some(tmp_bytes),
-                Some(plan.git_objects_bytes),
+                snapshot_git_bytes,
                 None,
             )
             .await
@@ -954,16 +996,6 @@ pub(crate) async fn apply_workspace_storage_cleanup(
                 ))
                 .into());
                 }
-                if needs_live_node
-                    && !ran_file_ops
-                    && cur_ws.node_synced_commit_sha.is_some()
-                    && cur_ws.node_synced_commit_sha.as_deref() != Some(old_head_sha.as_str())
-                {
-                    return Err(TaskFlowError::Conflict(format!(
-                    "workspace '{ws_id}' node HEAD is out of sync with control plane; sync before squashing git history"
-                ))
-                .into());
-                }
                 let base_ref = match &cur_ws.git_source {
                     GitRepoSource::BuiltinManaged { base_ref } => base_ref.clone(),
                     GitRepoSource::External { .. } => {
@@ -993,67 +1025,134 @@ pub(crate) async fn apply_workspace_storage_cleanup(
                     .git_handle
                     .acquire()
                     .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-                let sq_out = gl
-                    .squash_branch_history_to_root_snapshot(
-                        &cur_ws.workspace_id,
-                        &branch,
-                        &old_head_sha,
-                        cur_ws.current_epoch,
-                        cur_ws.context_revision + 1,
-                        &cur_ws.common_goal,
-                        &cur_ws.retention_policy,
-                        "chore(storage): squash workspace git history to root snapshot",
-                    )
+                let control_has_parents = gl
+                    .commit_has_parents(&cur_ws.workspace_id, &old_head_sha)
                     .await?;
-                let updated_ws = {
-                    let lease = s
-                        .repo_handle
-                        .acquire()
-                        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-                    match lease
-                        .record_workspace_file_commit_and_patch_metadata(
+                let (target_commit_sha, expected_old_head_for_agent) = if control_has_parents {
+                    if needs_live_node
+                        && !ran_file_ops
+                        && cur_ws.node_synced_commit_sha.is_some()
+                        && cur_ws.node_synced_commit_sha.as_deref() != Some(old_head_sha.as_str())
+                    {
+                        return Err(TaskFlowError::Conflict(format!(
+                            "workspace '{ws_id}' node HEAD is out of sync with control plane; sync before squashing git history"
+                        ))
+                        .into());
+                    }
+                    let sq_out = gl
+                        .squash_branch_history_to_root_snapshot(
                             &cur_ws.workspace_id,
+                            &branch,
+                            &old_head_sha,
                             cur_ws.current_epoch,
-                            Some(&old_head_sha),
-                            sq_out.context_revision,
-                            &sq_out.git_branch,
-                            &sq_out.commit_sha,
-                            &sq_out.context_digest_sha256,
-                            CommitReason::ManualEdit,
-                            None,
-                            None,
-                            None,
+                            cur_ws.context_revision + 1,
+                            &cur_ws.common_goal,
+                            &cur_ws.retention_policy,
+                            "chore(storage): squash workspace git history to root snapshot",
                         )
+                        .await?;
+                    let updated_ws = {
+                        let lease = s
+                            .repo_handle
+                            .acquire()
+                            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+                        match lease
+                            .record_workspace_file_commit_and_patch_metadata(
+                                &cur_ws.workspace_id,
+                                cur_ws.current_epoch,
+                                Some(&old_head_sha),
+                                sq_out.context_revision,
+                                &sq_out.git_branch,
+                                &sq_out.commit_sha,
+                                &sq_out.context_digest_sha256,
+                                CommitReason::ManualEdit,
+                                None,
+                                None,
+                                None,
+                            )
+                            .await
+                        {
+                            Ok(w) => w,
+                            Err(db_err) => {
+                                let _ = gl
+                                    .rollback_branch_ref_if_matches(
+                                        &cur_ws.workspace_id,
+                                        &sq_out.git_branch,
+                                        &sq_out.commit_sha,
+                                        Some(&old_head_sha),
+                                    )
+                                    .await;
+                                return Err(db_err.into());
+                            }
+                        }
+                    };
+                    cur_ws = updated_ws;
+                    workspace_commit_sha = Some(sq_out.commit_sha.clone());
+                    match gl
+                        .prune_non_active_refs_and_compact_repo(&cur_ws.workspace_id, &branch)
                         .await
                     {
-                        Ok(w) => w,
-                        Err(db_err) => {
-                            let _ = gl
-                                .rollback_branch_ref_if_matches(
-                                    &cur_ws.workspace_id,
-                                    &sq_out.git_branch,
-                                    &sq_out.commit_sha,
-                                    Some(&old_head_sha),
-                                )
-                                .await;
-                            return Err(db_err.into());
+                        Ok((before, after)) => {
+                            git_reclaimed_bytes =
+                                git_reclaimed_bytes.saturating_add(before.saturating_sub(after));
+                            if !needs_live_node
+                                && let Ok(lease) = s.repo_handle.acquire()
+                                && let Err(err) = lease
+                                    .merge_workspace_diagnostic_snapshot(
+                                        &cur_ws.workspace_id,
+                                        None,
+                                        Some(after),
+                                        None,
+                                    )
+                                    .await
+                            {
+                                tracing::warn!(
+                                    workspace_id = %cur_ws.workspace_id,
+                                    error = %err,
+                                    "failed updating diagnostic snapshot after control squash"
+                                );
+                                warnings.push(format!("更新诊断快照失败：{err}"));
+                            }
+                        }
+                        Err(err) => {
+                            warnings.push(format!("压实后清理 BuiltinGit 旧引用/gc 失败：{err}"));
                         }
                     }
+                    (sq_out.commit_sha, Some(old_head_sha))
+                } else {
+                    if !needs_live_node {
+                        match gl
+                            .prune_non_active_refs_and_compact_repo(&cur_ws.workspace_id, &branch)
+                            .await
+                        {
+                            Ok((before, after)) => {
+                                git_reclaimed_bytes = git_reclaimed_bytes
+                                    .saturating_add(before.saturating_sub(after));
+                                if let Ok(lease) = s.repo_handle.acquire()
+                                    && let Err(err) = lease
+                                        .merge_workspace_diagnostic_snapshot(
+                                            &cur_ws.workspace_id,
+                                            None,
+                                            Some(after),
+                                            None,
+                                        )
+                                        .await
+                                {
+                                    tracing::warn!(
+                                        workspace_id = %cur_ws.workspace_id,
+                                        error = %err,
+                                        "failed updating diagnostic snapshot after root prune"
+                                    );
+                                    warnings.push(format!("更新诊断快照失败：{err}"));
+                                }
+                            }
+                            Err(err) => {
+                                warnings.push(format!("清理 BuiltinGit 旧引用/gc 失败：{err}"));
+                            }
+                        }
+                    }
+                    (old_head_sha, cur_ws.node_synced_commit_sha.clone())
                 };
-                cur_ws = updated_ws;
-                workspace_commit_sha = Some(sq_out.commit_sha.clone());
-                match gl
-                    .prune_non_active_refs_and_compact_repo(&cur_ws.workspace_id, &branch)
-                    .await
-                {
-                    Ok((before, after)) => {
-                        git_reclaimed_bytes =
-                            git_reclaimed_bytes.saturating_add(before.saturating_sub(after));
-                    }
-                    Err(err) => {
-                        warnings.push(format!("压实后清理 BuiltinGit 旧引用/gc 失败：{err}"));
-                    }
-                }
                 if can_live
                     && matches!(
                         cur_ws.status,
@@ -1079,8 +1178,8 @@ pub(crate) async fn apply_workspace_storage_cleanup(
                         )
                         .await;
                     let rpc_body = serde_json::to_vec(&CompactWorkspaceGitRequest {
-                        squash_to_commit_sha: Some(sq_out.commit_sha.clone()),
-                        expected_old_head_sha: Some(old_head_sha),
+                        squash_to_commit_sha: Some(target_commit_sha.clone()),
+                        expected_old_head_sha: expected_old_head_for_agent,
                         branch: Some(branch),
                         git_repo_url: Some(repo_url),
                         scoped_git_token: Some(scoped_tok),
@@ -1104,31 +1203,89 @@ pub(crate) async fn apply_workspace_storage_cleanup(
                         .await
                     {
                         Ok(resp) if resp.status().is_success() => {
-                            if let Ok(bytes) = resp.bytes().await
-                                && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
-                            {
-                                if let Some(freed) = v.get("freed_bytes").and_then(Value::as_u64) {
-                                    git_reclaimed_bytes = git_reclaimed_bytes.saturating_add(freed);
-                                }
-                                if let Ok(lease) = s.repo_handle.acquire() {
-                                    let _ = lease
-                                        .mark_workspace_node_synced(
-                                            &cur_ws.workspace_id,
-                                            &sq_out.commit_sha,
-                                        )
-                                        .await;
-                                    if let Some(after) =
-                                        v.get("after_bytes").and_then(Value::as_u64)
-                                    {
-                                        let _ = lease
-                                            .merge_workspace_diagnostic_snapshot(
-                                                &cur_ws.workspace_id,
-                                                None,
-                                                Some(after),
-                                                None,
-                                            )
-                                            .await;
+                            let parsed = match resp.bytes().await {
+                                Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+                                    .map_err(|e| format!("解析响应 JSON 失败：{e}")),
+                                Err(e) => Err(format!("读取响应体失败：{e}")),
+                            };
+                            match parsed {
+                                Ok(v) => {
+                                    let synced_ok = v
+                                        .get("synced_commit_sha")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .is_some_and(|s| {
+                                            s.eq_ignore_ascii_case(&target_commit_sha)
+                                        });
+                                    if !synced_ok {
+                                        warnings.push(
+                                            "控制面历史已压实，但节点未返回匹配的 synced_commit_sha（可能为旧版 Agent 或本地同步未完成），已保留未同步状态；请升级节点或稍后重试压实"
+                                                .into(),
+                                        );
+                                    } else {
+                                        if let Some(freed) =
+                                            v.get("freed_bytes").and_then(Value::as_u64)
+                                        {
+                                            git_reclaimed_bytes =
+                                                git_reclaimed_bytes.saturating_add(freed);
+                                        }
+                                        match s.repo_handle.acquire() {
+                                            Ok(lease) => {
+                                                if let Err(err) = lease
+                                                    .mark_workspace_node_synced(
+                                                        &cur_ws.workspace_id,
+                                                        &target_commit_sha,
+                                                    )
+                                                    .await
+                                                {
+                                                    tracing::warn!(
+                                                        workspace_id = %cur_ws.workspace_id,
+                                                        commit_sha = %target_commit_sha,
+                                                        error = %err,
+                                                        "failed recording node_synced_commit_sha after git squash"
+                                                    );
+                                                    warnings.push(format!(
+                                                        "节点已完成压实同步，但写入 node_synced_commit_sha 失败：{err}"
+                                                    ));
+                                                }
+                                                if let Some(after) =
+                                                    v.get("after_bytes").and_then(Value::as_u64)
+                                                    && let Err(err) = lease
+                                                        .merge_workspace_diagnostic_snapshot(
+                                                            &cur_ws.workspace_id,
+                                                            None,
+                                                            Some(after),
+                                                            None,
+                                                        )
+                                                        .await
+                                                {
+                                                    tracing::warn!(
+                                                        workspace_id = %cur_ws.workspace_id,
+                                                        error = %err,
+                                                        "failed updating git_dir_bytes snapshot after node squash"
+                                                    );
+                                                    warnings.push(format!(
+                                                        "节点已完成压实同步，但更新 git_dir_bytes 诊断快照失败：{err}"
+                                                    ));
+                                                }
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    workspace_id = %cur_ws.workspace_id,
+                                                    error = %err,
+                                                    "failed acquiring repo handle to record node squash sync"
+                                                );
+                                                warnings.push(format!(
+                                                    "节点已完成压实同步，但获取存储句柄失败：{err}"
+                                                ));
+                                            }
+                                        }
                                     }
+                                }
+                                Err(err) => {
+                                    warnings.push(format!(
+                                        "控制面历史已压实，但无法校验节点 synced_commit_sha（{err}），已保留未同步状态；请稍后重试压实"
+                                    ));
                                 }
                             }
                         }
@@ -1142,12 +1299,12 @@ pub(crate) async fn apply_workspace_storage_cleanup(
                                 })
                                 .unwrap_or_else(|| format!("HTTP {status}"));
                             warnings.push(format!(
-                                "控制面历史已压实，但节点本地 .git 同步压实未成功：{msg}"
+                                "控制面历史已压实，但节点本地 .git 同步压实未成功（{msg}）；可通过存储清理重试节点压实"
                             ));
                         }
                         Err(err) => {
                             warnings.push(format!(
-                                "控制面历史已压实，但节点本地 .git 同步压实请求失败：{err}"
+                                "控制面历史已压实，但节点本地 .git 同步压实请求失败（{err}）；可通过存储清理重试节点压实"
                             ));
                         }
                     }
@@ -1198,9 +1355,28 @@ pub(crate) async fn apply_workspace_storage_cleanup(
                     Ok(resp) if resp.status().is_success() => {
                         if let Ok(bytes) = resp.bytes().await
                             && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
-                            && let Some(freed) = v.get("freed_bytes").and_then(Value::as_u64)
                         {
-                            git_reclaimed_bytes = git_reclaimed_bytes.saturating_add(freed);
+                            if let Some(freed) = v.get("freed_bytes").and_then(Value::as_u64) {
+                                git_reclaimed_bytes = git_reclaimed_bytes.saturating_add(freed);
+                            }
+                            if let Some(after) = v.get("after_bytes").and_then(Value::as_u64)
+                                && let Ok(lease) = s.repo_handle.acquire()
+                                && let Err(err) = lease
+                                    .merge_workspace_diagnostic_snapshot(
+                                        &cur_ws.workspace_id,
+                                        None,
+                                        Some(after),
+                                        None,
+                                    )
+                                    .await
+                            {
+                                tracing::warn!(
+                                    workspace_id = %cur_ws.workspace_id,
+                                    error = %err,
+                                    "failed updating git_dir_bytes snapshot after node compact"
+                                );
+                                warnings.push(format!("更新 git_dir_bytes 诊断快照失败：{err}"));
+                            }
                         }
                     }
                     Ok(resp) => {
@@ -1570,5 +1746,25 @@ mod tests {
             .unwrap();
         assert!(sq_on.destructive);
         assert!(sq_on.can_apply);
+
+        let retry_plan = CleanupPlan {
+            git_objects_bytes: SQUASH_GIT_HISTORY_MIN_BYTES + 2048,
+            git_can_squash_history: true,
+            git_squash_node_retry_only: true,
+            ..Default::default()
+        };
+        let retry_cats = plan_to_categories(&retry_plan, true, true, true, None);
+        let sq_retry = retry_cats
+            .iter()
+            .find(|c| c.kind == WorkspaceCleanupCategoryKind::SquashWorkspaceGitHistory)
+            .unwrap();
+        assert!(sq_retry.label.contains("重试压实节点"));
+        assert!(sq_retry.can_apply);
+        let retry_offline = plan_to_categories(&retry_plan, false, true, false, None);
+        let sq_retry_off = retry_offline
+            .iter()
+            .find(|c| c.kind == WorkspaceCleanupCategoryKind::SquashWorkspaceGitHistory)
+            .unwrap();
+        assert!(!sq_retry_off.can_apply);
     }
 }

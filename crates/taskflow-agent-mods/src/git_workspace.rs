@@ -8004,7 +8004,17 @@ impl GitWorkspaceService {
 
         let ws_dir = self.workspace_dir(workspace_id, work_dir);
         let git_dir = ws_dir.join(".git");
+        let has_squash_target = req
+            .squash_to_commit_sha
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
         if !git_dir.exists() {
+            if has_squash_target {
+                return Err(TaskFlowError::Conflict(
+                    "workspace local .git directory is missing; cannot squash git history".into(),
+                ));
+            }
             return Ok(CompactWorkspaceGitOutcome::default());
         }
         let git_dir_before = git_dir.clone();
@@ -8074,18 +8084,33 @@ impl GitWorkspaceService {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                && let Some(ref cur_head) = local_head
-                && !cur_head.eq_ignore_ascii_case(exp_old)
-                && !cur_head.eq_ignore_ascii_case(&target_sha)
             {
-                return Err(TaskFlowError::Conflict(format!(
-                    "workspace local HEAD {cur_head} does not match expected old HEAD {exp_old}"
-                )));
+                let Some(ref cur_head) = local_head else {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "workspace has no local HEAD commit (unborn or corrupted HEAD); cannot verify expected old HEAD {exp_old}"
+                    )));
+                };
+                if !cur_head.eq_ignore_ascii_case(exp_old)
+                    && !cur_head.eq_ignore_ascii_case(&target_sha)
+                {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "workspace local HEAD {cur_head} does not match expected old HEAD {exp_old}"
+                    )));
+                }
             }
 
+            let keep_local = format!("refs/heads/{branch}");
+            let keep_remote = format!("refs/remotes/origin/{branch}");
+            let current_symref = self
+                .run_git_raw(&ws_dir, &[], &["symbolic-ref", "-q", "HEAD"])
+                .await
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             let already_at_target = local_head
                 .as_deref()
-                .is_some_and(|h| h.eq_ignore_ascii_case(&target_sha));
+                .is_some_and(|h| h.eq_ignore_ascii_case(&target_sha))
+                && current_symref.as_deref() == Some(keep_local.as_str());
             if !already_at_target {
                 if let Some(repo_url) = req
                     .git_repo_url
@@ -8126,22 +8151,34 @@ impl GitWorkspaceService {
                     .await?;
             }
 
-            let keep_local = format!("refs/heads/{branch}");
-            let keep_remote = format!("refs/remotes/origin/{branch}");
             let refs_raw = self
                 .run_git_raw(&ws_dir, &[], &["for-each-ref", "--format=%(refname)"])
                 .await?;
             for r in refs_raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
                 if r != keep_local && r != keep_remote {
-                    let _ = self.run_git(&ws_dir, &[], &["update-ref", "-d", r]).await;
+                    self.run_git(&ws_dir, &[], &["update-ref", "--no-deref", "-d", r])
+                        .await
+                        .map_err(|e| {
+                            TaskFlowError::GitSyncFailed(format!(
+                                "failed deleting non-active ref '{r}' during squash: {e}"
+                            ))
+                        })?;
                 }
             }
-            let _ = self
-                .run_git(&ws_dir, &[], &["update-ref", &keep_remote, &target_sha])
-                .await;
-            let _ = self
-                .run_git(&ws_dir, &[], &["reflog", "expire", "--expire=now", "--all"])
-                .await;
+            self.run_git(&ws_dir, &[], &["update-ref", &keep_remote, &target_sha])
+                .await
+                .map_err(|e| {
+                    TaskFlowError::GitSyncFailed(format!(
+                        "failed updating remote-tracking ref '{keep_remote}' during squash: {e}"
+                    ))
+                })?;
+            self.run_git(&ws_dir, &[], &["reflog", "expire", "--expire=now", "--all"])
+                .await
+                .map_err(|e| {
+                    TaskFlowError::GitSyncFailed(format!(
+                        "failed expiring reflogs during squash: {e}"
+                    ))
+                })?;
             synced_commit_sha = Some(target_sha);
         }
 
@@ -16333,7 +16370,7 @@ impl GitWorkspaceService {
             .resolve_effective_git_auth_env(&req.git_repo_url, req.scoped_git_token.as_deref())
             .await;
         let branch = format!("ws/{}/epoch-{}", safe_ws_id, req.epoch);
-        let refspec = format!("refs/heads/{branch}:refs/remotes/origin/{branch}");
+        let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
 
         // Fetch remote commits into remotes/origin (and explicit commit if needed).
         let _ = self
@@ -27747,6 +27784,175 @@ mod tests {
         assert_eq!(
             fs::read_to_string(ws_dir.join("local-note.txt")).unwrap(),
             "keep me"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_workspace_git_repo_rejects_missing_git_unborn_head_and_fixes_detached_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("bare.git");
+        let init_bare = std::process::Command::new("git")
+            .args(["init", "--bare", bare.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(init_bare.status.success());
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().join("work").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        let ws_id = "WS-SQUASH-GUARDS";
+        let branch = "ws/WS-SQUASH-GUARDS/epoch-1";
+        let dummy_sha = "1111111111111111111111111111111111111111".to_string();
+        let dummy_old = "2222222222222222222222222222222222222222".to_string();
+
+        // 1. Missing .git dir: non-squash compact is a no-op; squash fails closed with Conflict.
+        let noop = svc
+            .compact_workspace_git_repo_with_options(
+                ws_id,
+                None,
+                &CompactWorkspaceGitRequest::default(),
+            )
+            .await
+            .unwrap();
+        assert!(noop.synced_commit_sha.is_none());
+        let missing_git_err = svc
+            .compact_workspace_git_repo_with_options(
+                ws_id,
+                None,
+                &CompactWorkspaceGitRequest {
+                    squash_to_commit_sha: Some(dummy_sha.clone()),
+                    expected_old_head_sha: Some(dummy_old.clone()),
+                    branch: Some(branch.to_string()),
+                    git_repo_url: Some(bare.to_string_lossy().to_string()),
+                    scoped_git_token: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(missing_git_err, TaskFlowError::Conflict(_)),
+            "expected Conflict when .git dir missing during squash, got: {missing_git_err:?}"
+        );
+
+        let ws_dir = svc.workspace_dir(ws_id, None);
+        fs::create_dir_all(&ws_dir).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(["-c", "user.email=t@l", "-c", "user.name=t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&ws_dir, &["init", "-b", branch]);
+        run_git(
+            &ws_dir,
+            &["remote", "add", "origin", bare.to_str().unwrap()],
+        );
+
+        // 2. Unborn HEAD with expected_old_head_sha fails closed with Conflict.
+        let unborn_err = svc
+            .compact_workspace_git_repo_with_options(
+                ws_id,
+                None,
+                &CompactWorkspaceGitRequest {
+                    squash_to_commit_sha: Some(dummy_sha),
+                    expected_old_head_sha: Some(dummy_old),
+                    branch: Some(branch.to_string()),
+                    git_repo_url: Some(bare.to_string_lossy().to_string()),
+                    scoped_git_token: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(unborn_err, TaskFlowError::Conflict(_)),
+            "expected Conflict on unborn HEAD when expected_old_head_sha is set, got: {unborn_err:?}"
+        );
+
+        // 3. Detached HEAD / alternate branch pointing at target_sha must switch to refs/heads/{branch}
+        // and delete the alternate branch without leaving HEAD dangling.
+        fs::write(ws_dir.join("README.md"), b"v1").unwrap();
+        run_git(&ws_dir, &["add", "."]);
+        run_git(&ws_dir, &["commit", "-m", "initial"]);
+        let target_sha = run_git(&ws_dir, &["rev-parse", "HEAD"]);
+        run_git(&ws_dir, &["push", "origin", branch]);
+        run_git(&ws_dir, &["checkout", "-B", "alt-branch", &target_sha]);
+        run_git(&ws_dir, &["checkout", "--detach", &target_sha]);
+
+        let detached_out = svc
+            .compact_workspace_git_repo_with_options(
+                ws_id,
+                None,
+                &CompactWorkspaceGitRequest {
+                    squash_to_commit_sha: Some(target_sha.clone()),
+                    expected_old_head_sha: Some(target_sha.clone()),
+                    branch: Some(branch.to_string()),
+                    git_repo_url: Some(bare.to_string_lossy().to_string()),
+                    scoped_git_token: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            detached_out.synced_commit_sha.as_deref(),
+            Some(target_sha.as_str())
+        );
+        assert_eq!(
+            run_git(&ws_dir, &["symbolic-ref", "-q", "HEAD"]),
+            format!("refs/heads/{branch}")
+        );
+        assert_eq!(run_git(&ws_dir, &["rev-parse", "HEAD"]), target_sha);
+        let all_refs = run_git(&ws_dir, &["for-each-ref", "--format=%(refname)"]);
+        assert!(
+            !all_refs.lines().any(|l| l == "refs/heads/alt-branch"),
+            "alt-branch must be pruned, got refs: {all_refs}"
+        );
+
+        // 4. Non-fast-forward orphan root on origin: sync_workspace_files_live force-fetches via +refspec.
+        let tree_oid = run_git(&ws_dir, &["rev-parse", "HEAD^{tree}"]);
+        let orphan_sha = run_git(
+            &ws_dir,
+            &["commit-tree", &tree_oid, "-m", "orphan sync root"],
+        );
+        run_git(
+            &ws_dir,
+            &[
+                "push",
+                "--force",
+                "origin",
+                &format!("{orphan_sha}:refs/heads/{branch}"),
+            ],
+        );
+        let sync_resp = svc
+            .sync_workspace_files_live(&SyncWorkspaceFilesRequest {
+                workspace_id: ws_id.to_string(),
+                work_dir: None,
+                epoch: 1,
+                instance_token: "tok".to_string(),
+                git_repo_url: bare.to_string_lossy().to_string(),
+                scoped_git_token: None,
+                target_commit_sha: orphan_sha.clone(),
+                target_context_revision: 2,
+                changed_paths: vec![],
+                force_overwrite: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(sync_resp.synced_commit_sha, orphan_sha);
+        assert_eq!(
+            run_git(
+                &ws_dir,
+                &["rev-parse", &format!("refs/remotes/origin/{branch}")]
+            ),
+            orphan_sha
         );
     }
 }

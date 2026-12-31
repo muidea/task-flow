@@ -1268,6 +1268,8 @@ impl BuiltinGitService {
                 "-c",
                 "gc.auto=0",
                 "-c",
+                "gc.packRefs=false",
+                "-c",
                 "pack.threads=1",
                 "-c",
                 "pack.windowMemory=256m",
@@ -1512,63 +1514,83 @@ impl BuiltinGitService {
         let repo_before = repo.clone();
         let keep_ref = format!("refs/heads/{clean_branch}");
         let keep_ref_task = keep_ref.clone();
-        let before = tokio::task::spawn_blocking(move || -> TaskFlowResult<u64> {
-            let before_health = inspect_git_objects_health(&repo_before);
-            let before_bytes = before_health
-                .loose_bytes
-                .saturating_add(before_health.pack_bytes);
-            let out = std::process::Command::new("git")
-                .current_dir(&repo_before)
-                .args([
-                    "-c",
-                    "safe.directory=*",
-                    "for-each-ref",
-                    "--format=%(refname)",
-                ])
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GCM_INTERACTIVE", "never")
-                .env("GIT_ASKPASS", "")
-                .output()
-                .map_err(|e| TaskFlowError::Internal(format!("git for-each-ref failed: {e}")))?;
-            if !out.status.success() {
-                return Err(TaskFlowError::Internal(format!(
-                    "git for-each-ref failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )));
-            }
-            for r in String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != keep_ref_task.as_str())
-            {
-                let del = std::process::Command::new("git")
+        let (before, active_oid) =
+            tokio::task::spawn_blocking(move || -> TaskFlowResult<(u64, Option<String>)> {
+                let before_health = inspect_git_objects_health(&repo_before);
+                let before_bytes = before_health
+                    .loose_bytes
+                    .saturating_add(before_health.pack_bytes);
+                let active_oid = Self::read_ref_oid_including_packed(&repo_before, &keep_ref_task)?;
+                let out = std::process::Command::new("git")
                     .current_dir(&repo_before)
-                    .args(["-c", "safe.directory=*", "update-ref", "-d", r])
+                    .args([
+                        "-c",
+                        "safe.directory=*",
+                        "for-each-ref",
+                        "--format=%(refname)",
+                    ])
                     .env("GIT_TERMINAL_PROMPT", "0")
                     .env("GCM_INTERACTIVE", "never")
                     .env("GIT_ASKPASS", "")
-                    .output();
-                if let Ok(d) = del
-                    && !d.status.success()
-                {
-                    tracing::warn!(
-                        ref_name = %r,
-                        stderr = %String::from_utf8_lossy(&d.stderr).trim(),
-                        "failed deleting non-active bare repo ref during squash compaction"
-                    );
+                    .output()
+                    .map_err(|e| {
+                        TaskFlowError::Internal(format!("git for-each-ref failed: {e}"))
+                    })?;
+                if !out.status.success() {
+                    return Err(TaskFlowError::Internal(format!(
+                        "git for-each-ref failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )));
                 }
-            }
-            let logs_dir = repo_before.join("logs");
-            if logs_dir.exists() {
-                let _ = fs::remove_dir_all(&logs_dir);
-            }
-            let _ = fs::write(repo_before.join("HEAD"), format!("ref: {keep_ref_task}\n"));
-            Ok(before_bytes)
-        })
-        .await
-        .map_err(|e| {
-            TaskFlowError::Internal(format!("prune_non_active_refs task failed: {e}"))
-        })??;
+                for r in String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != keep_ref_task.as_str())
+                {
+                    let del = std::process::Command::new("git")
+                        .current_dir(&repo_before)
+                        .args([
+                            "-c",
+                            "safe.directory=*",
+                            "update-ref",
+                            "--no-deref",
+                            "-d",
+                            r,
+                        ])
+                        .env("GIT_TERMINAL_PROMPT", "0")
+                        .env("GCM_INTERACTIVE", "never")
+                        .env("GIT_ASKPASS", "")
+                        .output();
+                    if let Ok(d) = del
+                        && !d.status.success()
+                    {
+                        tracing::warn!(
+                            ref_name = %r,
+                            stderr = %String::from_utf8_lossy(&d.stderr).trim(),
+                            "failed deleting non-active bare repo ref during squash compaction"
+                        );
+                    }
+                }
+                if let Some(ref oid) = active_oid {
+                    Self::ensure_loose_ref_file(&repo_before, &keep_ref_task, oid)?;
+                }
+                let packed_refs = repo_before.join("packed-refs");
+                if packed_refs.is_file() {
+                    fs::remove_file(&packed_refs).map_err(|e| {
+                        TaskFlowError::Internal(format!("remove stale packed-refs: {e}"))
+                    })?;
+                }
+                let logs_dir = repo_before.join("logs");
+                if logs_dir.exists() {
+                    let _ = fs::remove_dir_all(&logs_dir);
+                }
+                let _ = fs::write(repo_before.join("HEAD"), format!("ref: {keep_ref_task}\n"));
+                Ok((before_bytes, active_oid))
+            })
+            .await
+            .map_err(|e| {
+                TaskFlowError::Internal(format!("prune_non_active_refs task failed: {e}"))
+            })??;
 
         let mut gc_cmd = tokio::process::Command::new("git");
         gc_cmd
@@ -1578,6 +1600,8 @@ impl BuiltinGitService {
                 "safe.directory=*",
                 "-c",
                 "gc.auto=0",
+                "-c",
+                "gc.packRefs=false",
                 "-c",
                 "pack.threads=1",
                 "-c",
@@ -1591,15 +1615,22 @@ impl BuiltinGitService {
         match run_repack_process_tree(gc_cmd, BUILTIN_GIT_AUTO_REPACK_TIMEOUT, None).await {
             Ok(RepackExecOutcome::Completed) => {
                 let repo_after = repo;
-                let after_health =
-                    tokio::task::spawn_blocking(move || inspect_git_objects_health(&repo_after))
-                        .await
-                        .map_err(|e| {
-                            TaskFlowError::Internal(format!("inspect git objects failed: {e}"))
-                        })?;
-                let after = after_health
-                    .loose_bytes
-                    .saturating_add(after_health.pack_bytes);
+                let after = tokio::task::spawn_blocking(move || -> TaskFlowResult<u64> {
+                    if let Some(ref oid) = active_oid {
+                        let ref_path = repo_after.join(&keep_ref);
+                        if !ref_path.is_file() {
+                            Self::ensure_loose_ref_file(&repo_after, &keep_ref, oid)?;
+                        }
+                    }
+                    let after_health = inspect_git_objects_health(&repo_after);
+                    Ok(after_health
+                        .loose_bytes
+                        .saturating_add(after_health.pack_bytes))
+                })
+                .await
+                .map_err(|e| {
+                    TaskFlowError::Internal(format!("inspect git objects failed: {e}"))
+                })??;
                 Ok((before, after))
             }
             Ok(RepackExecOutcome::GitNotFound) => Err(TaskFlowError::Internal(
@@ -1701,23 +1732,23 @@ impl BuiltinGitService {
         let clean_for_task = clean_ws.clone();
         let removed = tokio::task::spawn_blocking(move || {
             let _guard = _guard;
-            let epoch_dir = repo
-                .join("refs")
-                .join("heads")
-                .join("ws")
-                .join(&clean_for_task);
-            if !epoch_dir.exists() {
+            if !repo.join("refs").exists() && !repo.join("packed-refs").is_file() {
                 return Ok(0);
             }
+            let prefix = format!("refs/heads/ws/{clean_for_task}/");
             let mut removed = 0usize;
-            if let Ok(entries) = fs::read_dir(&epoch_dir) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if let Some(num_str) = name.strip_prefix("epoch-")
-                        && let Ok(ep) = num_str.parse::<i64>()
-                        && ep + keep < current_epoch
-                        && fs::remove_file(entry.path()).is_ok()
-                    {
+            for refname in Self::collect_all_refs_including_packed(&repo)?.into_keys() {
+                let Some(name) = refname.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if let Some(num_str) = name.strip_prefix("epoch-")
+                    && let Ok(ep) = num_str.parse::<i64>()
+                    && ep + keep < current_epoch
+                {
+                    let ref_path = repo.join(&refname);
+                    let deleted = ref_path.is_file() && fs::remove_file(&ref_path).is_ok();
+                    let removed_packed = Self::remove_ref_from_packed_refs(&repo, &refname)?;
+                    if deleted || removed_packed {
                         removed += 1;
                     }
                 }
@@ -1780,7 +1811,7 @@ impl BuiltinGitService {
         };
         let res = tokio::task::spawn_blocking(move || {
             let _guard = _guard;
-            let refs = Self::collect_refs(&repo).map_err(|e| e.to_string())?;
+            let refs = Self::collect_all_refs_including_packed(&repo).map_err(|e| e.to_string())?;
             let (head_symref, head_oid) = Self::select_advertised_head(&repo, &refs);
             Ok::<_, String>((refs, head_symref, head_oid))
         })
@@ -3173,15 +3204,8 @@ impl BuiltinGitService {
         clean_branch: &str,
         parent_commit_oid: Option<&str>,
     ) -> TaskFlowResult<ControlCommitBase> {
-        let ref_path = repo.join("refs").join("heads").join(clean_branch);
-        let cur_head = if ref_path.exists() {
-            fs::read_to_string(&ref_path)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        } else {
-            None
-        };
+        let refname = format!("refs/heads/{clean_branch}");
+        let cur_head = Self::read_ref_oid_including_packed(repo, &refname)?;
         let mut files = BTreeMap::new();
         let mut modes = BTreeMap::new();
 
@@ -3265,15 +3289,12 @@ impl BuiltinGitService {
         let refname = format!("refs/heads/{clean_branch}");
         let ref_path = repo.join(&refname);
         if let Some(expected_parent) = parent_commit_oid.map(str::trim).filter(|s| !s.is_empty())
-            && ref_path.exists()
-            && let Ok(raw_head) = fs::read_to_string(&ref_path)
+            && let Some(cur_head) = Self::read_ref_oid_including_packed(repo, &refname)?
+            && !cur_head.eq_ignore_ascii_case(expected_parent)
         {
-            let cur_head = raw_head.trim();
-            if !cur_head.is_empty() && cur_head != expected_parent {
-                return Err(TaskFlowError::Conflict(format!(
-                    "concurrent branch advance on '{clean_branch}' (expected parent {expected_parent}, current ref {cur_head})"
-                )));
-            }
+            return Err(TaskFlowError::Conflict(format!(
+                "concurrent branch advance on '{clean_branch}' (expected parent {expected_parent}, current ref {cur_head})"
+            )));
         }
         // Keep `.gitignore` consistent with `GitWorkspaceService::ensure_workspace_layout`.
         let existing_gitignore_bytes = match files.get(".gitignore") {
@@ -3553,13 +3574,13 @@ impl BuiltinGitService {
         let previous_oid = previous_oid.map(str::to_string);
         tokio::task::spawn_blocking(move || {
             let _guard = _guard;
-            let ref_path = repo.join("refs").join("heads").join(&clean_branch);
+            let refname = format!("refs/heads/{clean_branch}");
+            let ref_path = repo.join(&refname);
             if let Some(exp_cur) = expected_current_oid.as_deref() {
-                if !ref_path.exists() {
+                let Some(cur) = Self::read_ref_oid_including_packed(&repo, &refname)? else {
                     return Ok(());
-                }
-                let cur = fs::read_to_string(&ref_path).unwrap_or_default();
-                if cur.trim() != exp_cur.trim() {
+                };
+                if !cur.eq_ignore_ascii_case(exp_cur.trim()) {
                     return Ok(());
                 }
             }
@@ -3568,19 +3589,13 @@ impl BuiltinGitService {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if let Some(parent_dir) = ref_path.parent() {
-                    fs::create_dir_all(parent_dir)
+                Self::ensure_loose_ref_file(&repo, &refname, prev)?;
+            } else {
+                if ref_path.exists() {
+                    fs::remove_file(&ref_path)
                         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
                 }
-                let tmp_ref = ref_path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
-                if let Err(e) = fs::write(&tmp_ref, format!("{prev}\n")) {
-                    let _ = fs::remove_file(&tmp_ref);
-                    return Err(TaskFlowError::Internal(e.to_string()));
-                }
-                atomic_rename_with_retry(&tmp_ref, &ref_path)
-                    .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-            } else if ref_path.exists() {
-                fs::remove_file(&ref_path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+                Self::remove_ref_from_packed_refs(&repo, &refname)?;
             }
             Ok(())
         })
@@ -3749,14 +3764,7 @@ impl BuiltinGitService {
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             let refname = format!("refs/heads/{clean_branch}");
-            let ref_path = repo.join(&refname);
-            let raw_head = if ref_path.is_file() {
-                fs::read_to_string(&ref_path).ok()
-            } else {
-                Self::collect_all_refs_including_packed(&repo)?
-                    .get(&refname)
-                    .cloned()
-            };
+            let raw_head = Self::read_ref_oid_including_packed(&repo, &refname)?;
             let Some(cur_head) = raw_head
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty())
@@ -4139,16 +4147,10 @@ impl BuiltinGitService {
         }
 
         let ref_path = repo.join(&cmd.refname);
-        let current = if ref_path.exists() {
-            fs::read_to_string(&ref_path)
-                .map_err(|e| TaskFlowError::Internal(e.to_string()))?
-                .trim()
-                .to_string()
-        } else {
-            ZERO_OID.to_string()
-        };
+        let current = Self::read_ref_oid_including_packed(repo, &cmd.refname)?
+            .unwrap_or_else(|| ZERO_OID.to_string());
 
-        if cmd.old_oid != current {
+        if !cmd.old_oid.eq_ignore_ascii_case(&current) {
             return Err(TaskFlowError::Conflict(format!(
                 "stale old_oid for {} (expected {current}, got {})",
                 cmd.refname, cmd.old_oid
@@ -4159,6 +4161,7 @@ impl BuiltinGitService {
             if ref_path.exists() {
                 fs::remove_file(&ref_path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
             }
+            Self::remove_ref_from_packed_refs(repo, &cmd.refname)?;
             return Ok(());
         }
 
@@ -4169,19 +4172,13 @@ impl BuiltinGitService {
             )));
         }
 
-        if let Some(parent) = ref_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        }
-        let tmp_path = ref_path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
-        if let Err(e) = fs::write(&tmp_path, format!("{}\n", cmd.new_oid)) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(TaskFlowError::Internal(e.to_string()));
-        }
-        atomic_rename_with_retry(&tmp_path, &ref_path)
-            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        Self::ensure_loose_ref_file(repo, &cmd.refname, &cmd.new_oid)?;
         if cmd.refname.starts_with("refs/heads/") {
             let head_dangling = match Self::resolve_head_ref(repo).ok().flatten() {
-                Some(target) => !repo.join(target).exists(),
+                Some(target) => Self::read_ref_oid_including_packed(repo, &target)
+                    .ok()
+                    .flatten()
+                    .is_none(),
                 None => true,
             };
             if head_dangling {
@@ -6634,6 +6631,120 @@ impl BuiltinGitService {
             refs.insert(name, oid);
         }
         Ok(refs)
+    }
+
+    fn read_ref_oid_including_packed(repo: &Path, refname: &str) -> TaskFlowResult<Option<String>> {
+        if !refname.starts_with("refs/")
+            || refname.contains("..")
+            || refname.contains('\\')
+            || refname.contains('\0')
+        {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "invalid refname '{refname}'"
+            )));
+        }
+        let loose_path = repo.join(refname);
+        if loose_path.is_file() {
+            let content = fs::read_to_string(&loose_path)
+                .map_err(|e| TaskFlowError::Internal(format!("read ref {refname}: {e}")))?;
+            let oid = content.trim();
+            if oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(Some(oid.to_ascii_lowercase()));
+            }
+            return Ok(None);
+        }
+        Ok(Self::collect_all_refs_including_packed(repo)?
+            .get(refname)
+            .cloned())
+    }
+
+    fn ensure_loose_ref_file(repo: &Path, refname: &str, oid: &str) -> TaskFlowResult<()> {
+        if !refname.starts_with("refs/")
+            || refname.contains("..")
+            || refname.contains('\\')
+            || refname.contains('\0')
+        {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "invalid refname '{refname}'"
+            )));
+        }
+        let ref_path = repo.join(refname);
+        if let Some(parent_dir) = ref_path.parent() {
+            fs::create_dir_all(parent_dir).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        }
+        let tmp_ref = ref_path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
+        if let Err(e) = fs::write(&tmp_ref, format!("{}\n", oid.trim())) {
+            let _ = fs::remove_file(&tmp_ref);
+            return Err(TaskFlowError::Internal(e.to_string()));
+        }
+        atomic_rename_with_retry(&tmp_ref, &ref_path)
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        Ok(())
+    }
+
+    fn remove_ref_from_packed_refs(repo: &Path, refname: &str) -> TaskFlowResult<bool> {
+        let packed_path = repo.join("packed-refs");
+        if !packed_path.is_file() {
+            return Ok(false);
+        }
+        let text = fs::read_to_string(&packed_path)
+            .map_err(|e| TaskFlowError::Internal(format!("read packed-refs: {e}")))?;
+        let mut kept = Vec::new();
+        let mut removed_any = false;
+        let mut drop_peeled = false;
+        let mut has_entry = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') || trimmed.is_empty() {
+                drop_peeled = false;
+                kept.push(line);
+                continue;
+            }
+            if trimmed.starts_with('^') {
+                if drop_peeled {
+                    continue;
+                }
+                kept.push(line);
+                continue;
+            }
+            if let Some((_oid, entry_ref)) = trimmed.split_once(' ')
+                && entry_ref.trim() == refname
+            {
+                removed_any = true;
+                drop_peeled = true;
+                continue;
+            }
+            drop_peeled = false;
+            has_entry = true;
+            kept.push(line);
+        }
+        if !removed_any {
+            return Ok(false);
+        }
+        if !has_entry {
+            match fs::remove_file(&packed_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(TaskFlowError::Internal(format!(
+                        "remove empty packed-refs: {e}"
+                    )));
+                }
+            }
+            return Ok(true);
+        }
+        let mut body = kept.join("\n");
+        body.push('\n');
+        let tmp = packed_path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
+        if let Err(e) = fs::write(&tmp, body) {
+            let _ = fs::remove_file(&tmp);
+            return Err(TaskFlowError::Internal(format!(
+                "write temp packed-refs: {e}"
+            )));
+        }
+        atomic_rename_with_retry(&tmp, &packed_path)
+            .map_err(|e| TaskFlowError::Internal(format!("replace packed-refs: {e}")))?;
+        Ok(true)
     }
 
     fn build_packfile_from_objects(objs: &[(GitObjKind, Vec<u8>)]) -> TaskFlowResult<Vec<u8>> {
@@ -10893,5 +11004,313 @@ mod tests {
             after < before,
             "expected prune+gc after squash to reclaim history blob: before={before} after={after}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn squash_prune_and_compact_keep_refs_advertisable_for_real_git_fetch_and_push() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = Arc::new(
+            BuiltinGitService::new(BuiltinGitConfig {
+                repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+                keep_recent_epochs: 2,
+                default_token_ttl_secs: 600,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let ws_id = "WS-SQUASH-HTTP";
+        let branch = format!("ws/{ws_id}/epoch-1");
+        let old_branch = format!("ws/{ws_id}/epoch-0");
+        svc.ensure_repo(ws_id).await.unwrap();
+        let policy = WorkspaceRetentionPolicy::default();
+
+        let big_bytes: Vec<u8> = (0..512 * 1024)
+            .map(|i| ((i * 29 + 7) % 251) as u8)
+            .collect();
+        let (c1, _) = svc
+            .mutate_workspace_files_extended(
+                ws_id,
+                &branch,
+                None,
+                1,
+                1,
+                "goal",
+                &policy,
+                &[
+                    WorkspaceFileOp::UpsertBytes {
+                        path: "artifacts/big.bin".into(),
+                        content: big_bytes,
+                    },
+                    WorkspaceFileOp::Upsert {
+                        path: "README.md".into(),
+                        content: "keep".to_string(),
+                        base_sha256: None,
+                    },
+                ],
+                "add big",
+            )
+            .await
+            .unwrap();
+        let (c2, _) = svc
+            .mutate_workspace_files_extended(
+                ws_id,
+                &branch,
+                Some(&c1.commit_sha),
+                1,
+                2,
+                "goal",
+                &policy,
+                &[WorkspaceFileOp::Delete {
+                    path: "artifacts/big.bin".into(),
+                    recursive: false,
+                }],
+                "rm big",
+            )
+            .await
+            .unwrap();
+
+        let repo_path = svc.repo_path(ws_id).unwrap();
+        let old_ref = repo_path.join("refs/heads").join(&old_branch);
+        fs::create_dir_all(old_ref.parent().unwrap()).unwrap();
+        fs::write(&old_ref, format!("{}\n", c1.commit_sha)).unwrap();
+
+        let sq = svc
+            .squash_branch_history_to_root_snapshot(
+                ws_id,
+                &branch,
+                &c2.commit_sha,
+                1,
+                3,
+                "goal",
+                &policy,
+                "squash root",
+            )
+            .await
+            .unwrap();
+        let _ = svc
+            .prune_non_active_refs_and_compact_repo(ws_id, &branch)
+            .await
+            .unwrap();
+        let _ = svc.compact_repo_now(ws_id).await.unwrap();
+
+        let active_loose = repo_path.join("refs/heads").join(&branch);
+        assert!(
+            active_loose.is_file(),
+            "gc.packRefs=false must keep active branch loose ref intact"
+        );
+        assert_eq!(
+            fs::read_to_string(&active_loose).unwrap().trim(),
+            sq.commit_sha
+        );
+        assert!(
+            !repo_path.join("packed-refs").exists(),
+            "stale packed-refs must be removed during prune_non_active_refs_and_compact_repo"
+        );
+
+        let app = Router::new()
+            .route("/git/{ws_repo}/info/refs", get(info_refs_ep))
+            .route("/git/{ws_repo}/git-upload-pack", post(upload_pack_ep))
+            .route("/git/{ws_repo}/git-receive-pack", post(receive_pack_ep))
+            .with_state(Arc::clone(&svc));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tok = svc.issue_scoped_token(ws_id, "node-1", 1, Some(300)).await;
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {tok}")).unwrap(),
+        );
+        let adv_resp = svc
+            .handle_info_refs(ws_id, Some("git-upload-pack"), &hdrs)
+            .await;
+        let adv_bytes = axum::body::to_bytes(adv_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let adv_text = String::from_utf8_lossy(&adv_bytes);
+        assert!(
+            adv_text.contains(&sq.commit_sha) && adv_text.contains(&format!("refs/heads/{branch}")),
+            "info/refs must advertise active squashed branch, got: {adv_text}"
+        );
+        assert!(
+            !adv_text.contains("capabilities^{}"),
+            "info/refs must not advertise an empty repo: {adv_text}"
+        );
+
+        let git_no_proxy = || {
+            let mut c = tokio::process::Command::new("git");
+            c.stdin(std::process::Stdio::null())
+                .env_remove("http_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("https_proxy")
+                .env_remove("HTTPS_PROXY")
+                .env("NO_PROXY", "*")
+                .env("no_proxy", "*")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GCM_INTERACTIVE", "never")
+                .env("GIT_ASKPASS", "");
+            c
+        };
+        let url = format!("http://{addr}/git/{ws_id}.git");
+        let auth_hdr = format!("http.extraHeader=Authorization: Bearer {tok}");
+        let clone_dir = tmp.path().join("cloned-after-squash");
+        let clone_out = git_no_proxy()
+            .args([
+                "-c",
+                &auth_hdr,
+                "clone",
+                "--branch",
+                &branch,
+                &url,
+                clone_dir.to_str().unwrap(),
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            clone_out.status.success(),
+            "clone after squash+prune failed: {}",
+            String::from_utf8_lossy(&clone_out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(clone_dir.join("README.md")).unwrap(),
+            "keep"
+        );
+
+        fs::write(clone_dir.join("after-squash.txt"), "pushed-ok").unwrap();
+        let add_out = git_no_proxy()
+            .current_dir(&clone_dir)
+            .args(["add", "after-squash.txt"])
+            .output()
+            .await
+            .unwrap();
+        assert!(add_out.status.success());
+        let commit_out = git_no_proxy()
+            .current_dir(&clone_dir)
+            .args([
+                "-c",
+                "user.email=t@l",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-m",
+                "post squash push",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(commit_out.status.success());
+        let pushed_sha = String::from_utf8_lossy(
+            &git_no_proxy()
+                .current_dir(&clone_dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .await
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        let push_out = git_no_proxy()
+            .current_dir(&clone_dir)
+            .args(["-c", &auth_hdr, "push", "origin", &branch])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            push_out.status.success(),
+            "push after squash+prune failed: {}",
+            String::from_utf8_lossy(&push_out.stderr)
+        );
+        assert_eq!(
+            svc.read_file_at_commit(ws_id, &pushed_sha, "after-squash.txt")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(&b"pushed-ok"[..])
+        );
+
+        // Packed-refs fallback: simulate external `git pack-refs --all --prune`.
+        let pack_out = Command::new("git")
+            .current_dir(&repo_path)
+            .args(["pack-refs", "--all", "--prune"])
+            .output()
+            .unwrap();
+        assert!(pack_out.status.success());
+        assert!(!active_loose.is_file());
+        assert!(repo_path.join("packed-refs").is_file());
+
+        let adv_packed = svc
+            .handle_info_refs(ws_id, Some("git-upload-pack"), &hdrs)
+            .await;
+        let adv_packed_bytes = axum::body::to_bytes(adv_packed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let adv_packed_text = String::from_utf8_lossy(&adv_packed_bytes);
+        assert!(
+            adv_packed_text.contains(&pushed_sha)
+                && adv_packed_text.contains(&format!("refs/heads/{branch}")),
+            "info/refs must still advertise packed ref, got: {adv_packed_text}"
+        );
+
+        // Control commit with strict CAS must succeed against packed-refs.
+        let (c3, _) = svc
+            .mutate_workspace_files_extended(
+                ws_id,
+                &branch,
+                Some(&pushed_sha),
+                1,
+                4,
+                "goal",
+                &policy,
+                &[WorkspaceFileOp::Upsert {
+                    path: "from-packed.txt".into(),
+                    content: "ok".into(),
+                    base_sha256: None,
+                }],
+                "advance over packed ref",
+            )
+            .await
+            .unwrap();
+        assert_eq!(c3.parent_commit_sha.as_deref(), Some(pushed_sha.as_str()));
+
+        // Pack again, then test rollback delete and prune_old_epochs against packed-refs.
+        let old_ep_name = format!("refs/heads/ws/{ws_id}/epoch-0");
+        fs::create_dir_all(repo_path.join(&old_ep_name).parent().unwrap()).unwrap();
+        fs::write(repo_path.join(&old_ep_name), format!("{}\n", c3.commit_sha)).unwrap();
+        let pack_out2 = Command::new("git")
+            .current_dir(&repo_path)
+            .args(["pack-refs", "--all", "--prune"])
+            .output()
+            .unwrap();
+        assert!(pack_out2.status.success());
+        assert_eq!(svc.prune_old_epochs(ws_id, 3).await.unwrap(), 1);
+        assert!(
+            BuiltinGitService::read_ref_oid_including_packed(&repo_path, &old_ep_name)
+                .unwrap()
+                .is_none()
+        );
+
+        // Ref delete command via apply_ref_command must remove packed-only ref.
+        let active_refname = format!("refs/heads/{branch}");
+        BuiltinGitService::apply_ref_command(
+            &repo_path,
+            &RefUpdateCommand {
+                old_oid: c3.commit_sha.clone(),
+                new_oid: ZERO_OID.to_string(),
+                refname: active_refname.clone(),
+            },
+        )
+        .unwrap();
+        assert!(
+            BuiltinGitService::read_ref_oid_including_packed(&repo_path, &active_refname)
+                .unwrap()
+                .is_none()
+        );
+
+        server.abort();
     }
 }
