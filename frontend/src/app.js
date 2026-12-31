@@ -51487,6 +51487,25 @@ const SI_FINDING_STATUS_LABELS = {
   RESOLVED: '已收敛',
 };
 
+function getSiFindingStatusBadgeCls(status) {
+  if (status === 'DRAFT_CREATED') {
+    return 'border-emerald-200 bg-emerald-50 text-emerald-700 font-semibold';
+  }
+  if (status === 'ACKNOWLEDGED') {
+    return 'border-sky-200 bg-sky-50 text-sky-700 font-medium';
+  }
+  if (status === 'SNOOZED') {
+    return 'border-amber-200 bg-amber-50 text-amber-700';
+  }
+  if (status === 'RESOLVED') {
+    return 'border-teal-200 bg-teal-50 text-teal-700';
+  }
+  if (status === 'WONT_FIX') {
+    return 'border-slate-200 bg-slate-100 text-slate-500';
+  }
+  return 'border-slate-200 bg-slate-50 text-slate-600';
+}
+
 const SI_CLASS_LABELS = {
   PLATFORM_CODE_IMPROVEMENT: '平台代码改进',
   CONFIG_OR_OPS: '配置或运维调优',
@@ -52185,6 +52204,7 @@ function resetSelfInspectionModalState() {
   state.selfInspection.classFilter = 'all';
   state.selfInspection.pendingLatestRunId = null;
   state.selfInspection.stepsExpanded = false;
+  state.selfInspection.actionInFlightKinds?.clear?.();
   if (!state.selfInspectionSummary?.is_running) {
     stopSiLiveTimers();
   } else if (state.activeTab !== 'overview') {
@@ -52324,39 +52344,96 @@ async function openSelfInspectionModal() {
   await refreshSelfInspectionModalData();
 }
 
-async function refreshSelfInspectionModalData(opts = {}) {
-  const reqSeq = (state.selfInspection.loadSeq = (state.selfInspection.loadSeq || 0) + 1);
-  state.selfInspection.loading = true;
-  state.selfInspection.error = null;
+function patchSiFindingInSelectedRun(fp, updater) {
+  const list = state.selfInspection?.selectedRun?.findings;
+  if (!fp || !Array.isArray(list) || typeof updater !== 'function') return false;
+  const target = list.find(f => f && f.finding_fingerprint === fp);
+  if (!target) return false;
+  updater(target);
+  return true;
+}
+
+function renderSelfInspectionModalPreservingScroll() {
+  const bodyEl = document.getElementById('si-modal-body');
+  const prevScroll =
+    bodyEl && !state.selfInspection?.loading && Number.isFinite(Number(bodyEl.scrollTop))
+      ? Number(bodyEl.scrollTop)
+      : null;
   renderSelfInspectionModal();
+  if (prevScroll !== null) {
+    const nextBodyEl = document.getElementById('si-modal-body');
+    if (nextBodyEl && !state.selfInspection?.loading) {
+      nextBodyEl.scrollTop = prevScroll;
+    }
+  }
+}
+
+async function refreshSelfInspectionModalData(opts = {}) {
+  const silent = Boolean(opts?.silent);
+  const preserveScroll = Boolean(opts?.preserveScroll);
+  const findingMutationOnly = Boolean(opts?.findingMutationOnly);
+  const rerenderModal = () =>
+    preserveScroll ? renderSelfInspectionModalPreservingScroll() : renderSelfInspectionModal();
+  const reqSeq = (state.selfInspection.loadSeq = (state.selfInspection.loadSeq || 0) + 1);
+  if (!silent) {
+    state.selfInspection.loading = true;
+    state.selfInspection.error = null;
+    renderSelfInspectionModal();
+  }
   try {
     const reqSiSeq = nextSiSummarySeq();
-    const [summary, runsResp, settings] = await Promise.all([
-      api.getSelfInspectionSummary(),
-      api.listSelfInspectionRuns({ limit: 30, offset: 0 }),
-      api.getSelfInspectionSettings(),
-    ]);
-    const prevRunning = Boolean(
-      state.selfInspection.wasRunning || state.selfInspectionSummary?.is_running
-    );
-    if (acceptSiSummaryResponse(reqSiSeq, summary)) {
-      syncSelfInspectionLivePollingFromSummary(summary, prevRunning);
+    const preferRunId = opts?.preferRunId || null;
+    const fastRunId = findingMutationOnly
+      ? preferRunId || state.selfInspection.selectedRun?.run_id || null
+      : null;
+    let summary = null;
+    let nextRun = null;
+    if (findingMutationOnly && fastRunId) {
+      [summary, nextRun] = await Promise.all([
+        api.getSelfInspectionSummary(),
+        api.getSelfInspectionRun(fastRunId),
+      ]);
+      const prevRunning = Boolean(
+        state.selfInspection.wasRunning || state.selfInspectionSummary?.is_running
+      );
+      if (acceptSiSummaryResponse(reqSiSeq, summary)) {
+        syncSelfInspectionLivePollingFromSummary(summary, prevRunning);
+      }
+      if (reqSeq !== state.selfInspection.loadSeq || !state.selfInspection.open) return;
+      if (nextRun && nextRun.run_id && Array.isArray(nextRun.findings)) {
+        state.selfInspection.selectedRun = nextRun;
+      }
+      state.selfInspection.pendingLatestRunId = null;
+    } else {
+      const [sumResp, runsResp, settings] = await Promise.all([
+        api.getSelfInspectionSummary(),
+        api.listSelfInspectionRuns({ limit: 30, offset: 0 }),
+        api.getSelfInspectionSettings(),
+      ]);
+      summary = sumResp;
+      const prevRunning = Boolean(
+        state.selfInspection.wasRunning || state.selfInspectionSummary?.is_running
+      );
+      if (acceptSiSummaryResponse(reqSiSeq, summary)) {
+        syncSelfInspectionLivePollingFromSummary(summary, prevRunning);
+      }
+      if (reqSeq !== state.selfInspection.loadSeq || !state.selfInspection.open) return;
+      state.selfInspection.runs = Array.isArray(runsResp?.runs) ? runsResp.runs : [];
+      state.selfInspection.settings = settings;
+      const targetRunId =
+        preferRunId ||
+        (opts?.selectLatest ? state.selfInspection.runs[0]?.run_id : null) ||
+        state.selfInspection.selectedRun?.run_id ||
+        state.selfInspection.runs[0]?.run_id ||
+        null;
+      nextRun = targetRunId ? await api.getSelfInspectionRun(targetRunId) : null;
+      if (reqSeq !== state.selfInspection.loadSeq || !state.selfInspection.open) return;
+      if (nextRun && nextRun.run_id && Array.isArray(nextRun.findings)) {
+        state.selfInspection.selectedRun = nextRun;
+      }
+      state.selfInspection.pendingLatestRunId = null;
     }
     const effectiveSummary = state.selfInspectionSummary;
-    if (reqSeq !== state.selfInspection.loadSeq || !state.selfInspection.open) return;
-    state.selfInspection.runs = Array.isArray(runsResp?.runs) ? runsResp.runs : [];
-    state.selfInspection.settings = settings;
-    const preferRunId = opts?.preferRunId || null;
-    const targetRunId =
-      preferRunId ||
-      (opts?.selectLatest ? state.selfInspection.runs[0]?.run_id : null) ||
-      state.selfInspection.selectedRun?.run_id ||
-      state.selfInspection.runs[0]?.run_id ||
-      null;
-    const nextRun = targetRunId ? await api.getSelfInspectionRun(targetRunId) : null;
-    if (reqSeq !== state.selfInspection.loadSeq || !state.selfInspection.open) return;
-    state.selfInspection.selectedRun = nextRun;
-    state.selfInspection.pendingLatestRunId = null;
     if (
       effectiveSummary?.is_running &&
       nextRun?.run_id &&
@@ -52373,9 +52450,15 @@ async function refreshSelfInspectionModalData(opts = {}) {
   } finally {
     if (reqSeq === state.selfInspection.loadSeq && state.selfInspection.open) {
       state.selfInspection.loading = false;
-      renderSelfInspectionModal();
+      rerenderModal();
     }
-    if (state.activeTab === 'overview') renderOverview();
+    if (state.activeTab === 'overview') {
+      if (silent && typeof patchSiOverviewCardInPlace === 'function') {
+        patchSiOverviewCardInPlace();
+      } else if (typeof renderOverview === 'function') {
+        renderOverview();
+      }
+    }
   }
 }
 
@@ -52570,6 +52653,15 @@ function renderSiFindingsTabHtml() {
                 ? 'bg-amber-50 text-amber-800 border-amber-200'
                 : 'bg-slate-100 text-slate-700 border-slate-200';
           const busy = si.actionInFlight.has(f.finding_fingerprint);
+          const inFlightKind = si.actionInFlightKinds?.get?.(f.finding_fingerprint) || '';
+          const statusBadgeCls =
+            typeof getSiFindingStatusBadgeCls === 'function'
+              ? getSiFindingStatusBadgeCls(f.status)
+              : 'border-slate-200 bg-slate-50 text-slate-600';
+          const draftActionBtnHtml =
+            f.status === 'DRAFT_CREATED' && f.linked_draft_id
+              ? `<button type="button" data-si-action="open-draft" data-si-draft-id="${esc(f.linked_draft_id)}" title="打开关联草案 ${esc(f.linked_draft_id)}" class="px-2 py-1 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold text-[11px]">查看草案 (${esc(f.linked_draft_id)})</button>`
+              : `<button type="button" data-si-action="create-draft" data-si-fp="${esc(f.finding_fingerprint)}" title="${esc(f.classification === 'PLATFORM_CODE_IMPROVEMENT' || (!f.classification && f.dimension === 'PLATFORM_CODE') ? '投递至平台研发目标工作区' : '投递至受影响主责工作区')}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium text-[11px] disabled:opacity-50">${busy && inFlightKind === 'create-draft' ? '转换中...' : '转开发草案'}</button>`;
           const wsBadges = (f.affected_workspace_ids || [])
             .map(w => `<span class="badge-mono px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 text-[10px] text-slate-600">${esc(w)}</span>`)
             .join('');
@@ -52619,7 +52711,7 @@ function renderSiFindingsTabHtml() {
                     <span class="px-1.5 py-0.5 rounded border text-[10px] font-bold ${sevCls}">${esc(f.severity)}</span>
                     <span class="px-1.5 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10px] font-semibold">${esc(SI_DIM_LABELS[f.dimension] || f.dimension)}</span>
                     ${classBadgeHtml}
-                    <span class="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 text-slate-600 text-[10px]">${esc(SI_FINDING_STATUS_LABELS[f.status] || f.status)}</span>
+                    <span class="px-1.5 py-0.5 rounded border text-[10px] ${esc(statusBadgeCls)}">${esc(SI_FINDING_STATUS_LABELS[f.status] || f.status)}</span>
                     <span class="badge-mono text-[10px] text-slate-400">${esc(f.code)}</span>
                   </div>
                   <div class="font-bold text-slate-900">${esc(f.title)}</div>
@@ -52633,8 +52725,8 @@ function renderSiFindingsTabHtml() {
               <div class="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-100">
                 ${navBtnHtml}
                 ${cleanTmpBtnHtml}
-                <button type="button" data-si-action="create-draft" data-si-fp="${esc(f.finding_fingerprint)}" title="${esc(f.classification === 'PLATFORM_CODE_IMPROVEMENT' || (!f.classification && f.dimension === 'PLATFORM_CODE') ? '投递至平台研发目标工作区' : '投递至受影响主责工作区')}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium text-[11px] disabled:opacity-50">转开发草案</button>
-                <button type="button" data-si-action="create-todo" data-si-fp="${esc(f.finding_fingerprint)}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-teal-200 bg-teal-50 hover:bg-teal-100 text-teal-700 font-medium text-[11px] disabled:opacity-50">转待办</button>
+                ${draftActionBtnHtml}
+                <button type="button" data-si-action="create-todo" data-si-fp="${esc(f.finding_fingerprint)}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-teal-200 bg-teal-50 hover:bg-teal-100 text-teal-700 font-medium text-[11px] disabled:opacity-50">${busy && inFlightKind === 'create-todo' ? '转待办中...' : '转待办'}</button>
                 ${
                   isClosed
                     ? `<button type="button" data-si-action="patch-finding" data-si-patch="REOPEN" data-si-fp="${esc(f.finding_fingerprint)}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-[11px] disabled:opacity-50">重新打开</button>`
@@ -53023,7 +53115,7 @@ document.addEventListener('click', async e => {
     closeModal('self-inspection-modal');
     switchTab('drafts');
     if (draftId && typeof draftsMod?.openDraftDetail === 'function') {
-      await draftsMod.openDraftDetail(draftId);
+      await draftsMod.openDraftDetail(draftId, { syncInbox: true });
     }
     return;
   }
@@ -53150,17 +53242,26 @@ document.addEventListener('click', async e => {
       return;
     }
     state.selfInspection.actionInFlight.add(fp);
-    renderSelfInspectionModal();
+    if (!state.selfInspection.actionInFlightKinds) {
+      state.selfInspection.actionInFlightKinds = new Map();
+    }
+    state.selfInspection.actionInFlightKinds.set(fp, 'quick-clean-tmp');
+    renderSelfInspectionModalPreservingScroll();
     try {
       const resp = await api.cleanWorkspaceTmp(wsId);
       toast(`已清理 ${wsId} 临时目录，释放 ${esc(String(resp?.freed_bytes ?? resp?.reclaimed_bytes ?? 0))} B`);
-      await refreshSelfInspectionModalData();
+      await refreshSelfInspectionModalData({
+        silent: true,
+        preserveScroll: true,
+        findingMutationOnly: true,
+      });
     } catch (err) {
       state.selfInspection.error = err?.message || '清理临时目录失败';
       toast(`清理临时目录失败: ${state.selfInspection.error}`, true);
     } finally {
       state.selfInspection.actionInFlight.delete(fp);
-      renderSelfInspectionModal();
+      state.selfInspection.actionInFlightKinds?.delete?.(fp);
+      if (state.selfInspection.open) renderSelfInspectionModalPreservingScroll();
     }
     return;
   }
@@ -53194,7 +53295,11 @@ document.addEventListener('click', async e => {
   const fp = btn.getAttribute('data-si-fp');
   if (!fp || state.selfInspection.actionInFlight.has(fp)) return;
   state.selfInspection.actionInFlight.add(fp);
-  renderSelfInspectionModal();
+  if (!state.selfInspection.actionInFlightKinds) {
+    state.selfInspection.actionInFlightKinds = new Map();
+  }
+  state.selfInspection.actionInFlightKinds.set(fp, action);
+  renderSelfInspectionModalPreservingScroll();
   try {
     if (action === 'patch-finding') {
       const patchAction = btn.getAttribute('data-si-patch');
@@ -53216,26 +53321,99 @@ document.addEventListener('click', async e => {
         const trimmed = entered.trim();
         if (trimmed) note = trimmed;
       }
-      await api.patchSelfInspectionFinding(fp, {
+      const patched = await api.patchSelfInspectionFinding(fp, {
         action: patchAction,
         snooze_days: snoozeDays,
         note,
       });
+      patchSiFindingInSelectedRun(fp, f => {
+        if (patched?.status) f.status = patched.status;
+        if (patched && Object.prototype.hasOwnProperty.call(patched, 'snoozed_until')) {
+          f.snoozed_until = patched.snoozed_until;
+        }
+        if (patched && Object.prototype.hasOwnProperty.call(patched, 'note')) {
+          f.note = patched.note;
+        }
+      });
+      state.selfInspection.error = null;
+      state.selfInspection.actionInFlight.delete(fp);
+      state.selfInspection.actionInFlightKinds?.delete?.(fp);
+      renderSelfInspectionModalPreservingScroll();
       toast('已更新自检发现状态');
+      await Promise.all([
+        refreshSelfInspectionModalData({
+          silent: true,
+          preserveScroll: true,
+          findingMutationOnly: true,
+        }),
+        typeof loadOverviewTodosSummary === 'function'
+          ? loadOverviewTodosSummary({ silent: true })
+          : Promise.resolve(),
+      ]);
     } else if (action === 'create-draft') {
       const resp = await api.createSelfInspectionDraft(fp, {});
+      patchSiFindingInSelectedRun(fp, f => {
+        f.status = 'DRAFT_CREATED';
+        if (resp?.draft_id) f.linked_draft_id = resp.draft_id;
+      });
+      state.selfInspection.error = null;
+      state.selfInspection.actionInFlight.delete(fp);
+      state.selfInspection.actionInFlightKinds?.delete?.(fp);
+      renderSelfInspectionModalPreservingScroll();
       toast(`已转为 TRIAGED 草案 ${resp?.draft_id || ''}`);
+      await Promise.all([
+        refreshSelfInspectionModalData({
+          silent: true,
+          preserveScroll: true,
+          findingMutationOnly: true,
+        }),
+        typeof draftsMod?.refreshDraftsBadge === 'function'
+          ? Promise.resolve(draftsMod.refreshDraftsBadge())
+          : Promise.resolve(),
+      ]);
     } else if (action === 'create-todo') {
       const resp = await api.createSelfInspectionTodo(fp, {});
+      patchSiFindingInSelectedRun(fp, f => {
+        if (resp?.todo_id) f.linked_todo_id = resp.todo_id;
+      });
+      state.selfInspection.error = null;
+      state.selfInspection.actionInFlight.delete(fp);
+      state.selfInspection.actionInFlightKinds?.delete?.(fp);
+      renderSelfInspectionModalPreservingScroll();
       toast(`已转为待办 ${resp?.todo_id || ''}`);
+      await Promise.all([
+        refreshSelfInspectionModalData({
+          silent: true,
+          preserveScroll: true,
+          findingMutationOnly: true,
+        }),
+        typeof loadOverviewTodosSummary === 'function'
+          ? loadOverviewTodosSummary({ silent: true })
+          : Promise.resolve(),
+        state.todoDrawer?.open && typeof loadTodoDrawerData === 'function'
+          ? loadTodoDrawerData({ silent: true })
+          : Promise.resolve(),
+      ]);
     }
-    await refreshSelfInspectionModalData();
   } catch (err) {
     state.selfInspection.error = err?.message || '操作失败';
     toast(`自检操作失败: ${state.selfInspection.error}`, true);
+    if (action === 'create-draft' && Number(err?.status) === 409) {
+      Promise.resolve(
+        refreshSelfInspectionModalData({
+          silent: true,
+          preserveScroll: true,
+          findingMutationOnly: true,
+        })
+      ).catch(() => {});
+      if (typeof draftsMod?.refreshDraftsBadge === 'function') {
+        Promise.resolve(draftsMod.refreshDraftsBadge()).catch(() => {});
+      }
+    }
   } finally {
     state.selfInspection.actionInFlight.delete(fp);
-    renderSelfInspectionModal();
+    state.selfInspection.actionInFlightKinds?.delete?.(fp);
+    if (state.selfInspection.open) renderSelfInspectionModalPreservingScroll();
   }
 });
 

@@ -597,6 +597,30 @@ async fn v220_self_inspection_phase1_e2e() {
         summary_snoozed.health_score.unwrap() > score_before,
         "snoozing an open finding must immediately raise summary health_score"
     );
+    let run_after_snooze: SelfInspectionRunDetail = client
+        .get(format!(
+            "{base_url}/api/v1/self-inspection/runs/{}",
+            detail.run_id
+        ))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        Some(run_after_snooze.stage1_health_score),
+        summary_snoozed.health_score,
+        "run detail live health score must match summary after SNOOZE"
+    );
+    assert_eq!(
+        run_after_snooze.stage1_metrics["health_score_breakdown"]["score"].as_i64(),
+        Some(i64::from(run_after_snooze.stage1_health_score)),
+        "run detail live breakdown score must match stage1_health_score after SNOOZE"
+    );
 
     // 6. Create draft (TRIAGED + DONE + SELF_INSPECTION + dedup 409).
     let fp_draft = detail
@@ -636,6 +660,33 @@ async fn v220_self_inspection_phase1_e2e() {
         .await
         .unwrap();
     assert_eq!(draft_detail["triage_provider"], "SELF_INSPECTION");
+    let run_after_draft: SelfInspectionRunDetail = client
+        .get(format!(
+            "{base_url}/api/v1/self-inspection/runs/{}",
+            detail.run_id
+        ))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let f_after_draft = run_after_draft
+        .findings
+        .iter()
+        .find(|f| f.finding_fingerprint == fp_draft)
+        .unwrap();
+    assert_eq!(
+        f_after_draft.status,
+        SelfInspectionFindingStatus::DraftCreated
+    );
+    assert_eq!(
+        f_after_draft.linked_draft_id.as_deref(),
+        Some(created_draft_id)
+    );
     let bad_triage_status = client
         .put(format!("{base_url}/api/v1/drafts/triage-settings"))
         .header("Authorization", &auth)

@@ -2217,12 +2217,63 @@ export function initDraftsModule(ctx) {
   }
 
   // ---------- Detail Drawer ----------
-  async function openDraftDetail(draftId) {
+  async function openDraftDetail(draftId, opts = {}) {
     try {
       const d = await api.getDraft(draftId);
       ds.activeDraft = d;
       renderDraftDetail();
       openModal('draft-detail-drawer');
+      const bodyEl = document.getElementById('draft-detail-body');
+      if (bodyEl) bodyEl.scrollTop = 0;
+      if (opts?.syncInbox && d?.draft_id) {
+        const statusToSubTab = {
+          RAW: 'PENDING',
+          TRIAGED: 'PENDING',
+          DISPATCHED: 'DISPATCHED',
+          COMPLETED: 'COMPLETED',
+          KEPT: 'KEPT',
+          MERGED: 'MERGED',
+          ARCHIVED: 'ARCHIVED',
+        };
+        const targetSubTab = statusToSubTab[d.status] || 'ALL';
+        const hasBlockingFilter =
+          ds.execState !== 'ALL' ||
+          ds.domain !== 'ALL' ||
+          ds.kind !== 'ALL' ||
+          ds.workspace !== 'ALL' ||
+          ds.hasAttachments ||
+          Boolean(String(ds.search || '').trim());
+        if (ds.subTab !== targetSubTab || hasBlockingFilter) {
+          ds.subTab = targetSubTab;
+          ds.execState = 'ALL';
+          ds.domain = 'ALL';
+          ds.kind = 'ALL';
+          ds.workspace = 'ALL';
+          ds.hasAttachments = false;
+          ds.search = '';
+          ds._lastInboxSig = '';
+          clearTimeout(ds.searchTimer);
+          const domainEl = document.getElementById('draft-filter-domain');
+          if (domainEl) domainEl.value = 'ALL';
+          const kindEl = document.getElementById('draft-filter-kind');
+          if (kindEl) kindEl.value = 'ALL';
+          syncWorkspaceFilterSelect(
+            document.getElementById('draft-filter-workspace'),
+            allWorkspaces(),
+            'ALL'
+          );
+          const searchEl = document.getElementById('draft-filter-search');
+          if (searchEl) searchEl.value = '';
+          const attBtn = document.getElementById('draft-filter-att-btn');
+          if (attBtn) {
+            attBtn.setAttribute('aria-pressed', 'false');
+            attBtn.className =
+              'px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium';
+          }
+        }
+        ds._pendingHighlightDraftId = d.draft_id;
+        loadDraftsView();
+      }
     } catch (err) {
       toast(`读取草案失败: ${err.message}`, true);
     }

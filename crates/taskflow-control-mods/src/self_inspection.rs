@@ -6798,6 +6798,18 @@ pub(crate) async fn get_self_inspection_run(
             f.occurrence_count = st.occurrence_count;
         }
     }
+    if !detail.findings.is_empty()
+        || detail
+            .stage1_metrics
+            .get("health_score_breakdown")
+            .is_some()
+    {
+        let (live_score, live_breakdown) = compute_stage1_health_score_breakdown(&detail.findings);
+        detail.stage1_health_score = live_score;
+        if let Some(obj) = detail.stage1_metrics.as_object_mut() {
+            obj.insert("health_score_breakdown".to_string(), live_breakdown);
+        }
+    }
     detail.live_progress = s.self_inspection.snapshot_live_progress_for(&run_id);
     Ok(Json(detail))
 }
@@ -6895,7 +6907,7 @@ pub(crate) async fn post_create_self_inspection_draft(
         Some(SelfInspectionSeverity::P1) => TaskPriority::P1,
         _ => TaskPriority::P2,
     };
-    let draft_id = repo
+    let draft_id = match repo
         .create_self_inspection_draft_atomic(CreateSelfInspectionDraftInput {
             finding_fingerprint: fingerprint.clone(),
             workspace_id: ws_id.clone(),
@@ -6911,7 +6923,29 @@ pub(crate) async fn post_create_self_inspection_draft(
             extra_finding_fingerprints: Vec::new(),
             external_ref_override: None,
         })
-        .await?;
+        .await
+    {
+        Ok(id) => id,
+        Err(TaskFlowError::Conflict(msg)) => {
+            let ext_ref = format!("self-inspect:{fingerprint}");
+            if let Err(link_err) = repo
+                .find_and_link_active_self_inspection_draft_by_external_ref(
+                    &ext_ref,
+                    std::slice::from_ref(&fingerprint),
+                )
+                .await
+            {
+                tracing::warn!(
+                    finding_fingerprint = %fingerprint,
+                    external_ref = %ext_ref,
+                    error = %link_err,
+                    "failed self-healing linked_draft_id on duplicate self-inspection draft conflict"
+                );
+            }
+            return Err(TaskFlowError::Conflict(msg).into());
+        }
+        Err(err) => return Err(err.into()),
+    };
     Ok((
         StatusCode::CREATED,
         Json(json!({

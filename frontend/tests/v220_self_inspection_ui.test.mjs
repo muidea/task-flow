@@ -2036,3 +2036,300 @@ test('v2.20 deferred quiet-window banner, pending badge title, and immediate def
     `expected overview fallback FAILED toast, got ${JSON.stringify(toasts)}`
   );
 });
+
+test('SI create-draft/create-todo/patch-finding immediately patch in place, preserve scrollTop, sync badges, and recover on 409', async () => {
+  const start = appSrc.indexOf('const SI_FINDING_STATUS_LABELS =');
+  const end = appSrc.indexOf("document.addEventListener('submit', async e => {", start);
+  assert.ok(start > 0 && end > start);
+  const snippet = appSrc.slice(start, end);
+
+  const domById = new Map();
+  const makeEl = (id, props = {}) => {
+    const cls = new Set();
+    const el = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      disabled: false,
+      scrollTop: 0,
+      classList: {
+        add: (...c) => c.forEach(x => cls.add(x)),
+        remove: (...c) => c.forEach(x => cls.delete(x)),
+        contains: c => cls.has(c),
+      },
+      querySelectorAll: () => [],
+      ...props,
+    };
+    domById.set(id, el);
+    return el;
+  };
+  const bodyEl = makeEl('si-modal-body', { scrollTop: 320 });
+  makeEl('si-modal-error');
+  makeEl('si-modal-tabs');
+  makeEl('si-modal-health-badge');
+  makeEl('si-modal-stage2-badge');
+  makeEl('si-modal-live-banner');
+  makeEl('si-trigger-btn');
+  makeEl('si-trigger-stage2-select');
+  makeEl('si-cancel-btn');
+
+  const listeners = {};
+  const calls = [];
+  const toasts = [];
+  let summaryResolve;
+  let holdSummary = false;
+  let createDraftMode = 'ok';
+
+  const mkRun = (status1 = 'OPEN', draft1 = null, todo2 = null) => ({
+    run_id: 'SIR-FAST',
+    trigger_kind: 'MANUAL',
+    active_turns_count: 2,
+    duration_ms: 100,
+    stage1_health_score: 84,
+    stage2_status: 'SKIPPED',
+    stage1_metrics: {},
+    findings: [
+      {
+        finding_fingerprint: 'fp-draft',
+        dimension: 'PLATFORM_CODE',
+        code: 'CODE_X',
+        severity: 'P1',
+        title: 'Need draft',
+        summary: 's',
+        affected_workspace_ids: ['WS-1'],
+        occurrences: 1,
+        status: status1,
+        linked_draft_id: draft1,
+        linked_todo_id: null,
+        evidence: {},
+      },
+      {
+        finding_fingerprint: 'fp-todo',
+        dimension: 'GOVERNANCE',
+        code: 'GOV_Y',
+        severity: 'P2',
+        title: 'Need todo',
+        summary: 's',
+        affected_workspace_ids: ['WS-1'],
+        occurrences: 1,
+        status: 'OPEN',
+        linked_draft_id: null,
+        linked_todo_id: todo2,
+        evidence: {},
+      },
+    ],
+  });
+
+  const sandbox = {
+    state: {
+      activeTab: 'overview',
+      allWorkspaces: [],
+      nodes: [],
+      resources: [],
+      todoDrawer: { open: false },
+      selfInspectionSummary: { is_running: false, health_score: 84, open_findings_total: 2 },
+      selfInspection: {
+        open: true,
+        tab: 'findings',
+        dimFilter: 'all',
+        statusFilter: 'open',
+        classFilter: 'all',
+        loading: false,
+        triggering: false,
+        cancelling: false,
+        saving: false,
+        error: null,
+        runs: [],
+        selectedRun: mkRun(),
+        settings: { enabled: true },
+        loadSeq: 0,
+        summarySeq: 0,
+        actionInFlight: new Set(),
+      },
+    },
+    api: {
+      createSelfInspectionDraft: async fp => {
+        calls.push(['create-draft', fp]);
+        if (createDraftMode === '409') {
+          const e = new Error('active draft exists');
+          e.status = 409;
+          throw e;
+        }
+        return { draft_id: 'DRF-NEW-1' };
+      },
+      createSelfInspectionTodo: async fp => {
+        calls.push(['create-todo', fp]);
+        return { todo_id: 'TD-NEW-1' };
+      },
+      patchSelfInspectionFinding: async (fp, body) => {
+        calls.push(['patch-finding', fp, body]);
+        return { status: 'ACKNOWLEDGED', snoozed_until: null, note: null };
+      },
+      getSelfInspectionSummary: () => {
+        calls.push(['get-summary']);
+        if (holdSummary) {
+          return new Promise(res => {
+            summaryResolve = res;
+          });
+        }
+        return Promise.resolve({ is_running: false, health_score: 84, open_findings_total: 2 });
+      },
+      getSelfInspectionRun: async runId => {
+        calls.push(['get-run', runId]);
+        return mkRun('DRAFT_CREATED', 'DRF-NEW-1', 'TD-NEW-1');
+      },
+      listSelfInspectionRuns: async () => {
+        calls.push(['list-runs']);
+        return { runs: [] };
+      },
+      getSelfInspectionSettings: async () => {
+        calls.push(['get-settings']);
+        return { enabled: true };
+      },
+    },
+    draftsMod: {
+      refreshDraftsBadge: async () => {
+        calls.push(['refresh-drafts-badge']);
+      },
+      openDraftDetail: async (did, opts) => {
+        calls.push(['open-draft', did, opts]);
+      },
+    },
+    loadOverviewTodosSummary: async opts => {
+      calls.push(['refresh-todos-summary', opts]);
+    },
+    loadTodoDrawerData: async opts => {
+      calls.push(['refresh-todo-drawer', opts]);
+    },
+    renderOverview: () => calls.push(['render-overview']),
+    closeModal: () => calls.push(['close-modal']),
+    openModal: () => {},
+    switchTab: tab => calls.push(['switch-tab', tab]),
+    setResourcesSubTab: () => {},
+    toast: (msg, isErr) => toasts.push({ msg, isErr }),
+    esc: s =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;'),
+    getSiHealthBadgeMeta: score => ({ text: `${score}`, cls: 'x' }),
+    SI_DIM_LABELS: {
+      EXEC_RUNTIME: '运行态',
+      GOVERNANCE: '三层/规程',
+      KNOWLEDGE: '知识沉淀',
+      PLATFORM_CODE: '平台代码',
+    },
+    SI_STAGE2_LABELS: { SKIPPED: '已跳过' },
+    document: {
+      getElementById: id => domById.get(id) || null,
+      addEventListener: (ev, fn) => {
+        listeners[ev] = fn;
+      },
+    },
+    window: { confirm: () => true, prompt: () => '' },
+    setTimeout,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(snippet, sandbox);
+
+  // 1. create-draft immediately patches card to DRAFT_CREATED + emerald 查看草案 button BEFORE summary resolves!
+  holdSummary = true;
+  bodyEl.scrollTop = 320;
+  const draftClickPromise = listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: k =>
+          k === 'data-si-action' ? 'create-draft' : k === 'data-si-fp' ? 'fp-draft' : null,
+      }),
+    },
+  });
+  // Yield microtasks so createSelfInspectionDraft finishes while getSelfInspectionSummary is still pending.
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  const midHtml = bodyEl.innerHTML;
+  assert.ok(!midHtml.includes('正在加载平台自检数据'), 'must not blank modal with loading spinner');
+  assert.ok(midHtml.includes('已转草案'), 'must immediately show 已转草案 badge');
+  assert.ok(midHtml.includes('border-emerald-200 bg-emerald-50 text-emerald-700'));
+  assert.ok(midHtml.includes('查看草案 (DRF-NEW-1)'), 'must replace 转开发草案 with 查看草案');
+  assert.ok(!/\bon[a-z]+\s*=/i.test(midHtml), 'rendered HTML must keep zero-inline CSP');
+  assert.equal(bodyEl.scrollTop, 320, 'scrollTop must be preserved during immediate patch');
+  assert.ok(
+    calls.some(c => c[0] === 'refresh-drafts-badge'),
+    'must immediately trigger draftsMod.refreshDraftsBadge()'
+  );
+  assert.ok(!calls.some(c => c[0] === 'list-runs'), 'findingMutationOnly must skip list-runs');
+  assert.ok(!calls.some(c => c[0] === 'get-settings'), 'findingMutationOnly must skip get-settings');
+  summaryResolve({ is_running: false, health_score: 84, open_findings_total: 2 });
+  await draftClickPromise;
+  assert.equal(bodyEl.scrollTop, 320, 'scrollTop must stay preserved after silent refresh');
+  assert.ok(!calls.some(c => c[0] === 'render-overview'), 'silent refresh should patch overview card in place');
+
+  // 2. open-draft passes { syncInbox: true }.
+  await listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: k =>
+          k === 'data-si-action' ? 'open-draft' : k === 'data-si-draft-id' ? 'DRF-NEW-1' : null,
+      }),
+    },
+  });
+  const openCall = calls.find(c => c[0] === 'open-draft');
+  assert.deepEqual(JSON.parse(JSON.stringify(openCall)), [
+    'open-draft',
+    'DRF-NEW-1',
+    { syncInbox: true },
+  ]);
+
+  // 3. create-todo and patch-finding immediately patch & refresh todos summary preserving scroll.
+  holdSummary = false;
+  calls.length = 0;
+  bodyEl.scrollTop = 210;
+  await listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: k =>
+          k === 'data-si-action' ? 'create-todo' : k === 'data-si-fp' ? 'fp-todo' : null,
+      }),
+    },
+  });
+  assert.ok(calls.some(c => c[0] === 'refresh-todos-summary'));
+  assert.equal(bodyEl.scrollTop, 210);
+
+  calls.length = 0;
+  bodyEl.scrollTop = 180;
+  await listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: k =>
+          k === 'data-si-action'
+            ? 'patch-finding'
+            : k === 'data-si-patch'
+              ? 'ACK'
+              : k === 'data-si-fp'
+                ? 'fp-todo'
+                : null,
+      }),
+    },
+  });
+  assert.ok(calls.some(c => c[0] === 'refresh-todos-summary'));
+  assert.equal(bodyEl.scrollTop, 180);
+
+  // 4. 409 Conflict on create-draft still triggers silent modal refresh & drafts badge sync.
+  calls.length = 0;
+  createDraftMode = '409';
+  sandbox.state.selfInspection.selectedRun = mkRun('OPEN', null, null);
+  await listeners.click({
+    target: {
+      closest: () => ({
+        getAttribute: k =>
+          k === 'data-si-action' ? 'create-draft' : k === 'data-si-fp' ? 'fp-draft' : null,
+      }),
+    },
+  });
+  await Promise.resolve();
+  assert.ok(calls.some(c => c[0] === 'get-run' && c[1] === 'SIR-FAST'));
+  assert.ok(calls.some(c => c[0] === 'refresh-drafts-badge'));
+});
