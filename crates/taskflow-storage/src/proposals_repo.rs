@@ -341,6 +341,24 @@ impl TaskFlowRepo {
         Ok(row.map(ProposalRow::into_model))
     }
 
+    pub async fn get_pending_proposal_by_fingerprint(
+        &self,
+        fingerprint: &str,
+    ) -> TaskFlowResult<Option<GovernanceKnowledgeProposal>> {
+        let fp = fingerprint.trim();
+        if fp.is_empty() {
+            return Ok(None);
+        }
+        let row = sqlx::query_as::<_, ProposalRow>(&format!(
+            "SELECT {PROPOSAL_SELECT_COLS} FROM governance_knowledge_proposals WHERE fingerprint = ? AND status = 'PENDING' ORDER BY updated_at DESC, proposal_id DESC LIMIT 1"
+        ))
+        .bind(fp)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.map(ProposalRow::into_model))
+    }
+
     pub async fn list_governance_knowledge_proposals(
         &self,
         status: Option<ProposalStatus>,
