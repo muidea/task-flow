@@ -2964,6 +2964,53 @@ fn is_retryable_stage2b_transient_failure(
         && (kind == Stage2bFailureKind::EmptyOutput || raw_len < 4096)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage2bRetryBackoffOutcome {
+    Proceed,
+    Abort(SelfInspectionStage2Status),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn await_stage2b_retry_backoff(
+    cancel: &CancellationToken,
+    stage2_cancel: &CancellationToken,
+    yielded: &AtomicBool,
+    backoff: StdDuration,
+    elapsed_ms: u64,
+    tool_calls_count: u32,
+    diag: &str,
+    warnings: &mut Vec<String>,
+) -> Stage2bRetryBackoffOutcome {
+    let abort_on_signal = |warnings: &mut Vec<String>| -> Stage2bRetryBackoffOutcome {
+        if yielded.load(Ordering::SeqCst) {
+            warnings.push("Stage 2b 已抢占让渡给用户/业务任务（已保留 Stage 1 结果）。".into());
+            Stage2bRetryBackoffOutcome::Abort(SelfInspectionStage2Status::YieldedToUserWork)
+        } else {
+            Stage2bRetryBackoffOutcome::Abort(SelfInspectionStage2Status::Skipped)
+        }
+    };
+    if yielded.load(Ordering::SeqCst) || cancel.is_cancelled() || stage2_cancel.is_cancelled() {
+        return abort_on_signal(warnings);
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return abort_on_signal(warnings);
+        }
+        _ = stage2_cancel.cancelled() => {
+            return abort_on_signal(warnings);
+        }
+        _ = tokio::time::sleep(backoff) => {}
+    }
+    if yielded.load(Ordering::SeqCst) || cancel.is_cancelled() || stage2_cancel.is_cancelled() {
+        return abort_on_signal(warnings);
+    }
+    warnings.push(format!(
+        "Stage 2b 首次尝试快速失败（{elapsed_ms}ms, tools={tool_calls_count}），已自动重试一次；首轮诊断: {diag}"
+    ));
+    Stage2bRetryBackoffOutcome::Proceed
+}
+
 fn apply_carried_stage2_assessments(
     findings: &mut [SelfInspectionFinding],
     carried: &HashMap<String, CarriedStage2Assessment>,
@@ -5243,7 +5290,8 @@ impl SelfInspectionCoordinator {
                 findings: run.findings,
                 auto_actions: all_actions,
                 warnings: run.warnings,
-                error_message: None,
+                error_message: (final_status == SelfInspectionRunStatus::Cancelled)
+                    .then(|| "cancelled by administrator".to_string()),
                 duration_ms: run.duration_ms + started.elapsed().as_millis() as i64,
             })
             .await;
@@ -5549,6 +5597,17 @@ impl SelfInspectionCoordinator {
             match transition_res {
                 Ok(true) => {}
                 Ok(false) => {
+                    if yielded.load(Ordering::SeqCst) {
+                        warnings.push(
+                            "Stage 2b 已抢占让渡给用户/业务任务（已保留 Stage 1 结果）。".into(),
+                        );
+                        return (
+                            SelfInspectionStage2Status::YieldedToUserWork,
+                            Some(current_job_id),
+                            None,
+                            attempt > 0,
+                        );
+                    }
                     warnings.push("Stage 2b 未能推进运行状态（可能已被取消或终止）。".into());
                     return (
                         SelfInspectionStage2Status::Skipped,
@@ -5581,6 +5640,23 @@ impl SelfInspectionCoordinator {
                     cancel: stage2_cancel.clone(),
                     yielded: yielded.clone(),
                 });
+            }
+            if yielded.load(Ordering::SeqCst) {
+                warnings.push("Stage 2b 已抢占让渡给用户/业务任务（已保留 Stage 1 结果）。".into());
+                return (
+                    SelfInspectionStage2Status::YieldedToUserWork,
+                    Some(current_job_id),
+                    None,
+                    true,
+                );
+            }
+            if cancel.is_cancelled() || stage2_cancel.is_cancelled() {
+                return (
+                    SelfInspectionStage2Status::Skipped,
+                    Some(current_job_id),
+                    None,
+                    true,
+                );
             }
 
             self.update_live_progress(run_id, |p| {
@@ -5621,6 +5697,17 @@ impl SelfInspectionCoordinator {
                     }
                 }
                 Ok(resp) => {
+                    if yielded.load(Ordering::SeqCst) {
+                        warnings.push(
+                            "Stage 2b 已抢占让渡给用户/业务任务（已保留 Stage 1 结果）。".into(),
+                        );
+                        return (
+                            SelfInspectionStage2Status::YieldedToUserWork,
+                            Some(current_job_id),
+                            None,
+                            true,
+                        );
+                    }
                     let status_u16 = resp.status().as_u16();
                     let txt = redact_self_inspection_text(
                         &resp.text().await.unwrap_or_default(),
@@ -5638,6 +5725,17 @@ impl SelfInspectionCoordinator {
                     return (st, Some(current_job_id), None, true);
                 }
                 Err(err) => {
+                    if yielded.load(Ordering::SeqCst) {
+                        warnings.push(
+                            "Stage 2b 已抢占让渡给用户/业务任务（已保留 Stage 1 结果）。".into(),
+                        );
+                        return (
+                            SelfInspectionStage2Status::YieldedToUserWork,
+                            Some(current_job_id),
+                            None,
+                            true,
+                        );
+                    }
                     warnings.push(redact_self_inspection_text(
                         &format!("Stage 2b Agent 启动 RPC 失败: {err}"),
                         secrets,
@@ -5855,6 +5953,26 @@ impl SelfInspectionCoordinator {
                                         enforce_quiet_window,
                                     )
                                     .await;
+                                if yielded.load(Ordering::SeqCst) {
+                                    warnings.push(
+                                        "Stage 2b 已抢占让渡给用户/业务任务（已保留 Stage 1 结果）。"
+                                            .into(),
+                                    );
+                                    return (
+                                        SelfInspectionStage2Status::YieldedToUserWork,
+                                        Some(current_job_id),
+                                        None,
+                                        true,
+                                    );
+                                }
+                                if cancel.is_cancelled() || stage2_cancel.is_cancelled() {
+                                    return (
+                                        SelfInspectionStage2Status::Skipped,
+                                        Some(current_job_id),
+                                        None,
+                                        true,
+                                    );
+                                }
                                 if !still_idle {
                                     warnings.push(redact_self_inspection_text(
                                         &format!("Stage 2b 延后等待空闲窗口：{idle_reason}"),
@@ -5867,20 +5985,26 @@ impl SelfInspectionCoordinator {
                                         true,
                                     );
                                 }
-                                warnings.push(format!(
-                                    "Stage 2b 首次尝试快速失败（{elapsed_ms}ms, tools={tc}），已自动重试一次；首轮诊断: {diag}"
-                                ));
-                                tokio::select! {
-                                    _ = cancel.cancelled() => {
-                                        return (SelfInspectionStage2Status::Skipped, Some(current_job_id), None, true);
+                                match await_stage2b_retry_backoff(
+                                    cancel,
+                                    &stage2_cancel,
+                                    &yielded,
+                                    StdDuration::from_millis(500),
+                                    elapsed_ms,
+                                    tc,
+                                    &diag,
+                                    warnings,
+                                )
+                                .await
+                                {
+                                    Stage2bRetryBackoffOutcome::Proceed => {
+                                        should_retry = true;
+                                        break;
                                     }
-                                    _ = stage2_cancel.cancelled() => {
-                                        return (SelfInspectionStage2Status::Skipped, Some(current_job_id), None, true);
+                                    Stage2bRetryBackoffOutcome::Abort(st) => {
+                                        return (st, Some(current_job_id), None, true);
                                     }
-                                    _ = tokio::time::sleep(StdDuration::from_millis(500)) => {}
                                 }
-                                should_retry = true;
-                                break;
                             }
                             warnings.push(diag);
                             return (
@@ -5942,6 +6066,26 @@ impl SelfInspectionCoordinator {
                                             enforce_quiet_window,
                                         )
                                         .await;
+                                    if yielded.load(Ordering::SeqCst) {
+                                        warnings.push(
+                                            "Stage 2b 已抢占让渡给用户/业务任务（已保留 Stage 1 结果）。"
+                                                .into(),
+                                        );
+                                        return (
+                                            SelfInspectionStage2Status::YieldedToUserWork,
+                                            Some(current_job_id),
+                                            None,
+                                            true,
+                                        );
+                                    }
+                                    if cancel.is_cancelled() || stage2_cancel.is_cancelled() {
+                                        return (
+                                            SelfInspectionStage2Status::Skipped,
+                                            Some(current_job_id),
+                                            None,
+                                            true,
+                                        );
+                                    }
                                     if !still_idle {
                                         warnings.push(redact_self_inspection_text(
                                             &format!("Stage 2b 延后等待空闲窗口：{idle_reason}"),
@@ -5954,20 +6098,26 @@ impl SelfInspectionCoordinator {
                                             true,
                                         );
                                     }
-                                    warnings.push(format!(
-                                        "Stage 2b 首次尝试快速失败（{elapsed_ms}ms, tools={tc}），已自动重试一次；首轮诊断: {diag}"
-                                    ));
-                                    tokio::select! {
-                                        _ = cancel.cancelled() => {
-                                            return (SelfInspectionStage2Status::Skipped, Some(current_job_id), None, true);
+                                    match await_stage2b_retry_backoff(
+                                        cancel,
+                                        &stage2_cancel,
+                                        &yielded,
+                                        StdDuration::from_millis(500),
+                                        elapsed_ms,
+                                        tc,
+                                        &diag,
+                                        warnings,
+                                    )
+                                    .await
+                                    {
+                                        Stage2bRetryBackoffOutcome::Proceed => {
+                                            should_retry = true;
+                                            break;
                                         }
-                                        _ = stage2_cancel.cancelled() => {
-                                            return (SelfInspectionStage2Status::Skipped, Some(current_job_id), None, true);
+                                        Stage2bRetryBackoffOutcome::Abort(st) => {
+                                            return (st, Some(current_job_id), None, true);
                                         }
-                                        _ = tokio::time::sleep(StdDuration::from_millis(500)) => {}
                                     }
-                                    should_retry = true;
-                                    break;
                                 }
                                 warnings.push(diag);
                                 return (
@@ -12879,5 +13029,109 @@ mod tests {
                 .unwrap();
         assert_eq!(act_fresh.len(), 1);
         assert_eq!(act_fresh[0]["action"], "DRAFT_CREATED");
+    }
+
+    #[tokio::test]
+    async fn stage2b_retry_backoff_honors_preemptive_yield_cancel_and_deferred_warning() {
+        // 1. Yield fired during 500ms backoff returns YieldedToUserWork without false retry warning.
+        let cancel = CancellationToken::new();
+        let stage2_cancel = CancellationToken::new();
+        let yielded = Arc::new(AtomicBool::new(false));
+        let mut warnings = Vec::new();
+        let s2c = stage2_cancel.clone();
+        let y = yielded.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(StdDuration::from_millis(20)).await;
+            y.store(true, Ordering::SeqCst);
+            s2c.cancel();
+        });
+        let outcome = await_stage2b_retry_backoff(
+            &cancel,
+            &stage2_cancel,
+            &yielded,
+            StdDuration::from_millis(500),
+            6000,
+            0,
+            "diag-empty",
+            &mut warnings,
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            Stage2bRetryBackoffOutcome::Abort(SelfInspectionStage2Status::YieldedToUserWork)
+        );
+        assert!(warnings.iter().any(|w| w.contains("抢占让渡")));
+        assert!(!warnings.iter().any(|w| w.contains("已自动重试一次")));
+
+        // 2. Pre-existing yield before backoff aborts immediately with YieldedToUserWork.
+        let cancel = CancellationToken::new();
+        let stage2_cancel = CancellationToken::new();
+        let yielded = AtomicBool::new(true);
+        let mut warnings = Vec::new();
+        let outcome = await_stage2b_retry_backoff(
+            &cancel,
+            &stage2_cancel,
+            &yielded,
+            StdDuration::from_millis(500),
+            6000,
+            0,
+            "diag-empty",
+            &mut warnings,
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            Stage2bRetryBackoffOutcome::Abort(SelfInspectionStage2Status::YieldedToUserWork)
+        );
+        assert!(warnings.iter().any(|w| w.contains("抢占让渡")));
+        assert!(!warnings.iter().any(|w| w.contains("已自动重试一次")));
+
+        // 3. Admin cancel during backoff returns Skipped with neither retry nor yield warning.
+        let cancel = CancellationToken::new();
+        let stage2_cancel = CancellationToken::new();
+        let yielded = AtomicBool::new(false);
+        let mut warnings = Vec::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(StdDuration::from_millis(20)).await;
+            c.cancel();
+        });
+        let outcome = await_stage2b_retry_backoff(
+            &cancel,
+            &stage2_cancel,
+            &yielded,
+            StdDuration::from_millis(500),
+            6000,
+            0,
+            "diag-empty",
+            &mut warnings,
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            Stage2bRetryBackoffOutcome::Abort(SelfInspectionStage2Status::Skipped)
+        );
+        assert!(warnings.is_empty());
+
+        // 4. Clean backoff completion proceeds and appends retry warning with diagnostic.
+        let cancel = CancellationToken::new();
+        let stage2_cancel = CancellationToken::new();
+        let yielded = AtomicBool::new(false);
+        let mut warnings = Vec::new();
+        let outcome = await_stage2b_retry_backoff(
+            &cancel,
+            &stage2_cancel,
+            &yielded,
+            StdDuration::from_millis(15),
+            6000,
+            0,
+            "diag-empty",
+            &mut warnings,
+        )
+        .await;
+        assert_eq!(outcome, Stage2bRetryBackoffOutcome::Proceed);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("已自动重试一次"));
+        assert!(warnings[0].contains("diag-empty"));
     }
 }
