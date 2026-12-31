@@ -26594,6 +26594,38 @@ fn truncate_utf8_suffix(s: &str, max_bytes: usize) -> &str {
     &s[start..]
 }
 
+fn trim_bounded_tail_utf8(buf: &mut String, max_bytes: usize) {
+    if max_bytes == 0 {
+        buf.clear();
+        return;
+    }
+    if buf.len() > max_bytes {
+        let mut drop_idx = buf.len() - max_bytes;
+        while drop_idx < buf.len() && !buf.is_char_boundary(drop_idx) {
+            drop_idx += 1;
+        }
+        buf.drain(..drop_idx);
+    }
+}
+
+fn append_bounded_tail_utf8_amortized(buf: &mut String, chunk: &str, max_bytes: usize) {
+    if max_bytes == 0 {
+        buf.clear();
+        return;
+    }
+    if chunk.len() >= max_bytes {
+        let tail = truncate_utf8_suffix(chunk, max_bytes);
+        buf.clear();
+        buf.push_str(tail);
+        return;
+    }
+    buf.push_str(chunk);
+    if buf.len() > max_bytes.saturating_mul(2) {
+        trim_bounded_tail_utf8(buf, max_bytes);
+    }
+}
+
+#[cfg(test)]
 fn append_bounded_tail_utf8(buf: &mut String, chunk: &str, max_bytes: usize) {
     if max_bytes == 0 {
         buf.clear();
@@ -26606,13 +26638,7 @@ fn append_bounded_tail_utf8(buf: &mut String, chunk: &str, max_bytes: usize) {
         return;
     }
     buf.push_str(chunk);
-    if buf.len() > max_bytes {
-        let mut drop_idx = buf.len() - max_bytes;
-        while drop_idx < buf.len() && !buf.is_char_boundary(drop_idx) {
-            drop_idx += 1;
-        }
-        buf.drain(..drop_idx);
-    }
+    trim_bounded_tail_utf8(buf, max_bytes);
 }
 
 struct AgentSelfInspectionAuditRecord {
@@ -27430,7 +27456,7 @@ async fn run_self_inspection_audit_sidecar(
                 match ev.kind {
                     SessionUpdateKind::AgentMessageChunk => {
                         if let Some(txt) = extract_acp_update_text(&ev.payload) {
-                            append_bounded_tail_utf8(
+                            append_bounded_tail_utf8_amortized(
                                 &mut chunks,
                                 &txt,
                                 MAX_SELF_INSPECTION_AUDIT_OUTPUT_BYTES,
@@ -27479,6 +27505,7 @@ async fn run_self_inspection_audit_sidecar(
                     _ => {}
                 }
             }
+            trim_bounded_tail_utf8(&mut chunks, MAX_SELF_INSPECTION_AUDIT_OUTPUT_BYTES);
             chunks
         });
         *collector_slot_for_run.lock().await = Some(collector);
@@ -50668,6 +50695,21 @@ for line in sys.stdin:
         super::append_bounded_tail_utf8(&mut buf, &huge, max_bytes);
         assert!(buf.len() <= max_bytes);
         assert!(buf.ends_with(json_tail));
+
+        // Amortized tail buffer compacts only above 2x watermark and final trim keeps <= max_bytes.
+        let mut abuf = String::new();
+        for _ in 0..80 {
+            super::append_bounded_tail_utf8_amortized(
+                &mut abuf,
+                "中文前导日志-0123456789\n",
+                max_bytes,
+            );
+            assert!(abuf.len() <= max_bytes * 2);
+        }
+        super::append_bounded_tail_utf8_amortized(&mut abuf, json_tail, max_bytes);
+        super::trim_bounded_tail_utf8(&mut abuf, max_bytes);
+        assert!(abuf.len() <= max_bytes);
+        assert!(abuf.ends_with(json_tail));
     }
 
     #[tokio::test]
@@ -50683,7 +50725,7 @@ for line in sys.stdin:
         std::fs::create_dir_all(&ws_dir).unwrap();
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let script_path = tmp_root.path().join("mock_si_acp.py");
-        let script = r#"import json, os, sys
+        let script = r#"import json, os, sys, time
 mode = os.environ.get("MOCK_SI_MODE", "empty_end_turn")
 def send(obj):
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
@@ -50698,11 +50740,13 @@ for raw in sys.stdin:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"closeSession": True}}})
     elif method == "session/new":
-        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "si-sid-1"}})
-    elif method == "session/prompt":
         if mode == "empty_end_turn":
             sys.stderr.write("diagnostic boom token=secret-stderr-tok-9999\n")
             sys.stderr.flush()
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "si-sid-1"}})
+    elif method == "session/prompt":
+        if mode == "empty_end_turn":
+            time.sleep(0.05)
             send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
         elif mode == "missing_plan_model":
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "si-sid-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "⚠ Failed to construct executor: plan model not specified"}}}})

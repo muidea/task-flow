@@ -3307,6 +3307,31 @@ struct FencedBlock {
     closed: bool,
 }
 
+fn parse_fence_opener(trimmed: &str) -> Option<(char, usize, String)> {
+    let first_ch = trimmed.chars().next()?;
+    if first_ch != '`' && first_ch != '~' {
+        return None;
+    }
+    let open_len = trimmed.bytes().take_while(|&b| b == first_ch as u8).count();
+    if open_len < 3 {
+        return None;
+    }
+    let info = trimmed[open_len..].trim();
+    if first_ch == '`' && info.contains('`') {
+        return None;
+    }
+    let tag = info
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    Some((first_ch, open_len, tag))
+}
+
+fn is_stage2_primary_tag(tag: &str) -> bool {
+    tag == "taskflow-self-inspection" || tag == "taskflow_self_inspection"
+}
+
 fn extract_fenced_blocks(raw: &str) -> Vec<FencedBlock> {
     let mut blocks = Vec::new();
     let mut open_fence: Option<(char, usize, String, Vec<&str>)> = None;
@@ -3327,26 +3352,9 @@ fn extract_fenced_blocks(raw: &str) -> Vec<FencedBlock> {
             }
             continue;
         }
-        let Some(first_ch) = trimmed.chars().next() else {
-            continue;
-        };
-        if first_ch != '`' && first_ch != '~' {
-            continue;
+        if let Some((first_ch, open_len, tag)) = parse_fence_opener(trimmed) {
+            open_fence = Some((first_ch, open_len, tag, Vec::new()));
         }
-        let open_len = trimmed.bytes().take_while(|&b| b == first_ch as u8).count();
-        if open_len < 3 {
-            continue;
-        }
-        let info = trimmed[open_len..].trim();
-        if first_ch == '`' && info.contains('`') {
-            continue;
-        }
-        let tag = info
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        open_fence = Some((first_ch, open_len, tag, Vec::new()));
     }
     if let Some((_, _, tag, lines)) = open_fence {
         blocks.push(FencedBlock {
@@ -3358,43 +3366,72 @@ fn extract_fenced_blocks(raw: &str) -> Vec<FencedBlock> {
     blocks
 }
 
-fn extract_balanced_json_objects(raw: &str) -> Vec<&str> {
-    let mut objects = Vec::new();
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut depth = 0usize;
-    let mut start: Option<usize> = None;
-    for (idx, ch) in raw.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
+fn extract_explicit_tier1_blocks(raw: &str) -> Vec<FencedBlock> {
+    let lines: Vec<&str> = raw
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mut blocks = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let Some((fence_ch, open_len, tag)) = parse_fence_opener(lines[i].trim()) else {
+            i += 1;
+            continue;
+        };
+        if !is_stage2_primary_tag(&tag) {
+            i += 1;
             continue;
         }
-        match ch {
-            '"' if depth > 0 => in_string = true,
-            '{' => {
-                if depth == 0 {
-                    start = Some(idx);
-                }
-                depth += 1;
+        let mut closed_at: Option<usize> = None;
+        for (j, line) in lines.iter().enumerate().skip(i + 1) {
+            let trimmed = line.trim();
+            if trimmed.len() >= open_len && trimmed.chars().all(|c| c == fence_ch) {
+                closed_at = Some(j);
+                break;
             }
-            '}' if depth > 0 => {
-                depth -= 1;
-                if depth == 0
-                    && let Some(s) = start.take()
-                {
-                    objects.push(&raw[s..=idx]);
-                }
-            }
-            _ => {}
+        }
+        if let Some(j) = closed_at {
+            blocks.push(FencedBlock {
+                tag,
+                body: lines[i + 1..j].join("\n").trim().to_string(),
+                closed: true,
+            });
+            i = j + 1;
+        } else {
+            blocks.push(FencedBlock {
+                tag,
+                body: lines[i + 1..].join("\n").trim().to_string(),
+                closed: false,
+            });
+            break;
         }
     }
-    objects
+    blocks
+}
+
+fn extract_stage2_from_raw_json_candidates(raw: &str) -> Option<Stage2ReportSummary> {
+    let bytes = raw.as_bytes();
+    let candidates: Vec<usize> = bytes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &b)| {
+            if b != b'{' {
+                return None;
+            }
+            let next_non_ws = bytes[idx + 1..].iter().find(|c| !c.is_ascii_whitespace())?;
+            (*next_non_ws == b'"').then_some(idx)
+        })
+        .collect();
+    for idx in candidates.into_iter().rev().take(2048) {
+        if let Some(Ok(val)) = serde_json::Deserializer::from_str(&raw[idx..])
+            .into_iter::<Value>()
+            .next()
+            && let Ok(report) = parse_stage2_report_value(&val)
+        {
+            return Some(report);
+        }
+    }
+    None
 }
 
 fn normalize_stage2_report(mut report: Stage2ReportSummary) -> Stage2ReportSummary {
@@ -3435,13 +3472,14 @@ pub fn parse_stage2_report_json(raw: &str) -> Result<Stage2ReportSummary, String
         parse_stage2_report_value(&val)
     };
     let blocks = extract_fenced_blocks(raw);
-    let is_tier1 = |b: &FencedBlock| {
-        b.tag == "taskflow-self-inspection" || b.tag == "taskflow_self_inspection"
-    };
     let mut had_tier1 = false;
     let mut primary_err: Option<String> = None;
 
-    for b in blocks.iter().rev().filter(|b| is_tier1(b) && b.closed) {
+    for b in blocks
+        .iter()
+        .rev()
+        .filter(|b| is_stage2_primary_tag(&b.tag) && b.closed)
+    {
         had_tier1 = true;
         match parse_candidate(&b.body) {
             Ok(report) => return Ok(report),
@@ -3452,7 +3490,35 @@ pub fn parse_stage2_report_json(raw: &str) -> Result<Stage2ReportSummary, String
             }
         }
     }
-    for b in blocks.iter().rev().filter(|b| is_tier1(b) && !b.closed) {
+    for b in blocks
+        .iter()
+        .rev()
+        .filter(|b| is_stage2_primary_tag(&b.tag) && !b.closed)
+    {
+        had_tier1 = true;
+        match parse_candidate(&b.body) {
+            Ok(report) => return Ok(report),
+            Err(err) => {
+                if primary_err.is_none() {
+                    primary_err = Some(err);
+                }
+            }
+        }
+    }
+
+    let explicit_tier1 = extract_explicit_tier1_blocks(raw);
+    for b in explicit_tier1.iter().rev().filter(|b| b.closed) {
+        had_tier1 = true;
+        match parse_candidate(&b.body) {
+            Ok(report) => return Ok(report),
+            Err(err) => {
+                if primary_err.is_none() {
+                    primary_err = Some(err);
+                }
+            }
+        }
+    }
+    for b in explicit_tier1.iter().rev().filter(|b| !b.closed) {
         had_tier1 = true;
         match parse_candidate(&b.body) {
             Ok(report) => return Ok(report),
@@ -3479,10 +3545,8 @@ pub fn parse_stage2_report_json(raw: &str) -> Result<Stage2ReportSummary, String
         }
     }
 
-    for obj in extract_balanced_json_objects(raw).into_iter().rev() {
-        if let Ok(report) = parse_candidate(obj) {
-            return Ok(report);
-        }
+    if let Some(report) = extract_stage2_from_raw_json_candidates(raw) {
+        return Ok(report);
     }
 
     let trimmed = raw.trim();
@@ -13449,6 +13513,44 @@ mod tests {
                 "unexpected schema err for {bad:?}: {err}"
             );
         }
+
+        // 11b. Orphan closing fence + Rust unpaired '{'/'"' literals (RCY-CC86A40323BE F-01).
+        let orphan_rust_repro = format!(
+            "    if ch == '{{' {{\n        match ch {{ '\"' => {{}}, _ => {{}} }}\n        depth += 1;\n    }}\n```\n结论：\n```taskflow-self-inspection\n{valid_json}\n```\n"
+        );
+        let r_orphan = parse_stage2_report_json(&orphan_rust_repro).unwrap();
+        assert_eq!(r_orphan.executive_summary, "ok");
+
+        // Orphan closing fence preceding malformed Tier 1 block still reports JSON error (not missing block).
+        let err_orphan_bad = parse_stage2_report_json(
+            "    if ch == '{' {\n```\n```taskflow-self-inspection\n{bad json}\n```\n",
+        )
+        .unwrap_err();
+        assert!(
+            err_orphan_bad.contains("invalid Stage 2 JSON"),
+            "unexpected err: {err_orphan_bad}"
+        );
+
+        // Earlier unclosed ```rust fence before valid Tier 1 block.
+        let r_unclosed_rust = parse_stage2_report_json(&format!(
+            "```rust\nfn broken() {{ let x = \"unterminated;\n结论：\n```taskflow-self-inspection\n{valid_json}\n```"
+        ))
+        .unwrap();
+        assert_eq!(r_unclosed_rust.executive_summary, "ok");
+
+        // Prose with unpaired '{' and Rust '"' char literal followed by bare raw JSON and trailing prose.
+        let r_raw_after_rust = parse_stage2_report_json(&format!(
+            "排查 {{ 处代码 `match ch {{ '\"' => ... }}` 后得出：\n{valid_json}\n以上完毕。"
+        ))
+        .unwrap();
+        assert_eq!(r_raw_after_rust.executive_summary, "ok");
+
+        // Earlier malformed Tier 1 + unclosed rust fence + later valid Tier 1 picks valid final block.
+        let r_recover_last = parse_stage2_report_json(&format!(
+            "```taskflow-self-inspection\n{{not json}}\n```\n```rust\nlet x = '{{';\n```taskflow-self-inspection\n{valid_json}\n```"
+        ))
+        .unwrap();
+        assert_eq!(r_recover_last.executive_summary, "ok");
 
         // 12. Prompt guardrails for READONLY_ACP_ON_SELF_WS.
         let ws = Workspace {
