@@ -8866,6 +8866,221 @@ async fn e2e_subsession_profile_validation_permanent_4xx_reclaim_and_failure_sho
     // Seed a coexisting PENDING_MAIN_RECLAIM draft-* while ws is IDLE (before Step 4 puts ws into BLOCKED).
     let db_url = format!("sqlite://{}", toml_path(&ctrl_root.join("control.db")));
     let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    // 3b) Finding 1: stale ws.default_acp_profile must not short-circuit fallback to latest main,
+    //     and active/idle main session must take precedence over valid ws.default_acp_profile.
+    let _: Workspace = client
+        .patch(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .json(&json!({ "default_acp_profile": "stale-ws-default" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sub_stale_fb: CreateManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .bearer_auth(&orch_tok)
+        .json(&CreateManagedSubsessionRequest {
+            title: "Stale Default Fallback Sub".into(),
+            goal: "Fallback past stale default_acp_profile".into(),
+            prompt: "Standby".into(),
+            agent_profile: None,
+            trigger_immediately: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_task_item(&sub_stale_fb.subsession.item_id)
+            .await
+            .unwrap()
+            .acp_driver_config()
+            .unwrap()
+            .agent_profile,
+        "workorch",
+        "stale ws.default_acp_profile must fall back to latest valid main profile"
+    );
+    let _: ReviewManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/{}/review",
+            ws.workspace_id, sub_stale_fb.subsession.subsession_id
+        ))
+        .bearer_auth(&orch_tok)
+        .json(&ReviewManagedSubsessionRequest {
+            decision: ManagedSubsessionReviewDecision::Accept,
+            note: Some("cleanup fallback test sub".into()),
+            rework_instruction: None,
+            context_brief_patch: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let _: Workspace = client
+        .patch(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .json(&json!({ "default_acp_profile": "mock-acp" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let active_main_item: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, main_task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: Some("ITM-MAIN-ACTIVE-WORKORCH".into()),
+            step_index: Some(3),
+            name: "Active Main WorkOrch".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "workorch",
+                "session_key": "main",
+                "session_mode": "MULTI_TURN",
+                "prompt": "active main",
+                "auto_dispatch": false,
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_for_active = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert!(
+        repo.mark_item_dispatched_running(
+            &ws.workspace_id,
+            &active_main_item.item_id,
+            ws_for_active.current_epoch,
+        )
+        .await
+        .unwrap()
+    );
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        taskflow_proto::ReportWorkspaceStatusRequest {
+            epoch: ws_for_active.current_epoch,
+            instance_token: ws_for_active.instance_token.unwrap_or_default(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(main_task.task_id.clone()),
+            active_item_id: Some(active_main_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            disk_quota_exceeded: false,
+            last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    let sub_active_main: CreateManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .bearer_auth(&orch_tok)
+        .json(&CreateManagedSubsessionRequest {
+            title: "Active Main Precedence Sub".into(),
+            goal: "Inherit active main session over default_acp_profile".into(),
+            prompt: "Standby".into(),
+            agent_profile: None,
+            trigger_immediately: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_task_item(&sub_active_main.subsession.item_id)
+            .await
+            .unwrap()
+            .acp_driver_config()
+            .unwrap()
+            .agent_profile,
+        "workorch",
+        "active/idle main item must take precedence over ws.default_acp_profile"
+    );
+    let _: ReviewManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/{}/review",
+            ws.workspace_id, sub_active_main.subsession.subsession_id
+        ))
+        .bearer_auth(&orch_tok)
+        .json(&ReviewManagedSubsessionRequest {
+            decision: ManagedSubsessionReviewDecision::Accept,
+            note: Some("cleanup active-main test sub".into()),
+            rework_instruction: None,
+            context_brief_patch: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    repo.apply_task_item_action(
+        &active_main_item.item_id,
+        TaskItemAction::Skip,
+        Some("cleanup active main seed"),
+    )
+    .await
+    .unwrap();
+    let _: Workspace = client
+        .patch(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .json(&json!({ "default_acp_profile": "" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let draft_coexist: DraftEntry = client
         .post(format!("{ctrl_url}/api/v1/drafts"))
         .bearer_auth(adm)
@@ -9002,8 +9217,57 @@ async fn e2e_subsession_profile_validation_permanent_4xx_reclaim_and_failure_sho
         "queued sibling subsession SUB-B must be short-circuited while SUB-A failed & awaits main review"
     );
 
-    // 5) F-03: Coexisting PENDING_MAIN_RECLAIM draft-* on BLOCKED workspace must NOT deadlock
-    //    managed subsession recovery via POST /subsessions/reclaim.
+    // 5) F-03 + Finding 2: Coexisting PENDING_MAIN_RECLAIM draft-* AND a second unrelated FAILED
+    //    TaskItem on BLOCKED workspace must NOT deadlock managed subsession recovery via /reclaim.
+    let aux_fail_item: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, main_task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: Some("ITM-AUX-FAIL-BLK".into()),
+            step_index: Some(90),
+            name: "Aux Failed Item".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "mock-acp",
+                "session_key": "sub-auxfail",
+                "session_mode": "SINGLE_TURN",
+                "prompt": "aux",
+                "auto_dispatch": false,
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_blk_epoch = repo
+        .get_workspace(&ws.workspace_id)
+        .await
+        .unwrap()
+        .current_epoch;
+    assert!(
+        repo.mark_item_dispatch_failed(
+            &ws.workspace_id,
+            &aux_fail_item.item_id,
+            ws_blk_epoch,
+            "auxiliary unrelated failure",
+        )
+        .await
+        .unwrap()
+    );
     assert_eq!(
         repo.get_workspace(&ws.workspace_id).await.unwrap().status,
         WorkspaceStatus::Blocked
@@ -9038,6 +9302,22 @@ async fn e2e_subsession_profile_validation_permanent_4xx_reclaim_and_failure_sho
         .await
         .unwrap();
     assert_eq!(reclaim_resp.status, "MANAGED_SUBSESSION_REVIEW_TRIGGERED");
+    // Clean up auxiliary failed item so Step 7 RETRY cleanly exits BLOCKED.
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/items/{}/actions",
+            aux_fail_item.item_id
+        ))
+        .bearer_auth(adm)
+        .json(&TaskItemActionRequest {
+            action: TaskItemAction::Skip,
+            reason: Some("cleanup aux failed item".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     let review_item_id = reclaim_resp
         .main_review_item_id
         .expect("main_review_item_id");
@@ -9054,9 +9334,9 @@ async fn e2e_subsession_profile_validation_permanent_4xx_reclaim_and_failure_sho
         );
     }
 
-    // 6) F-06: Skipping the review item without /review rolls SUB-A back to PENDING_MAIN_REVIEW,
-    //    keeps SUB-B short-circuited (even with only_preferred=false), and stalled REVIEWING
-    //    is surfaced by list_workspaces_with_pending_subsession_work and recovered by /reclaim.
+    // 6) F-06 + Finding 4: Skipping the review item without /review synchronously rolls SUB-A
+    //    back to PENDING_MAIN_REVIEW (zero sleep), keeps SUB-B short-circuited (even with
+    //    only_preferred=false), and stalled REVIEWING is recovered by /reclaim.
     client
         .post(format!("{ctrl_url}/api/v1/items/{review_item_id}/actions"))
         .bearer_auth(adm)
@@ -9069,23 +9349,17 @@ async fn e2e_subsession_profile_validation_permanent_4xx_reclaim_and_failure_sho
         .unwrap()
         .error_for_status()
         .unwrap();
-    let rb_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let sub_a_cur = repo
-            .get_managed_subsession(&ws.workspace_id, &sub_a.subsession.subsession_id)
-            .await
-            .unwrap();
-        if sub_a_cur.status == ManagedSubsessionStatus::PendingMainReview
-            && sub_a_cur.review_item_id.is_none()
-        {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < rb_deadline,
-            "SUB-A did not roll back to PENDING_MAIN_REVIEW after skipping review item: {sub_a_cur:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // Finding 4: rollback must already be visible synchronously before HTTP 200 returns.
+    let sub_a_sync = repo
+        .get_managed_subsession(&ws.workspace_id, &sub_a.subsession.subsession_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        sub_a_sync.status,
+        ManagedSubsessionStatus::PendingMainReview,
+        "SKIP on review item must synchronously roll back managed subsession to PENDING_MAIN_REVIEW"
+    );
+    assert!(sub_a_sync.review_item_id.is_none());
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         !executed_items
@@ -9094,6 +9368,106 @@ async fn e2e_subsession_profile_validation_permanent_4xx_reclaim_and_failure_sho
             .iter()
             .any(|(iid, _)| iid == &sub_b.subsession.item_id),
         "SUB-B must remain short-circuited after skipping main review item"
+    );
+
+    // Finding 3: even while SUB-A's managed status is still RUNNING (race window before
+    // post-commit promotes it to PENDING_MAIN_REVIEW), FAILED sub_a.item_id must still
+    // short-circuit queued SUB-B during follow-up auto-dispatch.
+    let _ = repo
+        .apply_task_item_action(
+            &sub_a.subsession.item_id,
+            TaskItemAction::Retry,
+            Some("simulate running+failed race window"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        repo.mark_managed_subsession_running(&ws.workspace_id, &sub_a.subsession.subsession_id)
+            .await
+            .unwrap()
+    );
+    let race_epoch = repo
+        .get_workspace(&ws.workspace_id)
+        .await
+        .unwrap()
+        .current_epoch;
+    assert!(
+        repo.mark_item_dispatch_failed(
+            &ws.workspace_id,
+            &sub_a.subsession.item_id,
+            race_epoch,
+            "node n1 (400): bad-prof",
+        )
+        .await
+        .unwrap()
+    );
+    let aux_skip_item: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, main_task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: Some("ITM-AUX-SKIP-RACE".into()),
+            step_index: Some(91),
+            name: "Aux Skip Trigger".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "mock-acp",
+                "session_key": "sub-auxskip",
+                "session_mode": "SINGLE_TURN",
+                "prompt": "aux skip",
+                "auto_dispatch": false,
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/items/{}/actions",
+            aux_skip_item.item_id
+        ))
+        .bearer_auth(adm)
+        .json(&TaskItemActionRequest {
+            action: TaskItemAction::Skip,
+            reason: Some("trigger follow-up dispatch during RUNNING+FAILED window".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !executed_items
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(iid, _)| iid == &sub_b.subsession.item_id),
+        "SUB-B must remain short-circuited while SUB-A is RUNNING with FAILED task item"
+    );
+    assert!(
+        repo.mark_managed_subsession_pending_review(
+            &ws.workspace_id,
+            &sub_a.subsession.subsession_id,
+            &sub_a.subsession.item_id,
+            Some("node n1 (400): bad-prof"),
+        )
+        .await
+        .unwrap()
     );
 
     // Simulate stalled REVIEWING pointing to terminal/skipped review_item_id.

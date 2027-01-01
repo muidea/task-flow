@@ -1574,6 +1574,13 @@ impl StateLedgerHandler {
                 let _ = lease
                     .fail_main_subsession_reclaim(&item.workspace_id, &item.item_id, note)
                     .await;
+                let _ = crate::subsession_lifecycle::rollback_reviewing_managed_subsessions_for_review_item(
+                    &lease,
+                    &item.workspace_id,
+                    &item.item_id,
+                    Some(note),
+                )
+                .await;
                 skip_reconcile_info = Some((
                     item.workspace_id.clone(),
                     item.item_id.clone(),
@@ -4173,11 +4180,10 @@ async fn dispatch_next_runnable_item_unlocked_with_freshness(
             .unwrap_or_default();
         let mut has_failed_unreviewed_sub = false;
         for sub in managed_subs {
-            if !matches!(
+            if matches!(
                 sub.status,
-                taskflow_proto::ManagedSubsessionStatus::PendingMainReview
-                    | taskflow_proto::ManagedSubsessionStatus::Reviewing
-                    | taskflow_proto::ManagedSubsessionStatus::Failed
+                taskflow_proto::ManagedSubsessionStatus::Accepted
+                    | taskflow_proto::ManagedSubsessionStatus::Destroyed
             ) {
                 continue;
             }

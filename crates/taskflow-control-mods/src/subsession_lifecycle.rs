@@ -1319,33 +1319,46 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
     }
     let claimed_ids: Vec<String> = claimed.iter().map(|d| d.draft_id.clone()).collect();
 
-    let agent_profile = if ws
-        .default_acp_profile
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        crate::control_http::resolve_latest_main_acp_profile(&lease, Some(&ws), &ws_items).await
-    } else if let Some((_, cfg)) = crate::control_http::find_latest_main_acp_item(&ws_items)
-        && !cfg.agent_profile.trim().is_empty()
-    {
-        cfg.agent_profile.trim().to_string()
-    } else if let Some(p) = claimed.iter().find_map(|d| {
-        d.dispatched_item_id
+    let preferred_draft_profile = if crate::control_http::find_latest_main_acp_item(&ws_items)
+        .is_none()
+        && ws
+            .default_acp_profile
             .as_deref()
-            .and_then(|iid| ws_items.iter().find(|it| it.item_id == iid))
-            .and_then(|it| it.acp_driver_config().map(|c| c.agent_profile))
-            .filter(|s| !s.trim().is_empty())
-    }) {
-        p
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        claimed.iter().find_map(|d| {
+            d.dispatched_item_id
+                .as_deref()
+                .and_then(|iid| ws_items.iter().find(|it| it.item_id == iid))
+                .and_then(|it| it.acp_driver_config().map(|c| c.agent_profile))
+                .filter(|s| !s.trim().is_empty())
+        })
     } else {
-        crate::control_http::resolve_effective_acp_profile(
+        None
+    };
+    let agent_profile =
+        match crate::control_http::resolve_and_validate_fallback_acp_profile_for_node(
             &lease,
-            None,
-            Some(&ws),
-            ws.assigned_node_id.as_deref(),
+            transport,
+            &ws,
+            &ws_items,
+            preferred_draft_profile.as_deref(),
         )
         .await
-    };
+        {
+            Ok(p) => p,
+            Err(_) => match preferred_draft_profile {
+                Some(p) => p,
+                None => {
+                    crate::control_http::resolve_latest_main_acp_profile(
+                        &lease,
+                        Some(&ws),
+                        &ws_items,
+                    )
+                    .await
+                }
+            },
+        };
 
     let prompt = build_main_subsession_reclaim_prompt(&lease, &msg.workspace_id, &claimed).await;
     let sys_ctx = build_workspace_subsession_status_context(&lease, &msg.workspace_id)
@@ -2842,20 +2855,42 @@ async fn trigger_main_review_for_managed_subsessions_locked(
     if ws_items.iter().any(|it| it.is_blocking_serial_dispatch()) {
         return None;
     }
-    let (sub, sub_item) = pending.into_iter().find_map(|cand| {
-        let it = ws_items.iter().find(|it| it.item_id == cand.item_id)?;
-        if matches!(
-            it.status,
-            TaskItemStatus::Completed | TaskItemStatus::Failed | TaskItemStatus::Skipped
-        ) {
-            Some((cand, it.clone()))
-        } else {
-            None
-        }
-    })?;
+    let mut terminal: Vec<_> = pending
+        .into_iter()
+        .filter_map(|cand| {
+            let it = ws_items.iter().find(|it| it.item_id == cand.item_id)?;
+            if matches!(
+                it.status,
+                TaskItemStatus::Completed | TaskItemStatus::Failed | TaskItemStatus::Skipped
+            ) {
+                Some((cand, it.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let (sub, sub_item) = if ws.status == WorkspaceStatus::Blocked {
+        terminal
+            .iter()
+            .position(|(_, it)| it.status == TaskItemStatus::Failed)
+            .map(|idx| terminal.remove(idx))
+            .or_else(|| terminal.into_iter().next())
+    } else {
+        terminal.into_iter().next()
+    }?;
 
     let agent_profile =
-        crate::control_http::resolve_latest_main_acp_profile(&lease, Some(&ws), &ws_items).await;
+        match crate::control_http::resolve_and_validate_fallback_acp_profile_for_node(
+            &lease, transport, &ws, &ws_items, None,
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(_) => {
+                crate::control_http::resolve_latest_main_acp_profile(&lease, Some(&ws), &ws_items)
+                    .await
+            }
+        };
 
     let prompt = build_managed_subsession_review_prompt(&sub, Some(&sub_item), &ws);
     let sys_ctx = build_workspace_subsession_status_context(&lease, workspace_id)
@@ -2900,17 +2935,7 @@ async fn trigger_main_review_for_managed_subsessions_locked(
     };
     let created_new_item = !reused_idle && !ws_items.iter().any(|it| it.item_id == item.item_id);
 
-    let allow_blocked = ws.status == WorkspaceStatus::Blocked
-        && sub_item.status == TaskItemStatus::Failed
-        && !ws_items
-            .iter()
-            .any(|it| it.item_id != sub.item_id && it.status == TaskItemStatus::Failed);
-    if ws.status == WorkspaceStatus::Blocked && !allow_blocked {
-        if created_new_item {
-            let _ = lease.delete_task_item(&item.item_id).await;
-        }
-        return None;
-    }
+    let allow_blocked = ws.status == WorkspaceStatus::Blocked;
 
     if let Ok(false) = lease
         .mark_managed_subsession_reviewing(workspace_id, &sub.subsession_id, &item.item_id)

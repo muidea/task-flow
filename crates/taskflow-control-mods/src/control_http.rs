@@ -13446,38 +13446,14 @@ async fn create_managed_subsession(
         )
         .await?
     } else {
-        let candidate = resolve_latest_main_acp_profile(&lease, Some(&ws), &ws_items).await;
-        match canonicalize_and_validate_acp_profile_for_node(
+        resolve_and_validate_fallback_acp_profile_for_node(
             &lease,
             &s.transport,
+            &ws,
+            &ws_items,
             None,
-            ws.assigned_node_id.as_deref(),
-            &candidate,
         )
-        .await
-        {
-            Ok(canonical) => canonical,
-            Err(first_err) => {
-                let fallback = resolve_effective_acp_profile(
-                    &lease,
-                    None,
-                    Some(&ws),
-                    ws.assigned_node_id.as_deref(),
-                )
-                .await;
-                if fallback.eq_ignore_ascii_case(&candidate) {
-                    return Err(first_err);
-                }
-                canonicalize_and_validate_acp_profile_for_node(
-                    &lease,
-                    &s.transport,
-                    None,
-                    ws.assigned_node_id.as_deref(),
-                    &fallback,
-                )
-                .await?
-            }
-        }
+        .await?
     };
 
     let subsession_id = format!(
@@ -13921,37 +13897,15 @@ async fn review_managed_subsession(
                 .and_then(|pi| pi.acp_driver_config())
                 .unwrap_or_default();
             let ws_items = lease.list_workspace_items(&ws_id).await.unwrap_or_default();
-            let rework_profile_candidate = if !prev_cfg.agent_profile.trim().is_empty() {
-                prev_cfg.agent_profile.trim().to_string()
-            } else {
-                resolve_latest_main_acp_profile(&lease, Some(&ws), &ws_items).await
-            };
-            let rework_profile = match canonicalize_and_validate_acp_profile_for_node(
+            let prev_profile = prev_cfg.agent_profile.trim();
+            let rework_profile = resolve_and_validate_fallback_acp_profile_for_node(
                 &lease,
                 &s.transport,
-                None,
-                ws.assigned_node_id.as_deref(),
-                &rework_profile_candidate,
+                &ws,
+                &ws_items,
+                (!prev_profile.is_empty()).then_some(prev_profile),
             )
-            .await
-            {
-                Ok(canonical) => canonical,
-                Err(first_err) => {
-                    let fallback =
-                        resolve_latest_main_acp_profile(&lease, Some(&ws), &ws_items).await;
-                    if fallback.eq_ignore_ascii_case(&rework_profile_candidate) {
-                        return Err(first_err);
-                    }
-                    canonicalize_and_validate_acp_profile_for_node(
-                        &lease,
-                        &s.transport,
-                        None,
-                        ws.assigned_node_id.as_deref(),
-                        &fallback,
-                    )
-                    .await?
-                }
-            };
+            .await?;
             if let Some(ref pi) = prev_item
                 && matches!(
                     pi.status,
@@ -14762,6 +14716,16 @@ pub(crate) async fn resolve_latest_main_acp_profile(
     ws: Option<&Workspace>,
     ws_items: &[TaskItem],
 ) -> String {
+    let latest_main = find_latest_main_acp_item(ws_items);
+    if let Some((it, cfg)) = latest_main.as_ref()
+        && matches!(
+            it.status,
+            TaskItemStatus::Running | TaskItemStatus::AwaitingInput | TaskItemStatus::SessionIdle
+        )
+        && !cfg.agent_profile.trim().is_empty()
+    {
+        return cfg.agent_profile.trim().to_string();
+    }
     if let Some(p) = ws
         .and_then(|w| w.default_acp_profile.as_deref())
         .map(str::trim)
@@ -14769,13 +14733,73 @@ pub(crate) async fn resolve_latest_main_acp_profile(
     {
         return p.to_string();
     }
-    if let Some((_, cfg)) = find_latest_main_acp_item(ws_items)
+    if let Some((_, cfg)) = latest_main
         && !cfg.agent_profile.trim().is_empty()
     {
         return cfg.agent_profile.trim().to_string();
     }
     let pref_node = ws.and_then(|w| w.assigned_node_id.as_deref());
-    resolve_effective_acp_profile(lease, None, ws, pref_node).await
+    resolve_effective_acp_profile(lease, None, None, pref_node).await
+}
+
+pub(crate) async fn resolve_and_validate_fallback_acp_profile_for_node(
+    lease: &TaskFlowRepo,
+    transport: &AgentTransport,
+    ws: &Workspace,
+    ws_items: &[TaskItem],
+    preferred_first: Option<&str>,
+) -> Result<String, AppHttpError> {
+    let mut candidates: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !list.iter().any(|c| c.eq_ignore_ascii_case(trimmed)) {
+            list.push(trimmed.to_string());
+        }
+    };
+    if let Some(pref) = preferred_first {
+        push_unique(&mut candidates, pref);
+    }
+    let latest_main = find_latest_main_acp_item(ws_items);
+    if let Some((it, cfg)) = latest_main.as_ref()
+        && matches!(
+            it.status,
+            TaskItemStatus::Running | TaskItemStatus::AwaitingInput | TaskItemStatus::SessionIdle
+        )
+    {
+        push_unique(&mut candidates, &cfg.agent_profile);
+    }
+    if let Some(default_prof) = ws.default_acp_profile.as_deref() {
+        push_unique(&mut candidates, default_prof);
+    }
+    if let Some((_, cfg)) = latest_main.as_ref() {
+        push_unique(&mut candidates, &cfg.agent_profile);
+    }
+    let node_effective =
+        resolve_effective_acp_profile(lease, None, None, ws.assigned_node_id.as_deref()).await;
+    push_unique(&mut candidates, &node_effective);
+
+    let mut first_err: Option<AppHttpError> = None;
+    for cand in candidates {
+        match canonicalize_and_validate_acp_profile_for_node(
+            lease,
+            transport,
+            None,
+            ws.assigned_node_id.as_deref(),
+            &cand,
+        )
+        .await
+        {
+            Ok(canonical) => return Ok(canonical),
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    Err(first_err.unwrap_or_else(|| {
+        TaskFlowError::InvalidRequest("agent_profile cannot be empty".into()).into()
+    }))
 }
 
 pub(crate) async fn canonicalize_and_validate_acp_profile_for_node(
