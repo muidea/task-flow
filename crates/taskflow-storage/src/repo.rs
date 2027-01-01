@@ -8597,6 +8597,7 @@ impl TaskFlowRepo {
             r#"
             UPDATE task_items
             SET status = 'RUNNING',
+                last_error = NULL,
                 started_at = COALESCE(started_at, ?),
                 updated_at = ?
             WHERE item_id = ?
@@ -8631,6 +8632,108 @@ impl TaskFlowRepo {
             crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id)
                 .await?;
         }
+        tx.commit().await.map_err(db_err)?;
+        Ok(changed)
+    }
+
+    pub async fn mark_item_dispatch_failed(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+        expected_epoch: i64,
+        error_message: &str,
+    ) -> TaskFlowResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let ws_row: Option<(i64, String)> =
+            sqlx::query_as("SELECT current_epoch, status FROM workspaces WHERE workspace_id = ?")
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let Some((cur_epoch, ws_status)) = ws_row else {
+            return Ok(false);
+        };
+        if cur_epoch != expected_epoch
+            || !matches!(ws_status.as_str(), "IDLE" | "ACTIVE" | "BLOCKED")
+        {
+            return Ok(false);
+        }
+        let cur_item_row: Option<(String,)> =
+            sqlx::query_as("SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?")
+                .bind(item_id)
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let Some((cur_item_status,)) = cur_item_row else {
+            return Ok(false);
+        };
+        if !TaskItemStatus::parse(&cur_item_status).is_some_and(|st| {
+            crate::fsm::can_transition_task_item_status(
+                st,
+                TaskItemStatus::Failed,
+                crate::fsm::ItemTransitionSource::ControlDispatch,
+            )
+        }) {
+            return Ok(false);
+        }
+        let now = now_utc_str();
+        let res = sqlx::query(
+            r#"
+            UPDATE task_items
+            SET status = 'FAILED',
+                last_error = ?,
+                completed_at = COALESCE(completed_at, ?),
+                updated_at = ?
+            WHERE item_id = ?
+              AND workspace_id = ?
+              AND status IN ('READY', 'PENDING')
+            "#,
+        )
+        .bind(error_message)
+        .bind(&now)
+        .bind(&now)
+        .bind(item_id)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let changed = res.rows_affected() == 1;
+        if changed {
+            self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+            crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id)
+                .await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(changed)
+    }
+
+    pub async fn set_task_item_dispatch_warning(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+        warning: Option<&str>,
+    ) -> TaskFlowResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        let res = sqlx::query(
+            r#"
+            UPDATE task_items
+            SET last_error = ?,
+                updated_at = ?
+            WHERE item_id = ?
+              AND workspace_id = ?
+              AND status IN ('READY', 'PENDING')
+            "#,
+        )
+        .bind(warning)
+        .bind(&now)
+        .bind(item_id)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let changed = res.rows_affected() == 1;
         tx.commit().await.map_err(db_err)?;
         Ok(changed)
     }
@@ -8786,12 +8889,24 @@ impl TaskFlowRepo {
             .is_some())
     }
 
-    /// Transitions a reused `SESSION_IDLE` ACP item to `RUNNING` and returns the workspace's
-    /// updated `runtime_seq` reservation (or `None` if the item/workspace is not eligible).
     pub async fn mark_session_idle_item_running_seq(
         &self,
         workspace_id: &str,
         item_id: &str,
+    ) -> TaskFlowResult<Option<u64>> {
+        self.mark_session_idle_item_running_seq_with_options(workspace_id, item_id, false)
+            .await
+    }
+
+    /// Transitions a reused `SESSION_IDLE` ACP item to `RUNNING` and returns the workspace's
+    /// updated `runtime_seq` reservation (or `None` if the item/workspace is not eligible).
+    /// When `allow_blocked` is true, permits waking a `main` `SESSION_IDLE` item on a `BLOCKED`
+    /// workspace (e.g., to review a failed managed subsession without clearing its `FAILED` state).
+    pub async fn mark_session_idle_item_running_seq_with_options(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+        allow_blocked: bool,
     ) -> TaskFlowResult<Option<u64>> {
         let mut tx = self.begin_write().await?;
         let ws_row: Option<(String,)> =
@@ -8803,7 +8918,9 @@ impl TaskFlowRepo {
         let Some((ws_status,)) = ws_row else {
             return Ok(None);
         };
-        if !matches!(ws_status.as_str(), "IDLE" | "ACTIVE" | "COMPLETED") {
+        let ws_status_allowed = matches!(ws_status.as_str(), "IDLE" | "ACTIVE" | "COMPLETED")
+            || (allow_blocked && ws_status == "BLOCKED");
+        if !ws_status_allowed {
             return Ok(None);
         }
         let cur_item_row: Option<(String, String, Option<String>, Option<String>)> =

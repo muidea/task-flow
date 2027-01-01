@@ -12389,7 +12389,7 @@ fn infer_active_governance_profile_slugs(
 
 fn build_main_orchestration_prompt_hint(ws_id: &str) -> String {
     format!(
-        "[TaskFlow Controlled Subsession Orchestration]\n- Controlled isolated subsessions (`sub-*`) can ONLY be created, dispatched, and reviewed by you (`main`) via Control API (`$TASKFLOW_CONTROL_API_URL`, header `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN`):\n  * Create & execute: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions` with `{{\"title\":\"...\",\"goal\":\"...\",\"prompt\":\"...\",\"context_brief\":\"...\",\"context_files\":[...],\"agent_profile\":\"...\",\"model\":\"...\"}}` (writes `subsessions/<sub_id>/BRIEF.md` and dispatches serial item).\n  * List & status: `GET $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions`.\n  * Review outcome & accept/rework: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions/<sub_id>/review` with `{{\"decision\":\"ACCEPT\"|\"REWORK\",\"note\":\"...\",\"rework_instruction\":\"...\"}}` (`ACCEPT` immediately destroys the ephemeral `sub-*` session; `REWORK` schedules a follow-up item on the same `sub-*` session).\n- Register a cross-workspace soft todo when human confirmation or extra info is needed: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/todos` with `{{\"kind\":\"PLAN_CONFIRM\"|\"INFO_SUPPLEMENT\",\"title\":\"...\",\"summary\":\"...\",\"options\":[...],\"priority\":\"P1\"}}` (same `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN` header; never include secrets).\n- Create a cross-workspace handoff draft ONLY when confirmed a leftover item cannot be closed inside the current workspace and requires another workspace: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/handoff-drafts` with `{{\"title\":\"...\",\"summary\":\"...\",\"reason_outside_workspace\":\"...\",\"target_workspace_hint\":\"...\",\"action_items\":[...],\"priority\":\"P2\"}}` (same `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN` header; never self-target, never include secrets; omit from `open_items[]` unless current workspace delivery is blocked).\n- Proactively split large cross-module or multi-repo changes (>5 repos or >2000 production lines) into scoped `sub-*` subsessions; keep all sub-session work bounded, review outputs in `subsessions/<sub_id>/`, and never leak runtime secrets.",
+        "[TaskFlow Controlled Subsession Orchestration]\n- Controlled isolated subsessions (`sub-*`) can ONLY be created, dispatched, and reviewed by you (`main`) via Control API (`$TASKFLOW_CONTROL_API_URL`, header `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN`):\n  * Create & execute: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions` with `{{\"title\":\"...\",\"goal\":\"...\",\"prompt\":\"...\",\"context_brief\":\"...\",\"context_files\":[...],\"focus_repos\":[...]}}` (optional `agent_profile`/`model` should be omitted by default to inherit `main`'s active profile/model — never pass display labels with version numbers; optional `trigger_immediately: false` creates a standby item; writes `subsessions/<sub_id>/BRIEF.md`).\n  * Strict single-slot serial contract: calling `POST /subsessions` during an active `main` turn returns `QUEUED_AFTER_CURRENT_TURN`. Immediately END your current `main` turn to yield the execution slot (NEVER use `schedule`/timers/polling inside the same turn). Control will execute `sub-*` and automatically wake `main` to review (`ACCEPT`/`REWORK`) when finished.\n  * Multi-subsession conflict rule: only enqueue multiple `sub-*` subsessions together when they are completely independent with disjoint files/repos. If slices have sequential/layer dependencies, share files, or require intermediate `main` sync steps, dispatch ONE slice/layer at a time and wait for `main` `ACCEPT` before dispatching the next.\n  * List & status: `GET $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions`.\n  * Review outcome & accept/rework: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions/<sub_id>/review` with `{{\"decision\":\"ACCEPT\"|\"REWORK\",\"note\":\"...\",\"rework_instruction\":\"...\"}}` (`ACCEPT` immediately destroys the ephemeral `sub-*` session; `REWORK` schedules a follow-up item on the same `sub-*` session).\n- Register a cross-workspace soft todo when human confirmation or extra info is needed: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/todos` with `{{\"kind\":\"PLAN_CONFIRM\"|\"INFO_SUPPLEMENT\",\"title\":\"...\",\"summary\":\"...\",\"options\":[...],\"priority\":\"P1\"}}` (same `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN` header; never include secrets).\n- Create a cross-workspace handoff draft ONLY when confirmed a leftover item cannot be closed inside the current workspace and requires another workspace: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/handoff-drafts` with `{{\"title\":\"...\",\"summary\":\"...\",\"reason_outside_workspace\":\"...\",\"target_workspace_hint\":\"...\",\"action_items\":[...],\"priority\":\"P2\"}}` (same `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN` header; never self-target, never include secrets; omit from `open_items[]` unless current workspace delivery is blocked).\n- Proactively split large cross-module or multi-repo changes (>5 repos or >2000 production lines) into scoped `sub-*` subsessions; keep all sub-session work bounded, review outputs in `subsessions/<sub_id>/`, and never leak runtime secrets.",
         ws_id, ws_id, ws_id, ws_id, ws_id
     )
 }
@@ -52372,6 +52372,23 @@ for line in sys.stdin:
         let hint = super::build_main_orchestration_prompt_hint("WS-1");
         assert!(hint.contains(">2000 production lines"), "hint was: {hint}");
         assert!(hint.contains("sub-*"), "hint was: {hint}");
+        assert!(hint.contains("focus_repos"), "hint was: {hint}");
+        assert!(
+            hint.contains("QUEUED_AFTER_CURRENT_TURN"),
+            "hint must explain serial deferral: {hint}"
+        );
+        assert!(
+            hint.contains("NEVER use `schedule`"),
+            "hint must forbid in-turn polling: {hint}"
+        );
+        assert!(
+            hint.contains("optional `agent_profile`/`model` should be omitted"),
+            "hint must mark profile/model optional: {hint}"
+        );
+        assert!(
+            hint.contains("disjoint files/repos"),
+            "hint must explain multi-subsession conflict boundary: {hint}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

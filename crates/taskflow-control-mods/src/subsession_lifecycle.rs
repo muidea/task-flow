@@ -1085,6 +1085,26 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         pending.retain(|d| filter_set.contains(d.draft_id.as_str()));
     }
     if pending.is_empty() {
+        if !msg.destroy_only
+            && msg.draft_ids.is_none()
+            && let Some(review_item_id) =
+                Box::pin(trigger_main_review_for_managed_subsessions_locked(
+                    repo_handle,
+                    git_handle,
+                    transport,
+                    control_advertise_url,
+                    &msg.workspace_id,
+                ))
+                .await
+        {
+            return Ok(ReclaimWorkspaceSubsessionsResponse {
+                workspace_id: msg.workspace_id,
+                triggered_main_reclaim_draft_ids: Vec::new(),
+                swept_destroyed_session_keys,
+                main_review_item_id: Some(review_item_id),
+                status: "MANAGED_SUBSESSION_REVIEW_TRIGGERED".to_string(),
+            });
+        }
         let status = if swept_destroyed_session_keys.is_empty() {
             "NOOP"
         } else {
@@ -1211,31 +1231,32 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
     }
     let claimed_ids: Vec<String> = claimed.iter().map(|d| d.draft_id.clone()).collect();
 
-    let agent_profile = match ws_items
-        .iter()
-        .find_map(|it| {
-            let cfg = it.acp_driver_config()?;
-            if cfg.session_key.as_deref().unwrap_or("main") == "main" {
-                Some(cfg.agent_profile)
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            claimed.iter().find_map(|d| {
-                d.dispatched_item_id
-                    .as_deref()
-                    .and_then(|iid| ws_items.iter().find(|it| it.item_id == iid))
-                    .and_then(|it| it.acp_driver_config().map(|c| c.agent_profile))
-            })
-        }) {
-        Some(p) => p,
-        None => {
-            let ws_opt = lease.get_workspace(&msg.workspace_id).await.ok();
-            let pref = ws_opt.as_ref().and_then(|w| w.assigned_node_id.as_deref());
-            crate::control_http::resolve_effective_acp_profile(&lease, None, ws_opt.as_ref(), pref)
-                .await
-        }
+    let agent_profile = if ws
+        .default_acp_profile
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        crate::control_http::resolve_latest_main_acp_profile(&lease, Some(&ws), &ws_items).await
+    } else if let Some((_, cfg)) = crate::control_http::find_latest_main_acp_item(&ws_items)
+        && !cfg.agent_profile.trim().is_empty()
+    {
+        cfg.agent_profile.trim().to_string()
+    } else if let Some(p) = claimed.iter().find_map(|d| {
+        d.dispatched_item_id
+            .as_deref()
+            .and_then(|iid| ws_items.iter().find(|it| it.item_id == iid))
+            .and_then(|it| it.acp_driver_config().map(|c| c.agent_profile))
+            .filter(|s| !s.trim().is_empty())
+    }) {
+        p
+    } else {
+        crate::control_http::resolve_effective_acp_profile(
+            &lease,
+            None,
+            Some(&ws),
+            ws.assigned_node_id.as_deref(),
+        )
+        .await
     };
 
     let prompt = build_main_subsession_reclaim_prompt(&lease, &msg.workspace_id, &claimed).await;
@@ -1330,6 +1351,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         sys_ctx.as_deref(),
         "main-reclaim",
         Some(&review_turn_id),
+        false,
     ))
     .await;
 
@@ -1387,6 +1409,7 @@ async fn dispatch_prepared_main_turn_unlocked(
     sys_ctx: Option<&str>,
     idem_prefix: &str,
     turn_id: Option<&str>,
+    allow_blocked: bool,
 ) -> TaskFlowResult<MainWakeOutcome> {
     let lease = repo_handle
         .acquire()
@@ -1410,13 +1433,11 @@ async fn dispatch_prepared_main_turn_unlocked(
             .await
             .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
             .unwrap_or(true);
-        if ws_latest.assigned_node_id.as_deref() != Some(node_id)
-            || !matches!(
-                ws_latest.status,
-                WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::Completed
-            )
-            || has_blocking
-        {
+        let ws_status_ok = matches!(
+            ws_latest.status,
+            WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::Completed
+        ) || (allow_blocked && ws_latest.status == WorkspaceStatus::Blocked);
+        if ws_latest.assigned_node_id.as_deref() != Some(node_id) || !ws_status_ok || has_blocking {
             return Ok(MainWakeOutcome::Deferred("DEFERRED_WORKSPACE_BUSY"));
         }
 
@@ -1450,7 +1471,11 @@ async fn dispatch_prepared_main_turn_unlocked(
         sync_pending_workspace_resources_if_needed(repo_handle, transport, &ws_latest, ep).await;
 
         let marked_running_seq = lease
-            .mark_session_idle_item_running_seq(workspace_id, &updated_item.item_id)
+            .mark_session_idle_item_running_seq_with_options(
+                workspace_id,
+                &updated_item.item_id,
+                allow_blocked,
+            )
             .await
             .ok()
             .flatten();
@@ -1639,13 +1664,11 @@ async fn dispatch_prepared_main_turn_unlocked(
             .await
             .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
             .unwrap_or(true);
-        if ws_latest.assigned_node_id.as_deref() != Some(node_id)
-            || !matches!(
-                ws_latest.status,
-                WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::Completed
-            )
-            || has_blocking
-        {
+        let ws_status_ok = matches!(
+            ws_latest.status,
+            WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::Completed
+        ) || (allow_blocked && ws_latest.status == WorkspaceStatus::Blocked);
+        if ws_latest.assigned_node_id.as_deref() != Some(node_id) || !ws_status_ok || has_blocking {
             return Ok(MainWakeOutcome::Deferred("DEFERRED_WORKSPACE_BUSY"));
         }
     } else {
@@ -2635,7 +2658,7 @@ fn build_managed_subsession_review_prompt(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn trigger_main_review_for_managed_subsessions(
+pub(crate) async fn trigger_main_review_for_managed_subsessions(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     transport: &AgentTransport,
@@ -2648,8 +2671,25 @@ async fn trigger_main_review_for_managed_subsessions(
     else {
         return;
     };
+    let _ = Box::pin(trigger_main_review_for_managed_subsessions_locked(
+        repo_handle,
+        git_handle,
+        transport,
+        control_advertise_url,
+        workspace_id,
+    ))
+    .await;
+}
+
+async fn trigger_main_review_for_managed_subsessions_locked(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    transport: &AgentTransport,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+) -> Option<String> {
     let Ok(lease) = repo_handle.acquire() else {
-        return;
+        return None;
     };
     let _ = lease
         .wait_workspace_post_turn_closure_clear(
@@ -2665,28 +2705,24 @@ async fn trigger_main_review_for_managed_subsessions(
             .flatten()
             .is_some()
     {
-        return;
+        return None;
     }
     let pending = lease
         .list_pending_review_managed_subsessions(workspace_id)
         .await
         .unwrap_or_default();
-    let Some(sub) = pending.into_iter().next() else {
-        return;
-    };
+    let sub = pending.into_iter().next()?;
 
-    let Ok(mut ws) = lease.get_workspace(workspace_id).await else {
-        return;
+    let Ok(ws) = lease.get_workspace(workspace_id).await else {
+        return None;
     };
     if matches!(
         ws.status,
         WorkspaceStatus::Unbound | WorkspaceStatus::Migrating | WorkspaceStatus::Paused
     ) {
-        return;
+        return None;
     }
-    let Some(node_id) = ws.assigned_node_id.clone() else {
-        return;
-    };
+    let node_id = ws.assigned_node_id.clone()?;
     if lease
         .get_active_blocking_upgrade_job(UpdateRole::Agent, &node_id)
         .await
@@ -2694,10 +2730,10 @@ async fn trigger_main_review_for_managed_subsessions(
         .flatten()
         .is_some()
     {
-        return;
+        return None;
     }
     let Ok(node_view) = lease.get_node(&node_id).await else {
-        return;
+        return None;
     };
     let ep = node_view.node.endpoint.trim();
     if ep.is_empty()
@@ -2706,7 +2742,7 @@ async fn trigger_main_review_for_managed_subsessions(
         || node_view.node.health_status != NodeHealthStatus::Healthy
         || !transport.is_tunnel_connected(&node_id).await
     {
-        return;
+        return None;
     }
 
     let ws_items = lease
@@ -2714,32 +2750,15 @@ async fn trigger_main_review_for_managed_subsessions(
         .await
         .unwrap_or_default();
     if ws_items.iter().any(|it| it.is_blocking_serial_dispatch()) {
-        return;
+        return None;
     }
     let sub_item = ws_items
         .iter()
         .find(|it| it.item_id == sub.item_id)
         .cloned();
 
-    let agent_profile = match ws_items.iter().find_map(|it| {
-        let cfg = it.acp_driver_config()?;
-        if cfg.session_key.as_deref().unwrap_or("main") == "main" {
-            Some(cfg.agent_profile)
-        } else {
-            None
-        }
-    }) {
-        Some(p) => p,
-        None => {
-            crate::control_http::resolve_effective_acp_profile(
-                &lease,
-                None,
-                Some(&ws),
-                ws.assigned_node_id.as_deref(),
-            )
-            .await
-        }
-    };
+    let agent_profile =
+        crate::control_http::resolve_latest_main_acp_profile(&lease, Some(&ws), &ws_items).await;
 
     let prompt = build_managed_subsession_review_prompt(&sub, sub_item.as_ref(), &ws);
     let sys_ctx = build_workspace_subsession_status_context(&lease, workspace_id)
@@ -2762,7 +2781,7 @@ async fn trigger_main_review_for_managed_subsessions(
             .flatten()
             .is_some()
     {
-        return;
+        return None;
     }
 
     let Ok((task, item, reused_idle)) = lease
@@ -2780,35 +2799,22 @@ async fn trigger_main_review_for_managed_subsessions(
         )
         .await
     else {
-        return;
+        return None;
     };
     let created_new_item = !reused_idle && !ws_items.iter().any(|it| it.item_id == item.item_id);
 
-    if !reused_idle
-        && ws.status == WorkspaceStatus::Blocked
-        && let Some(ref failed_it) = sub_item
-        && failed_it.status == TaskItemStatus::Failed
-    {
-        let has_other_failed = ws_items
+    let allow_blocked = ws.status == WorkspaceStatus::Blocked
+        && sub_item
+            .as_ref()
+            .is_some_and(|it| it.status == TaskItemStatus::Failed)
+        && !ws_items
             .iter()
-            .any(|it| it.item_id != failed_it.item_id && it.status == TaskItemStatus::Failed);
-        if !has_other_failed {
-            let _ = lease
-                .apply_task_item_action(
-                    &failed_it.item_id,
-                    TaskItemAction::Skip,
-                    Some("managed subsession failure handed back to main review"),
-                )
-                .await;
-            ws = lease.get_workspace(workspace_id).await.unwrap_or(ws);
-        }
-    }
-
-    if !reused_idle && ws.status == WorkspaceStatus::Blocked {
+            .any(|it| it.item_id != sub.item_id && it.status == TaskItemStatus::Failed);
+    if ws.status == WorkspaceStatus::Blocked && !allow_blocked {
         if created_new_item {
             let _ = lease.delete_task_item(&item.item_id).await;
         }
-        return;
+        return None;
     }
 
     if let Ok(false) = lease
@@ -2818,7 +2824,7 @@ async fn trigger_main_review_for_managed_subsessions(
         if created_new_item {
             let _ = lease.delete_task_item(&item.item_id).await;
         }
-        return;
+        return None;
     }
 
     let wake_res = Box::pin(dispatch_prepared_main_turn_unlocked(
@@ -2836,11 +2842,12 @@ async fn trigger_main_review_for_managed_subsessions(
         sys_ctx.as_deref(),
         "sub-review",
         None,
+        allow_blocked,
     ))
     .await;
 
     match wake_res {
-        Ok(MainWakeOutcome::Dispatched(_)) => {}
+        Ok(MainWakeOutcome::Dispatched(review_item_id)) => Some(review_item_id),
         Ok(MainWakeOutcome::Deferred(_)) | Err(_) => {
             if created_new_item {
                 let _ = lease.delete_task_item(&item.item_id).await;
@@ -2853,6 +2860,7 @@ async fn trigger_main_review_for_managed_subsessions(
                     None,
                 )
                 .await;
+            None
         }
     }
 }
@@ -3065,6 +3073,30 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
         item_status,
         TaskItemStatus::Failed | TaskItemStatus::Skipped
     ) {
+        if let Ok(Some(sub)) = lease
+            .find_managed_subsession_by_item_id(workspace_id, active_item_id)
+            .await
+        {
+            let _ = lease
+                .mark_managed_subsession_pending_review(
+                    workspace_id,
+                    &sub.subsession_id,
+                    active_item_id,
+                    last_error,
+                )
+                .await;
+            Box::pin(trigger_main_review_for_managed_subsessions(
+                repo_handle,
+                git_handle,
+                transport,
+                control_advertise_url,
+                inflight_reclaims,
+                dispatch_locks,
+                workspace_id,
+            ))
+            .await;
+            return;
+        }
         let note = last_error
             .map(str::trim)
             .filter(|s| !s.is_empty())

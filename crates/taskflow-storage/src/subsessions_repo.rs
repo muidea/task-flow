@@ -261,10 +261,11 @@ impl TaskFlowRepo {
             r#"
             UPDATE workspace_managed_subsessions
             SET status = 'PENDING_MAIN_REVIEW',
+                review_item_id = NULL,
                 review_note = COALESCE(?, review_note),
                 updated_at = ?
             WHERE workspace_id = ? AND subsession_id = ? AND item_id = ?
-              AND status IN ('PENDING', 'RUNNING', 'REWORK_REQUESTED', 'FAILED')
+              AND status IN ('PENDING', 'RUNNING', 'REWORK_REQUESTED', 'FAILED', 'REVIEWING')
             "#,
         )
         .bind(review_note)

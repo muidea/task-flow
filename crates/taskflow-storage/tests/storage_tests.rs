@@ -8526,6 +8526,39 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
             .await
             .unwrap()
     );
+    // Rollback from REVIEWING -> PENDING_MAIN_REVIEW must succeed and clear review_item_id.
+    assert!(
+        repo.mark_managed_subsession_pending_review(
+            &ws.workspace_id,
+            "SUB-TEST-1",
+            "ITM-SUB-1",
+            Some("wake deferred"),
+        )
+        .await
+        .unwrap()
+    );
+    let rolled_back = repo
+        .get_managed_subsession(&ws.workspace_id, "SUB-TEST-1")
+        .await
+        .unwrap();
+    assert_eq!(
+        rolled_back.status,
+        taskflow_proto::ManagedSubsessionStatus::PendingMainReview
+    );
+    assert!(rolled_back.review_item_id.is_none());
+    let pending_ws = repo
+        .list_workspaces_with_pending_subsession_work()
+        .await
+        .unwrap();
+    assert!(
+        pending_ws.contains(&ws.workspace_id),
+        "PENDING_MAIN_REVIEW managed subsession must surface in list_workspaces_with_pending_subsession_work: {pending_ws:?}"
+    );
+    assert!(
+        repo.mark_managed_subsession_reviewing(&ws.workspace_id, "SUB-TEST-1", "ITM-REV-2")
+            .await
+            .unwrap()
+    );
     let reworked = repo
         .record_managed_subsession_rework(
             &ws.workspace_id,
@@ -8563,6 +8596,191 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
         taskflow_proto::ManagedSubsessionStatus::Destroyed
     );
     assert!(destroyed.destroyed_at.is_some());
+
+    // 4b) Dispatch warning and permanent 4xx dispatch failure helpers.
+    let warn_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-DISP-FAIL".into()),
+                step_index: Some(9),
+                depends_on: vec![],
+                name: "Dispatch Fail Item".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "sub-dispfail",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": "do work",
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        repo.set_task_item_dispatch_warning(
+            &ws.workspace_id,
+            &warn_item.item_id,
+            Some("freshness blocked"),
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        repo.get_task_item(&warn_item.item_id)
+            .await
+            .unwrap()
+            .last_error
+            .as_deref(),
+        Some("freshness blocked")
+    );
+    let cur_epoch = repo
+        .get_workspace(&ws.workspace_id)
+        .await
+        .unwrap()
+        .current_epoch;
+    let main_idle = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-MAIN-IDLE-BLK".into()),
+                step_index: Some(10),
+                depends_on: vec![],
+                name: "Main Idle For Blocked Wake".into(),
+                exec_type: "ACP".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "main",
+                    "session_mode": "MULTI_TURN",
+                    "prompt": "main loop",
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        repo.mark_item_dispatched_running(&ws.workspace_id, &main_idle.item_id, cur_epoch)
+            .await
+            .unwrap()
+    );
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: cur_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(main_idle.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            disk_quota_exceeded: false,
+            last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        repo.mark_item_dispatch_failed(
+            &ws.workspace_id,
+            &warn_item.item_id,
+            cur_epoch,
+            "node n1 (400): bad profile",
+        )
+        .await
+        .unwrap()
+    );
+    let failed_it = repo.get_task_item(&warn_item.item_id).await.unwrap();
+    assert_eq!(failed_it.status, TaskItemStatus::Failed);
+    assert_eq!(
+        failed_it.last_error.as_deref(),
+        Some("node n1 (400): bad profile")
+    );
+    assert!(failed_it.completed_at.is_some());
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id).await.unwrap().status,
+        WorkspaceStatus::Blocked
+    );
+    assert!(
+        repo.mark_session_idle_item_running_seq(&ws.workspace_id, &main_idle.item_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.mark_session_idle_item_running_seq_with_options(
+            &ws.workspace_id,
+            &main_idle.item_id,
+            true,
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    assert_eq!(
+        repo.get_task_item(&main_idle.item_id).await.unwrap().status,
+        TaskItemStatus::Running
+    );
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id).await.unwrap().status,
+        WorkspaceStatus::Active
+    );
+    assert_eq!(
+        repo.get_task_item(&warn_item.item_id).await.unwrap().status,
+        TaskItemStatus::Failed
+    );
+    assert!(
+        !repo
+            .mark_item_dispatch_failed(
+                &ws.workspace_id,
+                &warn_item.item_id,
+                cur_epoch,
+                "duplicate",
+            )
+            .await
+            .unwrap()
+    );
+    // Clean up test items so later workspace-status assertions in this test stay unaffected.
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: cur_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(main_idle.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            disk_quota_exceeded: false,
+            last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    repo.apply_task_item_action(&warn_item.item_id, TaskItemAction::Skip, Some("cleanup"))
+        .await
+        .unwrap();
 
     // 5) Heartbeat stale-guard on IDLE + non-fencing idle-owner guard on COMPLETED.
     let sibling_item = repo

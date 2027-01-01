@@ -855,6 +855,9 @@ pub struct WorkspaceDetailResponse {
     /// Recent workspace review cycles (newest first, up to 5) for UI evidence rendering.
     #[serde(default)]
     pub review_cycles: Vec<WorkspaceReviewCycle>,
+    /// Controlled isolated subsessions (`sub-*`) created by `main` for this workspace.
+    #[serde(default)]
+    pub managed_subsessions: Vec<crate::WorkspaceManagedSubsession>,
     #[serde(default)]
     pub compact: bool,
     #[serde(default)]

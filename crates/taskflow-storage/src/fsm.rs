@@ -83,7 +83,7 @@ pub fn can_transition_task_item_status(
             (current, next),
             (
                 TaskItemStatus::Pending | TaskItemStatus::Ready,
-                TaskItemStatus::Running
+                TaskItemStatus::Running | TaskItemStatus::Failed
             ) | (TaskItemStatus::SessionIdle, TaskItemStatus::Running)
                 | (TaskItemStatus::Running, TaskItemStatus::SessionIdle)
         ),
@@ -270,6 +270,26 @@ mod tests {
         assert!(can_transition_task_item_status(
             TaskItemStatus::Running,
             TaskItemStatus::SessionIdle,
+            ItemTransitionSource::ControlDispatch
+        ));
+        assert!(can_transition_task_item_status(
+            TaskItemStatus::Pending,
+            TaskItemStatus::Failed,
+            ItemTransitionSource::ControlDispatch
+        ));
+        assert!(can_transition_task_item_status(
+            TaskItemStatus::Ready,
+            TaskItemStatus::Failed,
+            ItemTransitionSource::ControlDispatch
+        ));
+        assert!(!can_transition_task_item_status(
+            TaskItemStatus::Completed,
+            TaskItemStatus::Failed,
+            ItemTransitionSource::ControlDispatch
+        ));
+        assert!(!can_transition_task_item_status(
+            TaskItemStatus::SessionIdle,
+            TaskItemStatus::Failed,
             ItemTransitionSource::ControlDispatch
         ));
         assert!(!can_transition_task_item_status(

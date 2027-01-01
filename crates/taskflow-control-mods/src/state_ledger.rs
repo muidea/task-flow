@@ -1555,7 +1555,7 @@ impl StateLedgerHandler {
             }
         }
 
-        let res = lease
+        let mut res = lease
             .apply_task_item_action(&msg.item_id, msg.req.action, msg.req.reason.as_deref())
             .await;
         let mut follow_up_dispatch_ws: Option<(String, WorkspaceStatus, Option<String>, bool)> =
@@ -1675,7 +1675,84 @@ impl StateLedgerHandler {
             }
         }
         drop(_dispatch_guard);
-        if follow_up_dispatch_ws.is_some() || skip_reconcile_info.is_some() {
+        if let Some((ws_id, _ws_status, pref_opt, only_preferred)) = follow_up_dispatch_ws.clone()
+            && skip_reconcile_info.is_none()
+        {
+            match tokio::time::timeout(
+                Duration::from_secs(12),
+                dispatch_next_runnable_item_inner(
+                    &self.repo_handle,
+                    self.git_handle.as_ref(),
+                    &self.dispatch_locks,
+                    &self.transport,
+                    self.config.control_advertise_url.as_deref(),
+                    &ws_id,
+                    pref_opt.as_deref(),
+                    only_preferred,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(DispatchAttempt::Dispatched)) => {
+                    if let Ok(updated_it) = lease.get_task_item(&msg.item_id).await {
+                        res = Ok(updated_it);
+                    }
+                }
+                Ok(Ok(DispatchAttempt::Busy)) | Ok(Err(TaskFlowError::Conflict(_))) => {
+                    if let Some(pref_id) = pref_opt {
+                        enqueue_deferred_dispatch_map(
+                            &self.deferred_dispatches,
+                            &ws_id,
+                            pref_id,
+                            false,
+                        );
+                    }
+                }
+                Ok(Ok(DispatchAttempt::IdleOrSkipped)) => {
+                    if let Ok(updated_it) = lease.get_task_item(&msg.item_id).await {
+                        res = Ok(updated_it);
+                    }
+                }
+                Ok(Err(err)) => {
+                    if lease
+                        .list_pending_review_managed_subsessions(&ws_id)
+                        .await
+                        .is_ok_and(|v| !v.is_empty())
+                    {
+                        let repo_handle = self.repo_handle.clone();
+                        let git_handle = self.git_handle.clone();
+                        let transport = self.transport.clone();
+                        let advertise_url = self.config.control_advertise_url.clone();
+                        let inflight_reclaims = self.inflight_reclaims.clone();
+                        let dispatch_locks = self.dispatch_locks.clone();
+                        let ws_id_bg = ws_id.clone();
+                        let _ = self.tasks.spawn(move |_cancel| {
+                            Box::pin(async move {
+                                crate::subsession_lifecycle::trigger_main_review_for_managed_subsessions(
+                                    &repo_handle,
+                                    git_handle.as_ref(),
+                                    &transport,
+                                    advertise_url.as_deref(),
+                                    &inflight_reclaims,
+                                    &dispatch_locks,
+                                    &ws_id_bg,
+                                )
+                                .await;
+                                Ok(())
+                            })
+                        });
+                    }
+                    return reply_result::<taskflow_proto::TaskItem>(Err(err));
+                }
+                Err(_elapsed) => {
+                    tracing::warn!(
+                        workspace_id = %ws_id,
+                        item_id = %msg.item_id,
+                        "timed out waiting for immediate item dispatch; continuing in background state"
+                    );
+                }
+            }
+        } else if follow_up_dispatch_ws.is_some() || skip_reconcile_info.is_some() {
             let repo_handle = self.repo_handle.clone();
             let git_handle = self.git_handle.clone();
             let deferred_dispatches = self.deferred_dispatches.clone();
@@ -2764,6 +2841,35 @@ impl StateLedgerHandler {
             only_preferred_for_dispatch,
         ))
         .await;
+        if res.is_err()
+            && lease
+                .list_pending_review_managed_subsessions(&msg.workspace_id)
+                .await
+                .is_ok_and(|v| !v.is_empty())
+        {
+            let repo_handle = self.repo_handle.clone();
+            let git_handle = self.git_handle.clone();
+            let transport = self.transport.clone();
+            let advertise_url = self.config.control_advertise_url.clone();
+            let inflight_reclaims = self.inflight_reclaims.clone();
+            let dispatch_locks = self.dispatch_locks.clone();
+            let ws_id = msg.workspace_id.clone();
+            let _ = self.tasks.spawn(move |_cancel| {
+                Box::pin(async move {
+                    crate::subsession_lifecycle::trigger_main_review_for_managed_subsessions(
+                        &repo_handle,
+                        git_handle.as_ref(),
+                        &transport,
+                        advertise_url.as_deref(),
+                        &inflight_reclaims,
+                        &dispatch_locks,
+                        &ws_id,
+                    )
+                    .await;
+                    Ok(())
+                })
+            });
+        }
         if let Some(ref pref_id) = msg.preferred_item_id
             && matches!(
                 res,
@@ -3171,6 +3277,7 @@ async fn finish_state_commit_post_review(args: StateCommitPostReviewArgs) {
     // Stage 2: Drain queued turns / runnable items ONLY when review barrier is clear.
     let barrier_released =
         review_disposition == crate::review_orchestrator::ReviewCommitDisposition::BarrierReleased;
+    let mut stage2_failed = false;
     if !guard_autofix_triggered
         && review_disposition != crate::review_orchestrator::ReviewCommitDisposition::BarrierHolding
         && !triggered_followup
@@ -3203,6 +3310,7 @@ async fn finish_state_commit_post_review(args: StateCommitPostReviewArgs) {
             }
             break attempt_res;
         };
+        stage2_failed = res.is_err();
         if let Some(pref_id) = deferred_pref
             && matches!(
                 res,
@@ -3345,6 +3453,27 @@ async fn finish_state_commit_post_review(args: StateCommitPostReviewArgs) {
                 req_structured_outcome.as_ref(),
                 req_item_error.as_deref(),
                 reclaimed_main_review,
+            ),
+        )
+        .await;
+    }
+    if stage2_failed
+        && !review_holding
+        && let Ok(lease) = repo_handle.acquire()
+        && lease
+            .list_pending_review_managed_subsessions(&ws_id)
+            .await
+            .is_ok_and(|v| !v.is_empty())
+    {
+        Box::pin(
+            crate::subsession_lifecycle::trigger_main_review_for_managed_subsessions(
+                &repo_handle,
+                git_handle.as_ref(),
+                &transport,
+                advertise_url.as_deref(),
+                &inflight_reclaims,
+                &dispatch_locks,
+                &ws_id,
             ),
         )
         .await;
@@ -3996,6 +4125,31 @@ async fn dispatch_next_runnable_item_unlocked_with_freshness(
     {
         return Ok(DispatchAttempt::IdleOrSkipped);
     }
+    if !only_preferred && preferred_item_id.is_none() {
+        let pending_subs = lease
+            .list_pending_review_managed_subsessions(workspace_id)
+            .await
+            .unwrap_or_default();
+        let mut has_failed_unreviewed_sub = false;
+        for sub in pending_subs {
+            if lease
+                .get_task_item(&sub.item_id)
+                .await
+                .is_ok_and(|it| it.status == TaskItemStatus::Failed)
+            {
+                has_failed_unreviewed_sub = true;
+                break;
+            }
+        }
+        if has_failed_unreviewed_sub {
+            tracing::info!(
+                workspace_id = %workspace_id,
+                next_item_id = %item.item_id,
+                "deferring auto-dispatch of next item until main reviews failed managed subsession"
+            );
+            return Ok(DispatchAttempt::IdleOrSkipped);
+        }
+    }
     if !is_dispatching_review_item {
         let freshness = match precomputed_freshness {
             Some(f) => f,
@@ -4012,6 +4166,10 @@ async fn dispatch_next_runnable_item_unlocked_with_freshness(
             }
         };
         if let Some(ref blocked) = freshness.blocked_reason {
+            let warn_msg = format!("pre-turn freshness barrier blocked: {blocked}");
+            let _ = lease
+                .set_task_item_dispatch_warning(workspace_id, &item.item_id, Some(&warn_msg))
+                .await;
             tracing::warn!(
                 workspace_id = %workspace_id,
                 item_id = %item.item_id,
@@ -4129,12 +4287,49 @@ async fn dispatch_next_runnable_item_unlocked_with_freshness(
             let st = resp.status();
             let body = resp.text().await.unwrap_or_default();
             let err_msg = format!("node {node_id} {exec_path} returned {st}: {body}");
+            let (decoded_err, stored_err) =
+                decode_agent_http_error_with_storage_msg(node_id, st, &body, err_msg);
+            let is_permanent_4xx =
+                st.is_client_error() && !matches!(st.as_u16(), 404 | 408 | 409 | 429);
+            let is_review_like = is_dispatching_review_item
+                || req.item.exec_type == "ACP_REVIEW"
+                || req
+                    .item
+                    .acp_driver_config()
+                    .is_some_and(|c| c.review_auto_fix.is_some());
+            if is_permanent_4xx && !is_review_like {
+                let marked_failed = lease
+                    .mark_item_dispatch_failed(
+                        workspace_id,
+                        &req.item.item_id,
+                        fresh_ws.current_epoch,
+                        &stored_err,
+                    )
+                    .await
+                    .unwrap_or(false);
+                if marked_failed
+                    && let Ok(Some(sub)) = lease
+                        .find_managed_subsession_by_item_id(workspace_id, &req.item.item_id)
+                        .await
+                {
+                    let _ = lease
+                        .mark_managed_subsession_pending_review(
+                            workspace_id,
+                            &sub.subsession_id,
+                            &req.item.item_id,
+                            Some(&stored_err),
+                        )
+                        .await;
+                }
+            }
             tracing::warn!(
                 workspace_id = %workspace_id,
-                error = %err_msg,
+                item_id = %req.item.item_id,
+                is_permanent_4xx,
+                error = %stored_err,
                 "failed dispatching next runnable TaskItem to agent"
             );
-            Err(decode_agent_http_error(st, &body, err_msg))
+            Err(decoded_err)
         }
         Err(err) => {
             let err_msg = format!("node {node_id} {exec_path}: {err}");

@@ -5869,22 +5869,28 @@ impl TaskFlowRepo {
         let mut tx = self.begin_read().await?;
         let rows: Vec<(String,)> = sqlx::query_as(
             r#"
-            SELECT DISTINCT dispatched_workspace_id
-            FROM draft_entries
-            WHERE dispatched_workspace_id IS NOT NULL
-              AND TRIM(dispatched_workspace_id) != ''
-              AND LOWER(TRIM(COALESCE(dispatched_session_key, ''))) LIKE 'draft-%'
-              AND (
-                    (
-                        status = 'DISPATCHED'
-                        AND subsession_reclaim_status IN ('PENDING_MAIN_RECLAIM', 'MAIN_RECLAIMING', 'RECLAIMED')
-                    )
-                    OR (
-                        status IN ('COMPLETED', 'ARCHIVED', 'MERGED', 'TRIAGED')
-                        AND (subsession_reclaim_status IS NULL OR subsession_reclaim_status != 'DESTROYED')
-                    )
-                  )
-            ORDER BY dispatched_workspace_id ASC
+            SELECT workspace_id FROM (
+                SELECT dispatched_workspace_id AS workspace_id
+                FROM draft_entries
+                WHERE dispatched_workspace_id IS NOT NULL
+                  AND TRIM(dispatched_workspace_id) != ''
+                  AND LOWER(TRIM(COALESCE(dispatched_session_key, ''))) LIKE 'draft-%'
+                  AND (
+                        (
+                            status = 'DISPATCHED'
+                            AND subsession_reclaim_status IN ('PENDING_MAIN_RECLAIM', 'MAIN_RECLAIMING', 'RECLAIMED')
+                        )
+                        OR (
+                            status IN ('COMPLETED', 'ARCHIVED', 'MERGED', 'TRIAGED')
+                            AND (subsession_reclaim_status IS NULL OR subsession_reclaim_status != 'DESTROYED')
+                        )
+                      )
+                UNION
+                SELECT workspace_id
+                FROM workspace_managed_subsessions
+                WHERE status = 'PENDING_MAIN_REVIEW'
+            )
+            ORDER BY workspace_id ASC
             "#,
         )
         .fetch_all(&mut *tx)

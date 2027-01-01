@@ -277,6 +277,25 @@ async fn start_agent(
     control_url: &str,
     cluster_token: Option<&str>,
 ) -> (ApplicationHandle, String) {
+    start_agent_with_profiles(
+        node_id,
+        workspace_root,
+        scratch_root,
+        control_url,
+        cluster_token,
+        "",
+    )
+    .await
+}
+
+async fn start_agent_with_profiles(
+    node_id: &str,
+    workspace_root: &Path,
+    scratch_root: &Path,
+    control_url: &str,
+    cluster_token: Option<&str>,
+    agent_profiles_toml: &str,
+) -> (ApplicationHandle, String) {
     let cls_line = cluster_token
         .map(|t| format!("cluster_token = \"{t}\"\n"))
         .unwrap_or_default();
@@ -303,6 +322,7 @@ control_url = "{control_url}"
 safepoint_interval_secs = 2
 auto_detect_acp_agents = false
 {cls_line}
+{agent_profiles_toml}
 
 [modules.heartbeat-reporter]
 enabled = true
@@ -863,12 +883,51 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
         init_bare("shared-lib", "lib.rs", "pub const V: u32 = 1;\n");
 
     let (ctrl_handle, control_url) = start_control(&ctrl_dir, None, Some("cls-v26-e2e")).await;
-    let (agent_handle, _agent_ep) = start_agent(
+    let mock_acp_script = tmp.path().join("mock_acp_probe.py");
+    std::fs::write(
+        &mock_acp_script,
+        r#"import sys, json
+sid_counter = 0
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        sid_counter += 1
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": f"mock-sid-{sid_counter}"}})
+    elif method == "session/load":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+    let profiles_toml = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock ACP"
+command = "python3"
+args = ["-u", "{}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&mock_acp_script)
+    );
+    let (agent_handle, _agent_ep) = start_agent_with_profiles(
         "node-v26-a",
         &agent_ws_root,
         &agent_scratch,
         &control_url,
         Some("cls-v26-e2e"),
+        &profiles_toml,
     )
     .await;
     let client = no_proxy_client();
@@ -1245,7 +1304,11 @@ async fn e2e_v26_multi_repo_lifecycle_and_guardrails() {
     let draft_id = drf_created["draft_id"].as_str().unwrap().to_string();
     let disp_val: serde_json::Value = client
         .post(format!("{control_url}/api/v1/drafts/{draft_id}/dispatch"))
-        .json(&json!({ "workspace_id": ws.workspace_id, "mode": "WORK_TASK" }))
+        .json(&json!({
+            "workspace_id": ws.workspace_id,
+            "mode": "WORK_TASK",
+            "trigger_immediately": false
+        }))
         .send()
         .await
         .unwrap()

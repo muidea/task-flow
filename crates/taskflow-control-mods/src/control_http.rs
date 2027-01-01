@@ -2723,6 +2723,7 @@ fn compact_workspace_detail_items(
     items: Vec<TaskItem>,
     dispatched_drafts_by_item: &std::collections::BTreeMap<String, String>,
     active_review_cycle: Option<&taskflow_proto::WorkspaceReviewCycle>,
+    managed_subsessions: &[taskflow_proto::WorkspaceManagedSubsession],
     items_limit: usize,
 ) -> (Vec<TaskItem>, bool) {
     let total = items.len();
@@ -2734,6 +2735,16 @@ fn compact_workspace_detail_items(
     }
     for k in dispatched_drafts_by_item.keys() {
         pinned_ids.insert(k.clone());
+    }
+    for sub in managed_subsessions {
+        if sub.status != ManagedSubsessionStatus::Destroyed {
+            pinned_ids.insert(sub.item_id.clone());
+            if let Some(ref rid) = sub.review_item_id
+                && !rid.trim().is_empty()
+            {
+                pinned_ids.insert(rid.clone());
+            }
+        }
     }
     if let Some(cyc) = active_review_cycle {
         pinned_ids.insert(cyc.source_item_id.clone());
@@ -2830,6 +2841,7 @@ async fn get_workspace(
         queued_turns,
         active_review_cycle,
         review_cycles,
+        managed_subsessions,
     ) = tokio::try_join!(
         lease.list_work_tasks(&ws_id),
         lease.list_workspace_items(&ws_id),
@@ -2840,6 +2852,7 @@ async fn get_workspace(
         lease.list_workspace_queued_turns(&ws_id),
         lease.get_blocking_review_cycle(&ws_id),
         lease.list_workspace_review_cycles(&ws_id, 5),
+        lease.list_workspace_managed_subsessions(&ws_id),
     )?;
     let total_items_count = items.len();
     let total_states_count = states.len();
@@ -2857,6 +2870,7 @@ async fn get_workspace(
             items,
             &dispatched_drafts_by_item,
             active_review_cycle.as_ref(),
+            &managed_subsessions,
             items_limit,
         );
         let mut compact_states = states;
@@ -2883,6 +2897,7 @@ async fn get_workspace(
         queued_turns,
         active_review_cycle,
         review_cycles,
+        managed_subsessions,
         compact: query.compact,
         items_truncated,
         total_items_count,
@@ -13415,6 +13430,56 @@ async fn create_managed_subsession(
         (Vec::new(), Vec::new())
     };
 
+    let ws_items = lease.list_workspace_items(&ws_id).await.unwrap_or_default();
+    let agent_profile = if let Some(explicit_profile) = req
+        .agent_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        canonicalize_and_validate_acp_profile_for_node(
+            &lease,
+            &s.transport,
+            None,
+            ws.assigned_node_id.as_deref(),
+            explicit_profile,
+        )
+        .await?
+    } else {
+        let candidate = resolve_latest_main_acp_profile(&lease, Some(&ws), &ws_items).await;
+        match canonicalize_and_validate_acp_profile_for_node(
+            &lease,
+            &s.transport,
+            None,
+            ws.assigned_node_id.as_deref(),
+            &candidate,
+        )
+        .await
+        {
+            Ok(canonical) => canonical,
+            Err(first_err) => {
+                let fallback = resolve_effective_acp_profile(
+                    &lease,
+                    None,
+                    Some(&ws),
+                    ws.assigned_node_id.as_deref(),
+                )
+                .await;
+                if fallback.eq_ignore_ascii_case(&candidate) {
+                    return Err(first_err);
+                }
+                canonicalize_and_validate_acp_profile_for_node(
+                    &lease,
+                    &s.transport,
+                    None,
+                    ws.assigned_node_id.as_deref(),
+                    &fallback,
+                )
+                .await?
+            }
+        }
+    };
+
     let subsession_id = format!(
         "SUB-{}",
         uuid::Uuid::new_v4().simple().to_string()[..8].to_uppercase()
@@ -13454,30 +13519,6 @@ async fn create_managed_subsession(
         )
         .await?;
     }
-
-    let ws_items = lease.list_workspace_items(&ws_id).await.unwrap_or_default();
-    let agent_profile = match req
-        .agent_profile
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            ws_items.iter().find_map(|it| {
-                let cfg = it.acp_driver_config()?;
-                if cfg.session_key.as_deref().unwrap_or("main") == "main" {
-                    Some(cfg.agent_profile)
-                } else {
-                    None
-                }
-            })
-        }) {
-        Some(p) => p,
-        None => {
-            resolve_effective_acp_profile(&lease, None, Some(&ws), ws.assigned_node_id.as_deref())
-                .await
-        }
-    };
 
     let task = lease
         .create_work_task(
@@ -13532,6 +13573,9 @@ async fn create_managed_subsession(
     });
     let inherit_ws_defaults =
         workspace_defaults_match_target_profile(&lease, &ws, &agent_profile, None).await;
+    let latest_main_cfg = find_latest_main_acp_item(&ws_items)
+        .map(|(_, cfg)| cfg)
+        .filter(|cfg| cfg.agent_profile.eq_ignore_ascii_case(&agent_profile));
     if let Some(map) = driver_cfg.as_object_mut() {
         let explicit_model = req
             .model
@@ -13539,16 +13583,22 @@ async fn create_managed_subsession(
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_string);
-        let chosen_model = explicit_model.clone().or_else(|| {
-            if inherit_ws_defaults {
-                ws.default_acp_model.clone()
-            } else {
-                None
-            }
-        });
+        let chosen_model = explicit_model
+            .clone()
+            .or_else(|| {
+                if inherit_ws_defaults {
+                    ws.default_acp_model.clone()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| latest_main_cfg.as_ref().and_then(|c| c.model.clone()));
         if let Some(m) = chosen_model.clone() {
             map.insert("model".into(), Value::String(m));
         }
+        let is_orch = chosen_model
+            .as_deref()
+            .is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"));
         let chosen_tl = req
             .thought_level
             .as_deref()
@@ -13556,12 +13606,17 @@ async fn create_managed_subsession(
             .filter(|v| !v.is_empty())
             .map(str::to_string)
             .or_else(|| {
-                if inherit_ws_defaults
-                    && !chosen_model
-                        .as_deref()
-                        .is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"))
-                {
+                if inherit_ws_defaults && !is_orch {
                     ws.default_acp_thought_level.clone()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if !is_orch {
+                    latest_main_cfg
+                        .as_ref()
+                        .and_then(|c| c.thought_level.clone())
                 } else {
                     None
                 }
@@ -13740,7 +13795,13 @@ async fn review_managed_subsession(
                 .await;
             }
             if let Ok(prev_it) = lease.get_task_item(&sub.item_id).await
-                && prev_it.status == TaskItemStatus::Failed
+                && matches!(
+                    prev_it.status,
+                    TaskItemStatus::Pending
+                        | TaskItemStatus::Ready
+                        | TaskItemStatus::Paused
+                        | TaskItemStatus::Failed
+                )
             {
                 let _ = lease
                     .apply_task_item_action(
@@ -13855,8 +13916,50 @@ async fn review_managed_subsession(
             }
 
             let prev_item = lease.get_task_item(&sub.item_id).await.ok();
+            let prev_cfg = prev_item
+                .as_ref()
+                .and_then(|pi| pi.acp_driver_config())
+                .unwrap_or_default();
+            let ws_items = lease.list_workspace_items(&ws_id).await.unwrap_or_default();
+            let rework_profile_candidate = if !prev_cfg.agent_profile.trim().is_empty() {
+                prev_cfg.agent_profile.trim().to_string()
+            } else {
+                resolve_latest_main_acp_profile(&lease, Some(&ws), &ws_items).await
+            };
+            let rework_profile = match canonicalize_and_validate_acp_profile_for_node(
+                &lease,
+                &s.transport,
+                None,
+                ws.assigned_node_id.as_deref(),
+                &rework_profile_candidate,
+            )
+            .await
+            {
+                Ok(canonical) => canonical,
+                Err(first_err) => {
+                    let fallback =
+                        resolve_latest_main_acp_profile(&lease, Some(&ws), &ws_items).await;
+                    if fallback.eq_ignore_ascii_case(&rework_profile_candidate) {
+                        return Err(first_err);
+                    }
+                    canonicalize_and_validate_acp_profile_for_node(
+                        &lease,
+                        &s.transport,
+                        None,
+                        ws.assigned_node_id.as_deref(),
+                        &fallback,
+                    )
+                    .await?
+                }
+            };
             if let Some(ref pi) = prev_item
-                && pi.status == TaskItemStatus::Failed
+                && matches!(
+                    pi.status,
+                    TaskItemStatus::Pending
+                        | TaskItemStatus::Ready
+                        | TaskItemStatus::Paused
+                        | TaskItemStatus::Failed
+                )
             {
                 let _ = lease
                     .apply_task_item_action(
@@ -13866,11 +13969,6 @@ async fn review_managed_subsession(
                     )
                     .await;
             }
-
-            let prev_cfg = prev_item
-                .as_ref()
-                .and_then(|pi| pi.acp_driver_config())
-                .unwrap_or_default();
             let rework_round = sub.rework_count + 1;
             let rework_prompt = format!(
                 "[TaskFlow 受控子会话 {sub_id} · 第 {rework_round} 次返工指令]\n\
@@ -13883,25 +13981,34 @@ async fn review_managed_subsession(
                 instruction,
             );
             let mut driver_cfg = serde_json::json!({
-                "agent_profile": prev_cfg.agent_profile,
+                "agent_profile": rework_profile,
                 "session_key": sub.session_key,
                 "session_mode": "SINGLE_TURN",
                 "permission_mode": prev_cfg.permission_mode,
                 "prompt": rework_prompt,
             });
             let inherit_ws_defaults =
-                workspace_defaults_match_target_profile(&lease, &ws, &prev_cfg.agent_profile, None)
-                    .await;
+                workspace_defaults_match_target_profile(&lease, &ws, &rework_profile, None).await;
             if let Some(map) = driver_cfg.as_object_mut() {
-                if let Some(m) = prev_cfg.model.as_ref().or_else(|| {
+                let keep_prev_model = prev_cfg
+                    .model
+                    .as_ref()
+                    .filter(|_| prev_cfg.agent_profile.eq_ignore_ascii_case(&rework_profile));
+                let chosen_model = keep_prev_model.or_else(|| {
                     inherit_ws_defaults
                         .then_some(ws.default_acp_model.as_ref())
                         .flatten()
-                }) {
+                });
+                if let Some(m) = chosen_model {
                     map.insert("model".into(), Value::String(m.clone()));
                 }
-                if let Some(tl) = prev_cfg.thought_level.as_ref().or_else(|| {
-                    inherit_ws_defaults
+                let is_orch =
+                    chosen_model.is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"));
+                let keep_prev_tl = prev_cfg.thought_level.as_ref().filter(|_| {
+                    !is_orch && prev_cfg.agent_profile.eq_ignore_ascii_case(&rework_profile)
+                });
+                if let Some(tl) = keep_prev_tl.or_else(|| {
+                    (inherit_ws_defaults && !is_orch)
                         .then_some(ws.default_acp_thought_level.as_ref())
                         .flatten()
                 }) {
@@ -14581,6 +14688,165 @@ fn node_supports_acp_profile_ref(nv: &WorkerNodeView, profile_id: &str) -> bool 
             .agent_profiles
             .iter()
             .any(|ap| ap.id == profile_id && ap.available)
+}
+
+fn find_canonical_acp_profile_on_node(nv: &WorkerNodeView, profile_id: &str) -> Option<String> {
+    if let Some(ap) = nv
+        .node
+        .host_info
+        .agent_profiles
+        .iter()
+        .find(|ap| ap.available && ap.id.eq_ignore_ascii_case(profile_id))
+    {
+        return Some(ap.id.clone());
+    }
+    nv.node.capability_tags.iter().find_map(|tag| {
+        tag.strip_prefix("acp:")
+            .filter(|id| id.eq_ignore_ascii_case(profile_id))
+            .map(str::to_string)
+    })
+}
+
+fn node_supported_acp_profile_ids(nv: &WorkerNodeView) -> Vec<String> {
+    let mut seen = std::collections::BTreeMap::<String, String>::new();
+    for ap in &nv.node.host_info.agent_profiles {
+        if ap.available && !ap.id.trim().is_empty() {
+            seen.entry(ap.id.to_ascii_lowercase())
+                .or_insert_with(|| ap.id.trim().to_string());
+        }
+    }
+    for tag in &nv.node.capability_tags {
+        if let Some(id) = tag
+            .strip_prefix("acp:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            seen.entry(id.to_ascii_lowercase())
+                .or_insert_with(|| id.to_string());
+        }
+    }
+    seen.into_values().collect()
+}
+
+pub(crate) fn find_latest_main_acp_item(
+    ws_items: &[TaskItem],
+) -> Option<(&TaskItem, taskflow_proto::AcpDriverConfig)> {
+    ws_items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, it)| {
+            let cfg = it.acp_driver_config()?;
+            if cfg.session_key.as_deref().unwrap_or("main") == "main" {
+                let active_rank: u8 = match it.status {
+                    TaskItemStatus::Running
+                    | TaskItemStatus::AwaitingInput
+                    | TaskItemStatus::SessionIdle => 2,
+                    TaskItemStatus::Ready | TaskItemStatus::Pending | TaskItemStatus::Paused => 1,
+                    TaskItemStatus::Completed
+                    | TaskItemStatus::Failed
+                    | TaskItemStatus::Skipped => 0,
+                };
+                Some((active_rank, idx, it, cfg))
+            } else {
+                None
+            }
+        })
+        .max_by(|(ra, ia, a, _), (rb, ib, b, _)| {
+            (*ra, a.updated_at.as_str(), *ia).cmp(&(*rb, b.updated_at.as_str(), *ib))
+        })
+        .map(|(_, _, it, cfg)| (it, cfg))
+}
+
+pub(crate) async fn resolve_latest_main_acp_profile(
+    lease: &TaskFlowRepo,
+    ws: Option<&Workspace>,
+    ws_items: &[TaskItem],
+) -> String {
+    if let Some(p) = ws
+        .and_then(|w| w.default_acp_profile.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return p.to_string();
+    }
+    if let Some((_, cfg)) = find_latest_main_acp_item(ws_items)
+        && !cfg.agent_profile.trim().is_empty()
+    {
+        return cfg.agent_profile.trim().to_string();
+    }
+    let pref_node = ws.and_then(|w| w.assigned_node_id.as_deref());
+    resolve_effective_acp_profile(lease, None, ws, pref_node).await
+}
+
+pub(crate) async fn canonicalize_and_validate_acp_profile_for_node(
+    lease: &TaskFlowRepo,
+    transport: &AgentTransport,
+    target_node_id: Option<&str>,
+    assigned_node_id: Option<&str>,
+    raw_profile: &str,
+) -> Result<String, AppHttpError> {
+    let trimmed = raw_profile.trim();
+    if trimmed.is_empty() {
+        return Err(TaskFlowError::InvalidRequest("agent_profile cannot be empty".into()).into());
+    }
+    pre_heal_acp_profile_before_dispatch_lock(
+        lease,
+        transport,
+        target_node_id,
+        assigned_node_id,
+        trimmed,
+    )
+    .await;
+    let check_node = target_node_id.or(assigned_node_id);
+    if let Some(nid) = check_node {
+        if let Ok(nv) = lease.get_node(nid).await
+            && !taskflow_proto::is_sim_endpoint(&nv.node.endpoint)
+            && node_has_authoritative_or_advertised_acp_profiles(&nv)
+        {
+            if let Some(canonical) = find_canonical_acp_profile_on_node(&nv, trimmed) {
+                return Ok(canonical);
+            }
+            let supported = node_supported_acp_profile_ids(&nv);
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "node {nid} does not support ACP profile '{trimmed}' (supported: [{}])",
+                supported.join(", ")
+            ))
+            .into());
+        }
+    } else if let Ok(nodes) = lease.list_nodes().await {
+        let active_nodes: Vec<_> = nodes
+            .into_iter()
+            .filter(|n| {
+                n.node.admin_status == NodeAdminStatus::Online
+                    && n.node.health_status == NodeHealthStatus::Healthy
+                    && !taskflow_proto::is_sim_endpoint(&n.node.endpoint)
+            })
+            .collect();
+        if active_nodes
+            .iter()
+            .any(node_has_authoritative_or_advertised_acp_profiles)
+        {
+            if let Some(canonical) = active_nodes
+                .iter()
+                .find_map(|n| find_canonical_acp_profile_on_node(n, trimmed))
+            {
+                return Ok(canonical);
+            }
+            let mut supported_map = std::collections::BTreeMap::<String, String>::new();
+            for n in &active_nodes {
+                for id in node_supported_acp_profile_ids(n) {
+                    supported_map.entry(id.to_ascii_lowercase()).or_insert(id);
+                }
+            }
+            let supported: Vec<String> = supported_map.into_values().collect();
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "no online healthy node supports ACP profile '{trimmed}' (supported: [{}])",
+                supported.join(", ")
+            ))
+            .into());
+        }
+    }
+    Ok(trimmed.to_string())
 }
 
 async fn pre_heal_acp_profile_before_dispatch_lock(
@@ -22555,6 +22821,7 @@ mod tests {
             items,
             &std::collections::BTreeMap::new(),
             None,
+            &[],
             1,
         );
         assert!(truncated);

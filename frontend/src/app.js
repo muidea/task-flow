@@ -13873,6 +13873,18 @@ function resolveWorkspaceDisplayBadgeState(w, opts = {}) {
 
 function hasAutoDispatchableNextItem(items) {
   if (!Array.isArray(items) || items.length === 0) return null;
+  const hasBlocking = items.some(it => {
+    const st = String(it?.status || '').toUpperCase();
+    if (st === 'RUNNING' || st === 'AWAITING_INPUT') return true;
+    if (st === 'SESSION_IDLE') {
+      const isMultiTurnAcp =
+        String(it?.driver_mode || '').toUpperCase() === 'ACP_AGENT' &&
+        String(it?.driver_config?.session_mode || '').toUpperCase() === 'MULTI_TURN';
+      return !isMultiTurnAcp;
+    }
+    return false;
+  });
+  if (hasBlocking) return null;
   const satisfied = new Set(
     items
       .filter(it => ['COMPLETED', 'SKIPPED'].includes(String(it?.status || '').toUpperCase()))
@@ -16669,6 +16681,13 @@ function renderWorkspaceConsoleControls() {
       const sk = String(d.dispatched_session_key || '').trim();
       if (sk && !draftBySessionKey.has(sk)) draftBySessionKey.set(sk, d);
     });
+    const managedSubByItem = new Map();
+    const managedSubByKey = new Map();
+    (Array.isArray(lc.detail?.managed_subsessions) ? lc.detail.managed_subsessions : []).forEach(sub => {
+      if (sub?.item_id) managedSubByItem.set(sub.item_id, sub);
+      const sk = String(sub?.session_key || '').trim();
+      if (sk && !managedSubByKey.has(sk)) managedSubByKey.set(sk, sub);
+    });
     const isClosedSession = k => {
       if (liveSessKeys.has(k)) return false;
       const bucket = lc.turnsBySession[k];
@@ -16677,10 +16696,24 @@ function renderWorkspaceConsoleControls() {
         list.map(it => draftByItemObj.get(it.item_id)).find(Boolean) ||
         draftBySessionKey.get(k) ||
         null;
+      const managedSub =
+        list.map(it => managedSubByItem.get(it.item_id)).find(Boolean) ||
+        managedSubByKey.get(k) ||
+        null;
       const hasQueuedForKey = (lc.queuedPrompts || []).some(
         q => normalizeQueuedPromptItem(q).sessionKey === k
       );
-      if (isDestroyedEphemeralSubSession(k, linkedDraft, null, list, bucket, hasQueuedForKey)) {
+      if (
+        isDestroyedEphemeralSubSession(
+          k,
+          linkedDraft,
+          null,
+          list,
+          bucket,
+          hasQueuedForKey,
+          managedSub
+        )
+      ) {
         return true;
       }
       const hasNonTerminalItem = list.some(it =>
@@ -16699,6 +16732,10 @@ function renderWorkspaceConsoleControls() {
         list.map(it => draftByItemObj.get(it.item_id)).find(Boolean) ||
         draftBySessionKey.get(k) ||
         null;
+      const managedSub =
+        list.map(it => managedSubByItem.get(it.item_id)).find(Boolean) ||
+        managedSubByKey.get(k) ||
+        null;
       const liveSess = liveSessKeys.has(k) ? { session_key: k } : null;
       const hasQueuedForKey = (lc.queuedPrompts || []).some(
         q => normalizeQueuedPromptItem(q).sessionKey === k
@@ -16710,7 +16747,8 @@ function renderWorkspaceConsoleControls() {
           liveSess,
           list,
           lc.turnsBySession[k],
-          hasQueuedForKey
+          hasQueuedForKey,
+          managedSub
         )
       ) {
         return;
@@ -18807,10 +18845,17 @@ function isDestroyedEphemeralSubSession(
   liveSess,
   itemsForKey,
   bucket,
-  hasQueuedForKey = false
+  hasQueuedForKey = false,
+  managedSub = null
 ) {
   if (!sk || sk === 'main' || !isEphemeralDraftSessionKey(sk)) return false;
-  if (linkedDraft?.subsession_reclaim_status === 'DESTROYED' || bucket?.destroyed) return true;
+  if (
+    linkedDraft?.subsession_reclaim_status === 'DESTROYED' ||
+    managedSub?.status === 'DESTROYED' ||
+    bucket?.destroyed
+  ) {
+    return true;
+  }
   if (hasQueuedForKey) return false;
   if (liveSess) return false;
   const list = Array.isArray(itemsForKey) ? itemsForKey : [];
@@ -18818,6 +18863,7 @@ function isDestroyedEphemeralSubSession(
     ['RUNNING', 'AWAITING_INPUT', 'SESSION_IDLE', 'READY', 'PENDING', 'PAUSED'].includes(it.status)
   );
   if (hasLiveOrQueued) return false;
+  if (managedSub && managedSub.status !== 'DESTROYED') return false;
   if (!linkedDraft) return true;
   if (['COMPLETED', 'ARCHIVED', 'MERGED'].includes(linkedDraft.status)) return true;
   return false;
@@ -18839,6 +18885,13 @@ function pruneDestroyedEphemeralSubSessions(lc) {
     if (d.dispatched_item_id) draftByItemObj.set(d.dispatched_item_id, d);
     const sk = String(d.dispatched_session_key || '').trim();
     if (sk && !draftBySessionKey.has(sk)) draftBySessionKey.set(sk, d);
+  });
+  const managedSubByItem = new Map();
+  const managedSubByKey = new Map();
+  (Array.isArray(lc.detail?.managed_subsessions) ? lc.detail.managed_subsessions : []).forEach(sub => {
+    if (sub?.item_id) managedSubByItem.set(sub.item_id, sub);
+    const sk = String(sub?.session_key || '').trim();
+    if (sk && !managedSubByKey.has(sk)) managedSubByKey.set(sk, sub);
   });
   const itemsByKey = new Map();
   items
@@ -18898,9 +18951,23 @@ function pruneDestroyedEphemeralSubSessions(lc) {
       list.map(it => draftByItemObj.get(it.item_id)).find(Boolean) ||
       draftBySessionKey.get(sk) ||
       null;
+    const managedSub =
+      list.map(it => managedSubByItem.get(it.item_id)).find(Boolean) ||
+      managedSubByKey.get(sk) ||
+      null;
     const liveSess = liveByKey.get(sk) || null;
     const bucket = lc.turnsBySession?.[sk] || null;
-    if (isDestroyedEphemeralSubSession(sk, linkedDraft, liveSess, list, bucket, queuedKeys.has(sk))) {
+    if (
+      isDestroyedEphemeralSubSession(
+        sk,
+        linkedDraft,
+        liveSess,
+        list,
+        bucket,
+        queuedKeys.has(sk),
+        managedSub
+      )
+    ) {
       if (lc.turnsBySession && lc.turnsBySession[sk]) {
         delete lc.turnsBySession[sk];
       }
@@ -18932,6 +18999,7 @@ function collectWorkspaceSubSessions() {
   if (!lc.open || !lc.wsId) return [];
   const items = Array.isArray(lc.detail?.items) ? lc.detail.items : [];
   const linkedDrafts = Array.isArray(lc.detail?.linked_drafts) ? lc.detail.linked_drafts : [];
+  const managedSubs = Array.isArray(lc.detail?.managed_subsessions) ? lc.detail.managed_subsessions : [];
   const draftByItem = lc.detail?.dispatched_drafts_by_item || {};
   const liveSessions = Array.isArray(lc.snapshot?.sessions) ? lc.snapshot.sessions : [];
 
@@ -18948,6 +19016,15 @@ function collectWorkspaceSubSessions() {
     const sk = String(d.dispatched_session_key || '').trim();
     if (sk && !isReviewSubsessionKey(sk) && !draftBySessionKey.has(sk)) {
       draftBySessionKey.set(sk, d);
+    }
+  });
+  const managedSubByItem = new Map();
+  const managedSubByKey = new Map();
+  managedSubs.forEach(sub => {
+    if (sub?.item_id) managedSubByItem.set(sub.item_id, sub);
+    const sk = String(sub?.session_key || '').trim();
+    if (sk && !isReviewSubsessionKey(sk) && !managedSubByKey.has(sk)) {
+      managedSubByKey.set(sk, sub);
     }
   });
 
@@ -18971,6 +19048,9 @@ function collectWorkspaceSubSessions() {
   draftBySessionKey.forEach((_, sk) => {
     if (sk !== 'main' && !isReviewSubsessionKey(sk)) allKeys.add(sk);
   });
+  managedSubByKey.forEach((_, sk) => {
+    if (sk !== 'main' && !isReviewSubsessionKey(sk)) allKeys.add(sk);
+  });
   (Array.isArray(lc.sessionKeys) ? lc.sessionKeys : []).forEach(sk => {
     if (sk && sk !== 'main' && !isReviewSubsessionKey(sk)) allKeys.add(sk);
   });
@@ -18985,14 +19065,20 @@ function collectWorkspaceSubSessions() {
       (latestItem && draftByItemObj.get(latestItem.item_id)) ||
       draftBySessionKey.get(sk) ||
       null;
-    if (isDestroyedEphemeralSubSession(sk, linkedDraft, liveSess, list, bucket)) {
+    const managedSub =
+      (latestItem && managedSubByItem.get(latestItem.item_id)) ||
+      managedSubByKey.get(sk) ||
+      null;
+    if (isDestroyedEphemeralSubSession(sk, linkedDraft, liveSess, list, bucket, false, managedSub)) {
       return;
     }
     const draftId =
       linkedDraft?.draft_id ||
       (latestItem ? String(draftByItem[latestItem.item_id] || '').trim() : '') ||
       '';
-    const isDraft = isEphemeralDraftSessionKey(sk) || Boolean(draftId);
+    const skLower = String(sk || '').trim().toLowerCase();
+    const isDraft = Boolean(draftId) || skLower.startsWith('draft-');
+    const isManagedSub = !isDraft && (Boolean(managedSub) || skLower.startsWith('sub-'));
     const itemSt = latestItem?.status || '';
     const liveSt = String(liveSess?.status || '').toUpperCase();
     const isRunning = itemSt === 'RUNNING' || liveSt === 'RUNNING';
@@ -19045,6 +19131,7 @@ function collectWorkspaceSubSessions() {
       '';
     const title =
       linkedDraft?.title ||
+      managedSub?.title ||
       latestItem?.name ||
       sk;
     const outcomePreview = String(
@@ -19052,10 +19139,17 @@ function collectWorkspaceSubSessions() {
         latestItem?.structured_outcome?.response_preview ||
         ''
     ).trim();
+    const lastError = String(latestItem?.last_error || managedSub?.review_note || '').trim();
+    const focusRepos = Array.isArray(managedSub?.focus_repos) ? managedSub.focus_repos : [];
 
     rows.push({
       sessionKey: sk,
       isDraft,
+      isManagedSub,
+      managedStatus: managedSub?.status || '',
+      managedSubsessionId: managedSub?.subsession_id || '',
+      focusRepos,
+      lastError,
       draftId,
       draftStatus: linkedDraft?.status || '',
       reclaimStatus: linkedDraft?.subsession_reclaim_status || '',
@@ -19142,6 +19236,14 @@ function renderConsoleSubSessionsBar() {
     RECLAIM_FAILED:
       '<span class="px-1.5 py-0.5 rounded-full bg-rose-50 text-rose-800 border border-rose-200 text-[10px] font-semibold">回收失败</span>',
   };
+  const MANAGED_SUB_STATUS_BADGE_MAP = {
+    PENDING_MAIN_REVIEW:
+      '<span class="px-1.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-semibold">待 main 验收</span>',
+    REVIEWING:
+      '<span class="px-1.5 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 text-[10px] font-semibold">main 验收中</span>',
+    REWORK_REQUESTED:
+      '<span class="px-1.5 py-0.5 rounded-full bg-orange-50 text-orange-800 border border-orange-200 text-[10px] font-semibold">待返工</span>',
+  };
 
   const statusById = new Map(
     (Array.isArray(lc.detail?.items) ? lc.detail.items : []).map(it => [it.item_id, it.status])
@@ -19154,6 +19256,16 @@ function renderConsoleSubSessionsBar() {
         dep => !['COMPLETED', 'SKIPPED'].includes(statusById.get(dep))
       );
       const canStart = r.stateCode === 'queued' && !wsBlockedOrPaused && unmetDeps.length === 0 && itemId;
+      const canRetry =
+        r.stateCode === 'failed' &&
+        !r.draftId &&
+        Boolean(itemId) &&
+        !['PAUSED', 'MIGRATING', 'COMPLETED'].includes(wsStatus);
+      const canSkip =
+        (r.stateCode === 'queued' || r.stateCode === 'failed') &&
+        !r.draftId &&
+        Boolean(itemId) &&
+        !['MIGRATING', 'COMPLETED'].includes(wsStatus);
       const canInterrupt = (r.stateCode === 'running' || r.stateCode === 'awaiting_input') && lc.interactive;
       const canReclaim = (r.stateCode === 'idle_live' || (r.stateCode === 'awaiting_review' && r.hasLiveSession)) && lc.interactive;
       const canReviewDraft =
@@ -19168,16 +19280,32 @@ function renderConsoleSubSessionsBar() {
       const previewTxt = r.outcomePreview
         ? stripConsolePreviewMarkdown(r.outcomePreview).slice(0, 90)
         : '';
+      const errorTxt =
+        (r.stateCode === 'queued' || r.stateCode === 'failed') && r.lastError
+          ? String(r.lastError).replace(/\s+/g, ' ').trim().slice(0, 80)
+          : '';
+      const kindBadge = r.isDraft
+        ? `<span class="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 font-semibold text-[10px]" title="${esc(r.draftId || r.sessionKey)}">草案</span>`
+        : r.isManagedSub
+          ? `<span class="px-1.5 py-0.5 rounded bg-violet-100 text-violet-800 font-semibold text-[10px]" title="${esc(r.managedSubsessionId || r.sessionKey)}">受控子会话</span>`
+          : '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-medium text-[10px]">子会话</span>';
+      const focusReposBadge =
+        r.focusRepos && r.focusRepos.length > 0
+          ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200 text-[10px] truncate max-w-[140px]" title="聚焦子仓: ${esc(r.focusRepos.join(', '))}">${esc(r.focusRepos.join(','))}</span>`
+          : '';
 
       return `
         <div class="inline-flex flex-wrap items-center gap-1.5 px-2.5 py-1 rounded-lg border ${isCurrent ? 'border-indigo-400 bg-indigo-50/90 ring-1 ring-indigo-300' : 'border-indigo-200/80 bg-white'} shadow-xs max-w-full">
-          ${r.isDraft ? `<span class="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 font-semibold text-[10px]" title="${esc(r.draftId || r.sessionKey)}">草案</span>` : '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-medium text-[10px]">子会话</span>'}
+          ${kindBadge}
           <span class="font-semibold text-slate-800 truncate max-w-[180px]" title="${esc(r.title)}">${esc(r.title)}</span>
           <code class="badge-mono text-[10px] text-slate-500">${esc(r.sessionKey)}</code>
           ${badgeForState(r)}
           ${RECLAIM_BADGE_MAP[r.reclaimStatus] || ''}
+          ${MANAGED_SUB_STATUS_BADGE_MAP[r.managedStatus] || ''}
+          ${focusReposBadge}
           ${r.modelName ? `<span class="badge-mono text-[10px] text-indigo-700 bg-indigo-50 px-1 rounded">${esc(r.modelName)}</span>` : ''}
           ${r.turnCount ? `<span class="text-[10px] text-slate-500">${r.turnCount} 轮</span>` : ''}
+          ${errorTxt ? `<span class="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 text-[10px] truncate max-w-[200px]" title="${esc(r.lastError)}">${esc(errorTxt)}</span>` : ''}
           ${previewTxt ? `<span class="text-[10px] text-slate-500 truncate max-w-[180px]" title="${esc(previewTxt)}">· ${esc(previewTxt)}</span>` : ''}
           <div class="inline-flex items-center gap-1 ml-0.5">
             ${
@@ -19188,6 +19316,16 @@ function renderConsoleSubSessionsBar() {
             ${
               canStart
                 ? `<button type="button" data-subsess-act="start" data-item-id="${esc(itemId)}" data-draft-id="${esc(r.draftId)}" data-item-status="${esc(r.itemStatus)}" class="px-2 py-0.5 rounded bg-sky-600 hover:bg-sky-700 text-white font-semibold text-[10px]">发起执行 ▶</button>`
+                : ''
+            }
+            ${
+              canRetry
+                ? `<button type="button" data-subsess-act="retry" data-item-id="${esc(itemId)}" class="px-2 py-0.5 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 font-semibold text-[10px]">重试 ↻</button>`
+                : ''
+            }
+            ${
+              canSkip
+                ? `<button type="button" data-subsess-act="skip" data-item-id="${esc(itemId)}" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 text-slate-600 font-semibold text-[10px]" title="跳过该子会话执行项以解除队列阻塞">跳过 ✕</button>`
                 : ''
             }
             ${
@@ -26317,6 +26455,45 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
     }
     return;
   }
+  if (act === 'retry') {
+    const itemId = btn.getAttribute('data-item-id') || '';
+    const wsId = lc.wsId;
+    if (!itemId) return;
+    btn.disabled = true;
+    try {
+      await api.postTaskItemAction(itemId, { action: 'RETRY' });
+      toast(`已重试 ${itemId}`);
+      if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
+        scheduleSubSessionDetailRefresh(wsId);
+      }
+    } catch (err) {
+      toast(`重试失败：${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+    }
+    return;
+  }
+  if (act === 'skip') {
+    const itemId = btn.getAttribute('data-item-id') || '';
+    const wsId = lc.wsId;
+    if (!itemId) return;
+    btn.disabled = true;
+    try {
+      await api.postTaskItemAction(itemId, {
+        action: 'SKIP',
+        reason: 'skipped from console subsession bar',
+      });
+      toast(`已跳过 ${itemId}`);
+      if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
+        scheduleSubSessionDetailRefresh(wsId);
+      }
+    } catch (err) {
+      toast(`跳过失败：${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+    }
+    return;
+  }
   if (act === 'interrupt') {
     if (!ensureLiveConsoleInteractive()) return;
     btn.disabled = true;
@@ -26346,9 +26523,11 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
         ? resp.swept_destroyed_session_keys.length
         : 0;
       toast(
-        triggered > 0 || swept > 0
-          ? `已触发 main 验收 ${triggered} 项，清理临时子会话 ${swept} 个`
-          : `子会话回收检查完成（${resp?.status || 'NOOP'}）`
+        resp?.status === 'MANAGED_SUBSESSION_REVIEW_TRIGGERED'
+          ? '已触发 main 主会话验收受控子会话'
+          : triggered > 0 || swept > 0
+            ? `已触发 main 验收 ${triggered} 项，清理临时子会话 ${swept} 个`
+            : `子会话回收检查完成（${resp?.status || 'NOOP'}）`
       );
       refreshConsoleDetailAsync(lc.wsId);
       renderConsoleSubSessionsBar();

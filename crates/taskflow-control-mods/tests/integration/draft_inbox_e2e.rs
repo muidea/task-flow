@@ -8222,6 +8222,759 @@ async fn e2e_main_managed_controlled_subsession_brief_execute_rework_accept_and_
 }
 
 #[tokio::test]
+async fn e2e_subsession_profile_validation_permanent_4xx_reclaim_and_failure_short_circuit() {
+    use axum::extract::Path as AxumPath;
+    use axum::http::StatusCode;
+    use std::sync::Mutex as StdMutex;
+    use taskflow_proto::{
+        ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentProfileInfo,
+        CreateManagedSubsessionRequest, CreateManagedSubsessionResponse, CreateNodeRequest,
+        CreateTaskItemRequest, CreateWorkTaskRequest, ExecutionDriverMode, HostInfo,
+        HostedWorkspaceReport, ManagedSubsessionReviewDecision, ManagedSubsessionStatus,
+        MigrateWorkspaceRequest, MigrationMode, MigrationOrder, NodeHeartbeatRequest,
+        PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, ReclaimWorkspaceSubsessionsRequest,
+        ReclaimWorkspaceSubsessionsResponse, ReviewManagedSubsessionRequest,
+        ReviewManagedSubsessionResponse, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
+        TaskItem, TaskItemAction, TaskItemActionRequest, TaskItemStatus, WorkTask, Workspace,
+        WorkspaceDetailResponse, WorkspacePendingTransition,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let adm = "adm-sub-guard";
+    let cls = "cls-sub-guard";
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let client = no_proxy_client();
+
+    let mock_reports: Arc<StdMutex<Vec<HostedWorkspaceReport>>> =
+        Arc::new(StdMutex::new(Vec::new()));
+    let executed_items: Arc<StdMutex<Vec<(String, String)>>> = Arc::new(StdMutex::new(Vec::new()));
+    let reject_item_id: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+    let fail_main_with_503: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+
+    let reports_activate = Arc::clone(&mock_reports);
+    let reports_sync = Arc::clone(&mock_reports);
+    let exec_log = Arc::clone(&executed_items);
+    let exec_reject = Arc::clone(&reject_item_id);
+    let exec_fail_main = Arc::clone(&fail_main_with_503);
+
+    let mock_router = Router::new()
+        .route(
+            "/agent/v1/workspaces/prefetch",
+            post(|Json(req): Json<PrefetchWorkspaceRequest>| async move {
+                Json(PrefetchWorkspaceResponse {
+                    workspace_id: req.workspace_id,
+                    fetched_sha: req.target_sha,
+                    duration_ms: 1,
+                    selected_data_root: None,
+                    fetched_data_sha: None,
+                    fetched_data_shas: Default::default(),
+                })
+            }),
+        )
+        .route(
+            "/agent/v1/workspaces/activate",
+            post(move |Json(req): Json<ActivateWorkspaceRequest>| {
+                let state = Arc::clone(&reports_activate);
+                async move {
+                    let sha = req.checkout_sha.unwrap_or_else(|| "0".repeat(40));
+                    let rev = req.expected_context_revision.unwrap_or(1);
+                    let digest = req
+                        .expected_context_digest
+                        .unwrap_or_else(|| "0".repeat(64));
+                    let branch = req.source_branch.unwrap_or_else(|| "main".into());
+                    let mut guard = state.lock().unwrap();
+                    guard.retain(|w| w.workspace_id != req.workspace_id);
+                    guard.push(HostedWorkspaceReport {
+                        workspace_id: req.workspace_id.clone(),
+                        epoch: req.new_epoch,
+                        instance_token: req.instance_token.clone(),
+                        status: WorkspaceStatus::Idle,
+                        active_item_id: None,
+                        local_context_revision: rev,
+                        local_head_sha: Some(sha.clone()),
+                        has_active_execution: false,
+                        synced_commit_sha: Some(sha.clone()),
+                        ..Default::default()
+                    });
+                    Json(ActivateWorkspaceResponse {
+                        workspace_id: req.workspace_id,
+                        epoch: req.new_epoch,
+                        git_branch: branch,
+                        checked_out_sha: sha,
+                        context_digest_sha256: digest,
+                        context_revision: rev,
+                        status: WorkspaceStatus::Idle,
+                        pid: None,
+                        active_data_dir: None,
+                        data_repo_branch: None,
+                        checked_out_data_sha: None,
+                        data_repo_dirty_count: 0,
+                        data_disk_used_mb: 0,
+                        data_repos_state: Vec::new(),
+                    })
+                }
+            }),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/sync-files",
+            post(
+                move |AxumPath(ws_id): AxumPath<String>,
+                      Json(req): Json<SyncWorkspaceFilesRequest>| {
+                    let state = Arc::clone(&reports_sync);
+                    async move {
+                        let mut guard = state.lock().unwrap();
+                        if let Some(entry) = guard.iter_mut().find(|w| w.workspace_id == ws_id) {
+                            entry.local_head_sha = Some(req.target_commit_sha.clone());
+                            entry.synced_commit_sha = Some(req.target_commit_sha.clone());
+                            entry.local_context_revision = req.target_context_revision;
+                        }
+                        Json(SyncWorkspaceFilesResponse {
+                            workspace_id: ws_id,
+                            epoch: req.epoch,
+                            synced_commit_sha: req.target_commit_sha,
+                            context_digest_sha256: "0".repeat(64),
+                            conflict_paths: Vec::new(),
+                            conflicts: Vec::new(),
+                        })
+                    }
+                },
+            ),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/items/execute",
+            post(
+                move |AxumPath(ws_id): AxumPath<String>,
+                      Json(req): Json<taskflow_proto::ExecuteWorkspaceItemRequest>| {
+                    let log = Arc::clone(&exec_log);
+                    let rej = Arc::clone(&exec_reject);
+                    let fail_main = Arc::clone(&exec_fail_main);
+                    async move {
+                        let sk = req
+                            .item
+                            .acp_driver_config()
+                            .and_then(|c| c.session_key)
+                            .unwrap_or_else(|| "main".into());
+                        log.lock()
+                            .unwrap()
+                            .push((req.item.item_id.clone(), sk.clone()));
+                        if rej.lock().unwrap().as_deref() == Some(req.item.item_id.as_str()) {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "code": "ERR_INVALID_REQUEST",
+                                    "message": "ACP agent profile 'bad-prof' is not registered on this node"
+                                })),
+                            );
+                        }
+                        if sk == "main" && fail_main.load(Ordering::SeqCst) {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(json!({
+                                    "code": "ERR_NODE_BUSY",
+                                    "message": "temporarily unavailable"
+                                })),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "workspace_id": ws_id,
+                                "item_id": req.item.item_id,
+                                "status": "RUNNING",
+                                "pid": null
+                            })),
+                        )
+                    }
+                },
+            ),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/action",
+            post(|Json(_req): Json<serde_json::Value>| async move {
+                (StatusCode::OK, Json(json!({ "ok": true })))
+            }),
+        );
+
+    let mock_tunnel = spawn_mock_agent_tunnel_loop(&ctrl_url, "node-sub-guard", cls, mock_router);
+    let host_info = HostInfo {
+        agent_profiles: vec![
+            AgentProfileInfo {
+                id: "mock-acp".into(),
+                name: "Mock ACP".into(),
+                available: true,
+                ..Default::default()
+            },
+            AgentProfileInfo {
+                id: "workorch".into(),
+                name: "WorkOrch".into(),
+                available: true,
+                ..Default::default()
+            },
+        ],
+        agent_profiles_authoritative: true,
+        ..Default::default()
+    };
+    client
+        .post(format!("{ctrl_url}/internal/v1/nodes"))
+        .header("X-TaskFlow-Cluster-Token", cls)
+        .json(&CreateNodeRequest {
+            node_id: Some("node-sub-guard".into()),
+            name: "node-sub-guard".into(),
+            endpoint: "tunnel://node-sub-guard".into(),
+            zone: "AZ-Mock".into(),
+            capability_tags: vec!["acp:mock-acp".into(), "acp:workorch".into()],
+            max_slots: 4,
+            disk_total_mb: 10240,
+            disk_used_mb: 100,
+            host_info: Some(host_info.clone()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mock_hb_stop = Arc::new(AtomicBool::new(false));
+    let hb_stop_flag = Arc::clone(&mock_hb_stop);
+    let hb_reports = Arc::clone(&mock_reports);
+    let hb_client = client.clone();
+    let hb_ctrl_url = ctrl_url.clone();
+    let hb_host_info = host_info.clone();
+    let mock_hb_h = tokio::spawn(async move {
+        let mut seq = 1i64;
+        while !hb_stop_flag.load(Ordering::Relaxed) {
+            let snapshot = hb_reports.lock().unwrap().clone();
+            let _ = hb_client
+                .post(format!(
+                    "{hb_ctrl_url}/internal/v1/nodes/node-sub-guard/heartbeat"
+                ))
+                .header("X-TaskFlow-Cluster-Token", cls)
+                .json(&NodeHeartbeatRequest {
+                    report_seq: seq,
+                    cpu_usage_pct: 5.0,
+                    mem_usage_pct: 10.0,
+                    disk_total_mb: 10240,
+                    disk_used_mb: 100,
+                    hosted_workspaces: snapshot,
+                    host_info: Some(hb_host_info.clone()),
+                    activating_workspace_ids: None,
+                })
+                .send()
+                .await;
+            seq += 1;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    wait_for_node(&client, &ctrl_url, adm, "node-sub-guard").await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: Some("ws-sub-guard".into()),
+            name: "Subsession Guard WS".into(),
+            owner_group: "core".into(),
+            common_goal: "Verify subsession profile validation and permanent 4xx handling".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ord_guard: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-sub-guard".into()),
+            mode: MigrationMode::ColdTakeover,
+            operator: "e2e".into(),
+            reason: "bind sub guard ws".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord_guard.order_id).await;
+    let ws_rec: taskflow_proto::WorkspaceRecoveryContextResponse = client
+        .get(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/recovery-context",
+            ws.workspace_id
+        ))
+        .query(&[("node_id", "node-sub-guard")])
+        .header("X-TaskFlow-Cluster-Token", cls)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let orch_tok = ws_rec.orchestrator_token.expect("orchestrator_token");
+
+    // 1) Unknown explicit agent_profile must be rejected 400 listing supported profiles, leaving zero tasks/items.
+    let bad_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .bearer_auth(&orch_tok)
+        .json(&CreateManagedSubsessionRequest {
+            title: "Bad Profile Sub".into(),
+            goal: "Should fail validation".into(),
+            prompt: "Do not create".into(),
+            agent_profile: Some("agy v1.6.1".into()),
+            trigger_immediately: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let bad_body = bad_resp.text().await.unwrap();
+    assert!(
+        bad_body.contains("mock-acp") && bad_body.contains("workorch"),
+        "400 error must list supported profiles, got: {bad_body}"
+    );
+    let det_after_bad: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(det_after_bad.tasks.is_empty());
+    assert!(det_after_bad.items.is_empty());
+    assert!(det_after_bad.managed_subsessions.is_empty());
+
+    // 2) Case-insensitive canonicalization + ACCEPT on unexecuted READY subsession skips item and clears SWITCHING_TASK.
+    let canon_resp: CreateManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .bearer_auth(&orch_tok)
+        .json(&CreateManagedSubsessionRequest {
+            title: "Canon Sub".into(),
+            goal: "Canonicalize profile".into(),
+            prompt: "Standby work".into(),
+            agent_profile: Some("MOCK-ACP".into()),
+            trigger_immediately: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let det_canon: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(det_canon.managed_subsessions.len(), 1);
+    let canon_item = det_canon
+        .items
+        .iter()
+        .find(|i| i.item_id == canon_resp.subsession.item_id)
+        .unwrap();
+    assert_eq!(
+        canon_item.acp_driver_config().unwrap().agent_profile,
+        "mock-acp"
+    );
+
+    let accept_ready: ReviewManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/{}/review",
+            ws.workspace_id, canon_resp.subsession.subsession_id
+        ))
+        .bearer_auth(&orch_tok)
+        .json(&ReviewManagedSubsessionRequest {
+            decision: ManagedSubsessionReviewDecision::Accept,
+            note: Some("closing unexecuted".into()),
+            rework_instruction: None,
+            context_brief_patch: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        accept_ready.subsession.status,
+        ManagedSubsessionStatus::Destroyed
+    );
+    let det_after_accept: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        det_after_accept
+            .items
+            .iter()
+            .find(|i| i.item_id == canon_resp.subsession.item_id)
+            .unwrap()
+            .status,
+        TaskItemStatus::Skipped
+    );
+    assert_ne!(
+        det_after_accept.workspace.pending_transition,
+        Some(WorkspacePendingTransition::SwitchingTask)
+    );
+
+    // 3) Omitting agent_profile inherits the LATEST main item's profile (not oldest historical item).
+    let main_task: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: None,
+            name: "Main History".into(),
+            goal_description: "seed main items".into(),
+            priority: TaskPriority::P2,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let old_main: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, main_task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: Some("ITM-MAIN-OLD".into()),
+            step_index: Some(1),
+            name: "Old Main".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "stale-old-prof",
+                "session_key": "main",
+                "session_mode": "MULTI_TURN",
+                "prompt": "old",
+                "auto_dispatch": false,
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _ = client
+        .post(format!(
+            "{ctrl_url}/api/v1/items/{}/actions",
+            old_main.item_id
+        ))
+        .bearer_auth(adm)
+        .json(&TaskItemActionRequest {
+            action: TaskItemAction::Skip,
+            reason: Some("history seed".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let new_main: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, main_task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: Some("ITM-MAIN-NEW".into()),
+            step_index: Some(2),
+            name: "New Main".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "workorch",
+                "session_key": "main",
+                "session_mode": "MULTI_TURN",
+                "prompt": "new",
+                "auto_dispatch": false,
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _ = client
+        .post(format!(
+            "{ctrl_url}/api/v1/items/{}/actions",
+            new_main.item_id
+        ))
+        .bearer_auth(adm)
+        .json(&TaskItemActionRequest {
+            action: TaskItemAction::Skip,
+            reason: Some("history seed".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let sub_a: CreateManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .bearer_auth(&orch_tok)
+        .json(&CreateManagedSubsessionRequest {
+            title: "Sub A".into(),
+            goal: "Inherit newest main profile".into(),
+            prompt: "Run slice A".into(),
+            agent_profile: None,
+            trigger_immediately: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sub_b: CreateManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .bearer_auth(&orch_tok)
+        .json(&CreateManagedSubsessionRequest {
+            title: "Sub B".into(),
+            goal: "Queued sibling".into(),
+            prompt: "Run slice B".into(),
+            agent_profile: None,
+            trigger_immediately: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let det_inherited: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        det_inherited
+            .items
+            .iter()
+            .find(|i| i.item_id == sub_a.subsession.item_id)
+            .unwrap()
+            .acp_driver_config()
+            .unwrap()
+            .agent_profile,
+        "workorch"
+    );
+
+    // 4) Permanent 400 from Agent /items/execute on manual START returns 400, marks item FAILED,
+    // transitions SUB-A -> PENDING_MAIN_REVIEW, clears SWITCHING_TASK, and short-circuits SUB-B.
+    *reject_item_id.lock().unwrap() = Some(sub_a.subsession.item_id.clone());
+    fail_main_with_503.store(true, Ordering::SeqCst);
+    let start_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/items/{}/actions",
+            sub_a.subsession.item_id
+        ))
+        .bearer_auth(adm)
+        .json(&TaskItemActionRequest {
+            action: TaskItemAction::Start,
+            reason: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let start_err = start_resp.text().await.unwrap();
+    assert!(
+        start_err.contains("bad-prof"),
+        "expected Agent 400 reason propagated to caller, got: {start_err}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let det_failed: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sub_a_item = det_failed
+        .items
+        .iter()
+        .find(|i| i.item_id == sub_a.subsession.item_id)
+        .unwrap();
+    assert_eq!(sub_a_item.status, TaskItemStatus::Failed);
+    assert!(
+        sub_a_item
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("bad-prof")
+    );
+    let sub_a_rec = det_failed
+        .managed_subsessions
+        .iter()
+        .find(|s| s.subsession_id == sub_a.subsession.subsession_id)
+        .unwrap();
+    assert_eq!(sub_a_rec.status, ManagedSubsessionStatus::PendingMainReview);
+    assert_ne!(
+        det_failed.workspace.pending_transition,
+        Some(WorkspacePendingTransition::SwitchingTask)
+    );
+    // SUB-B must NOT have been auto-dispatched before main reviews failed SUB-A.
+    assert!(
+        !executed_items
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(iid, _)| iid == &sub_b.subsession.item_id),
+        "queued sibling subsession SUB-B must be short-circuited while SUB-A failed & awaits main review"
+    );
+
+    // 5) POST /subsessions/reclaim recovers PENDING_MAIN_REVIEW managed subsession once node accepts main.
+    fail_main_with_503.store(false, Ordering::SeqCst);
+    let reclaim_resp: ReclaimWorkspaceSubsessionsResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/reclaim",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ReclaimWorkspaceSubsessionsRequest {
+            draft_ids: None,
+            include_idle_acp_sessions: Some(false),
+            sweep_legacy_closed: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reclaim_resp.status, "MANAGED_SUBSESSION_REVIEW_TRIGGERED");
+    let review_item_id = reclaim_resp
+        .main_review_item_id
+        .expect("main_review_item_id");
+    {
+        let log = executed_items.lock().unwrap();
+        assert!(
+            log.iter()
+                .any(|(iid, sk)| iid == &review_item_id && sk == "main"),
+            "expected main review item {review_item_id} to be dispatched on main channel, got: {log:?}"
+        );
+        assert!(
+            !log.iter().any(|(iid, _)| iid == &sub_b.subsession.item_id),
+            "queued sibling subsession SUB-B must remain un-dispatched while main reviews SUB-A, got: {log:?}"
+        );
+    }
+
+    mock_hb_stop.store(true, Ordering::Relaxed);
+    let _ = mock_hb_h.await;
+    drop(mock_tunnel);
+    shutdown_app(ctrl_h).await;
+}
+
+#[tokio::test]
 async fn e2e_task_complete_auto_archives_process_data_store_on_mainline_branch() {
     use std::process::Command as StdCommand;
     use taskflow_proto::{

@@ -583,7 +583,7 @@ function createV212Harness({ apiOverrides = {}, useRealTimers = false } = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__v212Hooks = { state, feState, api, sanitizeReviewAutoFixMeta, formatReviewFixRoundBadge, isReviewCycleBlocking, isReviewCycleUnconcluded, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, formatAcpToolChip, groupConsecutiveAcpToolChips, shortenPathKeepingTail, renderLiveGuardProgressHtml, resolveSessionDisplayTurnCount, parseRemediationPromptMeta, findTurnReviewExemption, isReviewSessionStillReferenced, hasNewerTurnAfterReviewCycle, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, splitReviewAssistantReport, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncWorkspaceConsoleHeaderMeta, syncWorkspaceFilesHeaderMeta, renderWorkspaceSwitcher, renderWorkspaces, renderWsDetail, buildWsRowMenuHtml, resolveWorkspacePendingTransition, resolveWorkspaceDisplayBadgeState, setConsolePostTurnTransition, clearConsolePostTurnTransition, syncConsoleQueuedTurnsFromServer, syncComposerStopButton, getConsoleActiveAppendStageMeta, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, loadSessionHistoryIntoConsole, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
+      '\n;globalThis.__v212Hooks = { state, feState, api, sanitizeReviewAutoFixMeta, formatReviewFixRoundBadge, isReviewCycleBlocking, isReviewCycleUnconcluded, isReviewSubsessionKey, isAutoReviewItem, normalizeAutoReviewOverridePayload, splitSensitivePathGlobs, deriveAcpExecutionStatus, isCurrentSessionStalled, isActiveLongToolCommand, updateAcpClockDomOnly, formatAcpCommandPreview, formatAcpToolChip, groupConsecutiveAcpToolChips, shortenPathKeepingTail, renderLiveGuardProgressHtml, resolveSessionDisplayTurnCount, parseRemediationPromptMeta, findTurnReviewExemption, isReviewSessionStillReferenced, hasNewerTurnAfterReviewCycle, ensureReviewSessionHydrated, hydrateActiveReviewSessionsForConsole, getVisibleInlineReviewCycles, getConsoleActiveOrUnresolvedReviewCycles, splitReviewAssistantReport, renderInlineReviewCycleCard, renderInlineReviewStreamHtml, renderToolsPane, collectWorkspaceSubSessions, pruneDestroyedEphemeralSubSessions, renderWorkspaceConsoleControls, renderAcpStatusIndicators, syncWorkspaceConsoleHeaderMeta, syncWorkspaceFilesHeaderMeta, renderWorkspaceSwitcher, renderWorkspaces, renderWsDetail, buildWsRowMenuHtml, hasAutoDispatchableNextItem, resolveWorkspacePendingTransition, resolveWorkspaceDisplayBadgeState, setConsolePostTurnTransition, clearConsolePostTurnTransition, syncConsoleQueuedTurnsFromServer, syncComposerStopButton, getConsoleActiveAppendStageMeta, requestStopActiveConsoleTurn, renderConsoleSubSessionsBar, renderConsoleReviewBarrierBar, renderConsoleQueuedItemsBar, renderConsoleOutput, drainQueuedAcpPromptIfReady, openLiveConsole, closeLiveConsole, connectConsoleSse, ingestSessionUpdate, loadSessionHistoryIntoConsole, ensureSessionBucket, computeAcpTurnRenderSig, renderAcpTurnCard, getConsoleInputHistoryList, recallActiveAcpTurn, submitAcpWorkspaceTurn, openGovernanceProfileModal, openPatchWorkspaceModal, applyFetchedConsoleState, openModal, closeModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -6405,4 +6405,137 @@ test('v2.12 per-finding decisions (1A+2A+3A): inline lifecycle, concurrency, rol
   state._reviewCycleActionInFlight.delete(`${wsId}:${cycleId}`);
 
   assert.ok(toasts.length > 0);
+});
+
+test('controlled sub-* badges, managed status, focus_repos, error visibility, skip/retry actions, and hasAutoDispatchableNextItem blocking parity', async () => {
+  const { hooks, document, toasts, dispatchDocEvent } = createV212Harness();
+  const { state, api } = hooks;
+  const actionCalls = [];
+  api.postTaskItemAction = async (itemId, payload) => {
+    actionCalls.push({ itemId, payload });
+    return { item_id: itemId, status: payload.action === 'SKIP' ? 'SKIPPED' : 'READY' };
+  };
+  api.reclaimWorkspaceSubsessions = async () => ({
+    status: 'MANAGED_SUBSESSION_REVIEW_TRIGGERED',
+    triggered_main_reclaim_draft_ids: [],
+    swept_destroyed_session_keys: [],
+    main_review_item_id: 'ITM-MAIN-REV',
+  });
+
+  // 1) hasAutoDispatchableNextItem matches backend serial-blocking semantics.
+  assert.equal(
+    hooks.hasAutoDispatchableNextItem([
+      { item_id: 'I-RUN', status: 'RUNNING', driver_mode: 'ACP_AGENT', driver_config: { session_mode: 'MULTI_TURN' } },
+      { item_id: 'I-NEXT', status: 'READY', driver_mode: 'ACP_AGENT', driver_config: { auto_dispatch: true } },
+    ]),
+    null
+  );
+  assert.equal(
+    hooks.hasAutoDispatchableNextItem([
+      { item_id: 'I-SINGLE-IDLE', status: 'SESSION_IDLE', driver_mode: 'ACP_AGENT', driver_config: { session_mode: 'SINGLE_TURN' } },
+      { item_id: 'I-NEXT', status: 'READY', driver_mode: 'ACP_AGENT', driver_config: { auto_dispatch: true } },
+    ]),
+    null
+  );
+  assert.equal(
+    hooks.hasAutoDispatchableNextItem([
+      { item_id: 'I-MULTI-IDLE', status: 'SESSION_IDLE', driver_mode: 'ACP_AGENT', driver_config: { session_mode: 'MULTI_TURN' } },
+      { item_id: 'I-NEXT', status: 'READY', driver_mode: 'ACP_AGENT', driver_config: { auto_dispatch: true } },
+    ]),
+    'SWITCHING_TASK'
+  );
+
+  // 2) Render controlled sub-* vs draft-* badges, managed status, focus_repos, last_error, skip/retry buttons.
+  const bar = document.getElementById('wc-subsessions-bar');
+  state.workspaces = [{ workspace_id: 'WS-SUB', status: 'BLOCKED' }];
+  state.liveConsole.open = true;
+  state.liveConsole.wsId = 'WS-SUB';
+  state.liveConsole.wsStatus = 'BLOCKED';
+  state.liveConsole.channel = 'acp';
+  state.liveConsole.interactive = true;
+  state.liveConsole.sessionKey = 'main';
+  state.liveConsole.sessionKeys = ['main', 'sub-aaaa1111', 'draft-bbbb2222'];
+  state.liveConsole.snapshot = { sessions: [] };
+  state.liveConsole.detail = {
+    workspace: { workspace_id: 'WS-SUB', status: 'BLOCKED' },
+    items: [
+      {
+        item_id: 'ITM-SUB-FAIL',
+        name: 'Slice A',
+        status: 'FAILED',
+        driver_mode: 'ACP_AGENT',
+        driver_config: { session_key: 'sub-aaaa1111', session_mode: 'SINGLE_TURN' },
+        last_error: 'node n1 (400): bad <profile>',
+      },
+      {
+        item_id: 'ITM-DRF-READY',
+        name: 'Draft Task',
+        status: 'READY',
+        driver_mode: 'ACP_AGENT',
+        driver_config: { session_key: 'draft-bbbb2222', session_mode: 'SINGLE_TURN' },
+      },
+    ],
+    dispatched_drafts_by_item: { 'ITM-DRF-READY': 'DRF-20270101-123456' },
+    linked_drafts: [
+      {
+        draft_id: 'DRF-20270101-123456',
+        title: 'Draft Task',
+        status: 'DISPATCHED',
+        dispatched_item_id: 'ITM-DRF-READY',
+        dispatched_session_key: 'draft-bbbb2222',
+      },
+    ],
+    managed_subsessions: [
+      {
+        subsession_id: 'SUB-AAAA1111',
+        workspace_id: 'WS-SUB',
+        session_key: 'sub-aaaa1111',
+        title: 'Slice A - CAS',
+        status: 'PENDING_MAIN_REVIEW',
+        focus_repos: ['magiccas'],
+        task_id: 'TSK-1',
+        item_id: 'ITM-SUB-FAIL',
+      },
+    ],
+  };
+
+  const rows = hooks.collectWorkspaceSubSessions();
+  const subRow = rows.find(r => r.sessionKey === 'sub-aaaa1111');
+  const drfRow = rows.find(r => r.sessionKey === 'draft-bbbb2222');
+  assert.ok(subRow, 'failed non-destroyed managed subsession must stay visible');
+  assert.equal(subRow.isDraft, false);
+  assert.equal(subRow.isManagedSub, true);
+  assert.equal(drfRow.isDraft, true);
+
+  hooks.renderConsoleSubSessionsBar();
+  const html = bar.innerHTML;
+  assert.ok(html.includes('受控子会话'), 'sub-* must render 受控子会话 badge');
+  assert.ok(html.includes('待 main 验收'), 'managed subsession must render PENDING_MAIN_REVIEW badge');
+  assert.ok(html.includes('magiccas'), 'focus_repos must render on card');
+  assert.ok(html.includes('bad &lt;profile&gt;'), 'last_error must be HTML escaped');
+  assert.ok(html.includes('data-subsess-act="retry" data-item-id="ITM-SUB-FAIL"'));
+  assert.ok(html.includes('data-subsess-act="skip" data-item-id="ITM-SUB-FAIL"'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(html), 'zero inline event handlers required');
+  // Draft card retains 草案 badge.
+  assert.ok(html.includes('>草案<'));
+
+  // 3) Click retry / skip / trigger-main-reclaim delegated handlers.
+  const makeBtn = (act, itemId = '') => ({
+    disabled: false,
+    getAttribute(k) {
+      if (k === 'data-subsess-act') return act;
+      if (k === 'data-item-id') return itemId;
+      return null;
+    },
+    closest(sel) {
+      return sel === '[data-subsess-act]' ? this : null;
+    },
+  });
+  await bar.dispatchEvent({ type: 'click', target: makeBtn('retry', 'ITM-SUB-FAIL') });
+  await bar.dispatchEvent({ type: 'click', target: makeBtn('skip', 'ITM-SUB-FAIL') });
+  assert.equal(actionCalls[0].payload.action, 'RETRY');
+  assert.equal(actionCalls[1].payload.action, 'SKIP');
+
+  await bar.dispatchEvent({ type: 'click', target: makeBtn('trigger-main-reclaim') });
+  assert.ok(toasts.some(t => String(t.msg || t).includes('已触发 main 主会话验收受控子会话')));
 });
