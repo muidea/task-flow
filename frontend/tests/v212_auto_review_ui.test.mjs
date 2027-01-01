@@ -6607,6 +6607,29 @@ test('controlled sub-* badges, managed status, focus_repos, error visibility, sk
   state.workspaces = [{ workspace_id: 'WS-SUB', status: 'BLOCKED', assigned_node_id: 'node-1' }];
   state.liveConsole.snapshot = { node_id: 'node-1', sessions: [] };
   state.liveConsole.detail.workspace = { workspace_id: 'WS-SUB', status: 'BLOCKED', assigned_node_id: 'node-1' };
+  // F-01: FAILED main / non-subsession item under BLOCKED must hide and block trigger-main-reclaim.
+  state.liveConsole.detail.items.push({
+    item_id: 'ITM-MAIN-FAIL',
+    name: 'Main Failed',
+    status: 'FAILED',
+    driver_mode: 'ACP_AGENT',
+    driver_config: { session_key: 'main', session_mode: 'MULTI_TURN' },
+  });
+  hooks.renderConsoleSubSessionsBar();
+  assert.ok(!bar.innerHTML.includes('data-subsess-act="trigger-main-reclaim"'), 'BLOCKED workspace with FAILED main item must hide trigger-main-reclaim');
+  await bar.dispatchEvent({ type: 'click', target: makeBtn('trigger-main-reclaim') });
+  assert.equal(reclaimCalls.length, 1, 'BLOCKED workspace with FAILED main item must block click');
+  state.liveConsole.detail.items = state.liveConsole.detail.items.filter(it => it.item_id !== 'ITM-MAIN-FAIL');
+
+  // F-01: BLOCKED workspace with only COMPLETED managed subsessions in PENDING_MAIN_REVIEW must hide and block trigger-main-reclaim.
+  state.liveConsole.detail.managed_subsessions = state.liveConsole.detail.managed_subsessions.map(s =>
+    s.item_id === 'ITM-SUB-FAIL' ? { ...s, status: 'RUNNING' } : s
+  );
+  hooks.renderConsoleSubSessionsBar();
+  assert.ok(!bar.innerHTML.includes('data-subsess-act="trigger-main-reclaim"'), 'BLOCKED workspace with only COMPLETED pending managed subsessions must hide trigger-main-reclaim');
+  await bar.dispatchEvent({ type: 'click', target: makeBtn('trigger-main-reclaim') });
+  assert.equal(reclaimCalls.length, 1, 'BLOCKED workspace with only COMPLETED pending managed subsessions must block click');
+
   state.liveConsole.detail.managed_subsessions = state.liveConsole.detail.managed_subsessions.map(s => ({ ...s, status: 'RUNNING' }));
   hooks.renderConsoleSubSessionsBar();
   assert.ok(!bar.innerHTML.includes('data-subsess-act="trigger-main-reclaim"'), 'BLOCKED workspace without pending/reviewing managed subsession must hide trigger-main-reclaim');

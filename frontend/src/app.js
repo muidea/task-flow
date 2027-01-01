@@ -19184,9 +19184,23 @@ function canTriggerConsoleMainReclaim(rows = null) {
   if (wsStatus !== 'BLOCKED' || !Boolean(ws?.assigned_node_id || lc.snapshot?.node_id)) {
     return false;
   }
+  const detailItems = Array.isArray(lc.detail?.items) ? lc.detail.items : [];
+  const managedSubs = Array.isArray(lc.detail?.managed_subsessions)
+    ? lc.detail.managed_subsessions
+    : [];
+  const activeManagedItemIds = new Set(
+    managedSubs
+      .filter(s => s && s.status !== 'ACCEPTED' && s.status !== 'DESTROYED')
+      .map(s => s.item_id)
+  );
+  if (detailItems.some(it => it && it.status === 'FAILED' && !activeManagedItemIds.has(it.item_id))) {
+    return false;
+  }
   const list = Array.isArray(rows) ? rows : collectWorkspaceSubSessions();
   return list.some(
-    r => r.managedStatus === 'PENDING_MAIN_REVIEW' || r.managedStatus === 'REVIEWING'
+    r =>
+      (r.managedStatus === 'PENDING_MAIN_REVIEW' || r.managedStatus === 'REVIEWING') &&
+      r.itemStatus === 'FAILED'
   );
 }
 

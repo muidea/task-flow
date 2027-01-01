@@ -7,7 +7,7 @@ use taskflow_proto::{
     AcpPermissionMode, CommitReason, DraftDispatchMode, DraftEntry, DraftStatus,
     ExecuteWorkspaceItemRequest, ExecutionDriverMode, GitRepoSource, ManagedSubsessionStatus,
     NodeAdminStatus, NodeHealthStatus, PatchTaskItemRequest, ReclaimWorkspaceSubsessionsResponse,
-    SessionMode, SubsessionReclaimStatus, TaskFlowError, TaskFlowResult, TaskItemAction,
+    SessionMode, SubsessionReclaimStatus, TaskFlowError, TaskFlowResult, TaskItem, TaskItemAction,
     TaskItemStatus, UpdateRole, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
     WorkspaceManagedSubsession, WorkspaceStatus, is_ephemeral_subsession_key,
     is_review_subsession_key, sanitize_session_key,
@@ -1448,6 +1448,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         &task,
         &item,
         reused_idle,
+        &agent_profile,
         &prompt,
         sys_ctx.as_deref(),
         "main-reclaim",
@@ -1506,6 +1507,7 @@ async fn dispatch_prepared_main_turn_unlocked(
     task: &taskflow_proto::WorkTask,
     item: &taskflow_proto::TaskItem,
     reused_idle: bool,
+    agent_profile: &str,
     prompt: &str,
     sys_ctx: Option<&str>,
     idem_prefix: &str,
@@ -1540,6 +1542,48 @@ async fn dispatch_prepared_main_turn_unlocked(
         ) || (allow_blocked && ws_latest.status == WorkspaceStatus::Blocked);
         if ws_latest.assigned_node_id.as_deref() != Some(node_id) || !ws_status_ok || has_blocking {
             return Ok(MainWakeOutcome::Deferred("DEFERRED_WORKSPACE_BUSY"));
+        }
+
+        let prev_cfg = item.driver_config.clone();
+        let prev_exec = item.exec_command.clone();
+        let prev_profile = cfg.agent_profile.trim().to_string();
+        let target_profile = agent_profile.trim();
+        let profile_changed =
+            !target_profile.is_empty() && !prev_profile.eq_ignore_ascii_case(target_profile);
+        let profile_differs = !target_profile.is_empty() && prev_profile != target_profile;
+        if profile_changed {
+            cfg.agent_profile = target_profile.to_string();
+            cfg.model = None;
+            cfg.thought_level = None;
+            if crate::control_http::workspace_defaults_match_target_profile(
+                &lease,
+                &ws_latest,
+                target_profile,
+                Some(node_id),
+            )
+            .await
+            {
+                cfg.model = ws_latest
+                    .default_acp_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string);
+                let is_orch_model = cfg
+                    .model
+                    .as_deref()
+                    .is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"));
+                if !is_orch_model {
+                    cfg.thought_level = ws_latest
+                        .default_acp_thought_level
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string);
+                }
+            }
+        } else if profile_differs {
+            cfg.agent_profile = target_profile.to_string();
         }
 
         let updated_item = lease
@@ -1581,73 +1625,95 @@ async fn dispatch_prepared_main_turn_unlocked(
             .ok()
             .flatten();
 
-        let cmd = WorkspaceInputCommand {
-            expected_epoch: ws_latest.current_epoch,
-            idempotency_key: format!(
-                "{idem_prefix}-{}-{}",
-                ws_latest.workspace_id,
-                Uuid::new_v4().simple()
-            ),
-            payload: WorkspaceInputPayload::SendTurn {
-                session_key: "main".to_string(),
-                item_id: Some(updated_item.item_id.clone()),
-                prompt: prompt.to_string(),
-                model: cfg.model.clone(),
-                thought_level: cfg.thought_level.clone(),
-                attachments: Vec::new(),
-                system_context: sys_ctx.map(str::to_string),
-                turn_id: turn_id.map(str::to_string),
-                guard_auto_fix: None,
-                review_auto_fix: None,
-            },
-        };
-        let input_path = format!("/agent/v1/workspaces/{}/input", ws_latest.workspace_id);
-        let input_res = transport.post_json(node_id, &input_path, &cmd, None).await;
+        let need_exec_fallback = if profile_differs {
+            // `WorkspaceInputPayload::SendTurn` does not carry `agent_profile`; bypass it so
+            // Agent executes `updated_item` with the newly validated profile via `/items/execute`.
+            true
+        } else {
+            let cmd = WorkspaceInputCommand {
+                expected_epoch: ws_latest.current_epoch,
+                idempotency_key: format!(
+                    "{idem_prefix}-{}-{}",
+                    ws_latest.workspace_id,
+                    Uuid::new_v4().simple()
+                ),
+                payload: WorkspaceInputPayload::SendTurn {
+                    session_key: "main".to_string(),
+                    item_id: Some(updated_item.item_id.clone()),
+                    prompt: prompt.to_string(),
+                    model: cfg.model.clone(),
+                    thought_level: cfg.thought_level.clone(),
+                    attachments: Vec::new(),
+                    system_context: sys_ctx.map(str::to_string),
+                    turn_id: turn_id.map(str::to_string),
+                    guard_auto_fix: None,
+                    review_auto_fix: None,
+                },
+            };
+            let input_path = format!("/agent/v1/workspaces/{}/input", ws_latest.workspace_id);
+            let input_res = transport.post_json(node_id, &input_path, &cmd, None).await;
 
-        let need_exec_fallback = match input_res {
-            Ok(resp) if resp.status().is_success() => false,
-            Ok(resp) => {
-                let st = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                let err = decode_agent_http_error(
-                    st,
-                    &body,
-                    format!("agent SendTurn node {node_id} {input_path} returned {st}: {body}"),
-                );
-                match &err {
-                    TaskFlowError::Conflict(_) | TaskFlowError::NotFound(_) => true,
-                    TaskFlowError::EpochFenced(m)
-                        if m.contains("no active") || m.contains("not hosted") =>
-                    {
-                        true
-                    }
-                    _ => {
-                        if marked_running_seq.is_some() {
+            match input_res {
+                Ok(resp) if resp.status().is_success() => false,
+                Ok(resp) => {
+                    let st = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    let err = decode_agent_http_error(
+                        st,
+                        &body,
+                        format!("agent SendTurn node {node_id} {input_path} returned {st}: {body}"),
+                    );
+                    match &err {
+                        TaskFlowError::Conflict(_) | TaskFlowError::NotFound(_) => true,
+                        TaskFlowError::EpochFenced(m)
+                            if m.contains("no active") || m.contains("not hosted") =>
+                        {
+                            true
+                        }
+                        _ => {
+                            if marked_running_seq.is_some() {
+                                let _ = lease
+                                    .revert_running_item_to_session_idle_with_seq(
+                                        workspace_id,
+                                        &updated_item.item_id,
+                                        marked_running_seq,
+                                    )
+                                    .await;
+                            }
                             let _ = lease
-                                .revert_running_item_to_session_idle_with_seq(
+                                .restore_session_idle_item_after_failed_turn(
                                     workspace_id,
                                     &updated_item.item_id,
-                                    marked_running_seq,
+                                    prev_cfg.clone(),
+                                    prev_exec.clone(),
                                 )
                                 .await;
+                            return Err(err);
                         }
-                        return Err(err);
                     }
                 }
-            }
-            Err(e) => {
-                if marked_running_seq.is_some() {
+                Err(e) => {
+                    if marked_running_seq.is_some() {
+                        let _ = lease
+                            .revert_running_item_to_session_idle_with_seq(
+                                workspace_id,
+                                &updated_item.item_id,
+                                marked_running_seq,
+                            )
+                            .await;
+                    }
                     let _ = lease
-                        .revert_running_item_to_session_idle_with_seq(
+                        .restore_session_idle_item_after_failed_turn(
                             workspace_id,
                             &updated_item.item_id,
-                            marked_running_seq,
+                            prev_cfg.clone(),
+                            prev_exec.clone(),
                         )
                         .await;
+                    return Err(TaskFlowError::GitSyncFailed(format!(
+                        "agent SendTurn node {node_id} {input_path} failed: {e}"
+                    )));
                 }
-                return Err(TaskFlowError::GitSyncFailed(format!(
-                    "agent SendTurn node {node_id} {input_path} failed: {e}"
-                )));
             }
         };
 
@@ -1716,6 +1782,14 @@ async fn dispatch_prepared_main_turn_unlocked(
                                 )
                                 .await;
                         }
+                        let _ = lease
+                            .restore_session_idle_item_after_failed_turn(
+                                workspace_id,
+                                &updated_item.item_id,
+                                prev_cfg.clone(),
+                                prev_exec.clone(),
+                            )
+                            .await;
                         return Ok(MainWakeOutcome::Deferred(
                             "workspace drifted during reactivation",
                         ));
@@ -1733,6 +1807,14 @@ async fn dispatch_prepared_main_turn_unlocked(
                             )
                             .await;
                     }
+                    let _ = lease
+                        .restore_session_idle_item_after_failed_turn(
+                            workspace_id,
+                            &updated_item.item_id,
+                            prev_cfg.clone(),
+                            prev_exec.clone(),
+                        )
+                        .await;
                     return Err(decode_agent_http_error(
                         st,
                         &body,
@@ -1749,6 +1831,14 @@ async fn dispatch_prepared_main_turn_unlocked(
                             )
                             .await;
                     }
+                    let _ = lease
+                        .restore_session_idle_item_after_failed_turn(
+                            workspace_id,
+                            &updated_item.item_id,
+                            prev_cfg.clone(),
+                            prev_exec.clone(),
+                        )
+                        .await;
                     return Err(TaskFlowError::GitSyncFailed(format!(
                         "agent execute node {node_id} {exec_path} failed: {e}"
                     )));
@@ -2782,6 +2872,23 @@ pub(crate) async fn trigger_main_review_for_managed_subsessions(
     .await;
 }
 
+fn is_main_acp_item(it: &TaskItem) -> bool {
+    it.driver_mode == ExecutionDriverMode::AcpAgent
+        && it.acp_driver_config().is_none_or(|c| {
+            sanitize_session_key(c.session_key.as_deref().unwrap_or("main")) == "main"
+        })
+}
+
+fn has_blocking_non_subsession_failure(
+    ws_items: &[TaskItem],
+    active_managed_item_ids: &HashSet<&str>,
+) -> bool {
+    ws_items.iter().any(|it| {
+        it.status == TaskItemStatus::Failed
+            && (is_main_acp_item(it) || !active_managed_item_ids.contains(it.item_id.as_str()))
+    })
+}
+
 async fn trigger_main_review_for_managed_subsessions_locked(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
@@ -2855,6 +2962,25 @@ async fn trigger_main_review_for_managed_subsessions_locked(
     if ws_items.iter().any(|it| it.is_blocking_serial_dispatch()) {
         return None;
     }
+    if ws.status == WorkspaceStatus::Blocked {
+        let all_managed_subs = lease
+            .list_workspace_managed_subsessions(workspace_id)
+            .await
+            .unwrap_or_default();
+        let active_managed_item_ids: HashSet<&str> = all_managed_subs
+            .iter()
+            .filter(|s| {
+                !matches!(
+                    s.status,
+                    ManagedSubsessionStatus::Accepted | ManagedSubsessionStatus::Destroyed
+                )
+            })
+            .map(|s| s.item_id.as_str())
+            .collect();
+        if has_blocking_non_subsession_failure(&ws_items, &active_managed_item_ids) {
+            return None;
+        }
+    }
     let mut terminal: Vec<_> = pending
         .into_iter()
         .filter_map(|cand| {
@@ -2874,7 +3000,6 @@ async fn trigger_main_review_for_managed_subsessions_locked(
             .iter()
             .position(|(_, it)| it.status == TaskItemStatus::Failed)
             .map(|idx| terminal.remove(idx))
-            .or_else(|| terminal.into_iter().next())
     } else {
         terminal.into_iter().next()
     }?;
@@ -2916,6 +3041,48 @@ async fn trigger_main_review_for_managed_subsessions_locked(
         return None;
     }
 
+    let ws_after_lock = lease.get_workspace(workspace_id).await.ok()?;
+    if matches!(
+        ws_after_lock.status,
+        WorkspaceStatus::Unbound | WorkspaceStatus::Migrating | WorkspaceStatus::Paused
+    ) {
+        return None;
+    }
+    let ws_items_after_lock = lease.list_workspace_items(workspace_id).await.ok()?;
+    if ws_items_after_lock
+        .iter()
+        .any(|it| it.is_blocking_serial_dispatch())
+    {
+        return None;
+    }
+    let all_managed_subs_after = lease
+        .list_workspace_managed_subsessions(workspace_id)
+        .await
+        .unwrap_or_default();
+    let active_managed_ids_after: HashSet<&str> = all_managed_subs_after
+        .iter()
+        .filter(|s| {
+            !matches!(
+                s.status,
+                ManagedSubsessionStatus::Accepted | ManagedSubsessionStatus::Destroyed
+            )
+        })
+        .map(|s| s.item_id.as_str())
+        .collect();
+    let sub_item_failed = ws_items_after_lock
+        .iter()
+        .any(|it| it.item_id == sub.item_id && it.status == TaskItemStatus::Failed);
+    let non_sub_failed_after =
+        has_blocking_non_subsession_failure(&ws_items_after_lock, &active_managed_ids_after);
+    if ws_after_lock.status == WorkspaceStatus::Blocked
+        && (non_sub_failed_after || !sub_item_failed)
+    {
+        return None;
+    }
+    let allow_blocked = ws_after_lock.status == WorkspaceStatus::Blocked
+        && sub_item_failed
+        && !non_sub_failed_after;
+
     let Ok((task, item, reused_idle)) = lease
         .ensure_session_turn_item_with_context(
             workspace_id,
@@ -2933,9 +3100,10 @@ async fn trigger_main_review_for_managed_subsessions_locked(
     else {
         return None;
     };
-    let created_new_item = !reused_idle && !ws_items.iter().any(|it| it.item_id == item.item_id);
-
-    let allow_blocked = ws.status == WorkspaceStatus::Blocked;
+    let created_new_item = !reused_idle
+        && !ws_items_after_lock
+            .iter()
+            .any(|it| it.item_id == item.item_id);
 
     if let Ok(false) = lease
         .mark_managed_subsession_reviewing(workspace_id, &sub.subsession_id, &item.item_id)
@@ -2958,6 +3126,7 @@ async fn trigger_main_review_for_managed_subsessions_locked(
         &task,
         &item,
         reused_idle,
+        &agent_profile,
         &prompt,
         sys_ctx.as_deref(),
         "sub-review",
