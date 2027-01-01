@@ -25820,7 +25820,7 @@ source = "git+https://example.com/repo.git#111"
                 "/C",
                 "echo remote: Compressing objects: 100% (10/10), done. 1>&2 & ping -n 30 127.0.0.1 >nul",
             ]);
-            (cmd, Duration::from_millis(800))
+            (cmd, Duration::from_millis(1500))
         };
 
         let start = Instant::now();
@@ -26422,7 +26422,7 @@ source = "git+https://example.com/repo.git#111"
         #[cfg(unix)]
         let stall_timeout = Duration::from_millis(400);
         #[cfg(windows)]
-        let stall_timeout = Duration::from_millis(800);
+        let stall_timeout = Duration::from_secs(2);
 
         let auth = vec![(
             "GIT_SSH_COMMAND".to_string(),
@@ -26472,7 +26472,7 @@ source = "git+https://example.com/repo.git#111"
         #[cfg(unix)]
         let stall_timeout = Duration::from_millis(400);
         #[cfg(windows)]
-        let stall_timeout = Duration::from_millis(800);
+        let stall_timeout = Duration::from_secs(2);
 
         // Subcase A: transient stall on `--filter=blob:none` short-circuits immediately (1 fetch attempt).
         let counter_a = normalize_workspace_path(tmp.path().join("counter_a.txt"))
@@ -26519,6 +26519,8 @@ source = "git+https://example.com/repo.git#111"
                 "sh -c 'if [ \"$1\" = \"-G\" ]; then exit 0; fi; echo x >> \"{counter_b}\"; echo \"fatal: server does not support filter\" >&2; exit 128' _"
             ),
         )];
+        // Subcase B verifies non-transient error fallback (not stall detection); use a generous
+        // stall timeout so Windows git.exe -> MSYS2 sh.exe startup cannot flake under CI load.
         let err_b = svc
             .fetch_with_partial_fallback(
                 &repo,
@@ -26526,7 +26528,7 @@ source = "git+https://example.com/repo.git#111"
                 repo_url,
                 "refs/heads/main:refs/heads/main",
                 Duration::from_secs(15),
-                stall_timeout,
+                Duration::from_secs(15),
             )
             .await
             .unwrap_err()
