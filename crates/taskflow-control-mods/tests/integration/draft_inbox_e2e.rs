@@ -8863,6 +8863,78 @@ async fn e2e_subsession_profile_validation_permanent_4xx_reclaim_and_failure_sho
         "workorch"
     );
 
+    // Seed a coexisting PENDING_MAIN_RECLAIM draft-* while ws is IDLE (before Step 4 puts ws into BLOCKED).
+    let db_url = format!("sqlite://{}", toml_path(&ctrl_root.join("control.db")));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let draft_coexist: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "Coexisting draft waiting for main reclaim".into(),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let disp_coexist: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft_coexist.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws.workspace_id.clone(),
+            mode: DraftDispatchMode::AcpTurn,
+            existing_task_id: None,
+            task_name: None,
+            agent_profile: Some("mock-acp".into()),
+            session_target: Some("isolated".into()),
+            trigger_immediately: Some(false),
+            handover_attachments: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let coexist_item_id = disp_coexist.created_item_id.expect("coexist item_id");
+    let ws_before_complete = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        taskflow_proto::ReportWorkspaceStatusRequest {
+            epoch: ws_before_complete.current_epoch,
+            instance_token: ws_before_complete.instance_token.unwrap_or_default(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: disp_coexist.created_task_id.clone(),
+            active_item_id: Some(coexist_item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            disk_quota_exceeded: false,
+            last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        repo.mark_draft_subsession_pending_reclaim(&draft_coexist.draft_id, &coexist_item_id)
+            .await
+            .unwrap()
+    );
+
     // 4) Permanent 400 from Agent /items/execute on manual START returns 400, marks item FAILED,
     // transitions SUB-A -> PENDING_MAIN_REVIEW, clears SWITCHING_TASK, and short-circuits SUB-B.
     *reject_item_id.lock().unwrap() = Some(sub_a.subsession.item_id.clone());
@@ -8930,7 +9002,21 @@ async fn e2e_subsession_profile_validation_permanent_4xx_reclaim_and_failure_sho
         "queued sibling subsession SUB-B must be short-circuited while SUB-A failed & awaits main review"
     );
 
-    // 5) POST /subsessions/reclaim recovers PENDING_MAIN_REVIEW managed subsession once node accepts main.
+    // 5) F-03: Coexisting PENDING_MAIN_RECLAIM draft-* on BLOCKED workspace must NOT deadlock
+    //    managed subsession recovery via POST /subsessions/reclaim.
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id).await.unwrap().status,
+        WorkspaceStatus::Blocked
+    );
+    assert!(
+        !repo
+            .list_workspace_subsessions_for_reclaim(&ws.workspace_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "coexisting draft-* must be pending reclaim to exercise F-03"
+    );
+
     fail_main_with_503.store(false, Ordering::SeqCst);
     let reclaim_resp: ReclaimWorkspaceSubsessionsResponse = client
         .post(format!(
@@ -8967,6 +9053,149 @@ async fn e2e_subsession_profile_validation_permanent_4xx_reclaim_and_failure_sho
             "queued sibling subsession SUB-B must remain un-dispatched while main reviews SUB-A, got: {log:?}"
         );
     }
+
+    // 6) F-06: Skipping the review item without /review rolls SUB-A back to PENDING_MAIN_REVIEW,
+    //    keeps SUB-B short-circuited (even with only_preferred=false), and stalled REVIEWING
+    //    is surfaced by list_workspaces_with_pending_subsession_work and recovered by /reclaim.
+    client
+        .post(format!("{ctrl_url}/api/v1/items/{review_item_id}/actions"))
+        .bearer_auth(adm)
+        .json(&TaskItemActionRequest {
+            action: TaskItemAction::Skip,
+            reason: Some("skip review without decision".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let rb_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let sub_a_cur = repo
+            .get_managed_subsession(&ws.workspace_id, &sub_a.subsession.subsession_id)
+            .await
+            .unwrap();
+        if sub_a_cur.status == ManagedSubsessionStatus::PendingMainReview
+            && sub_a_cur.review_item_id.is_none()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < rb_deadline,
+            "SUB-A did not roll back to PENDING_MAIN_REVIEW after skipping review item: {sub_a_cur:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !executed_items
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(iid, _)| iid == &sub_b.subsession.item_id),
+        "SUB-B must remain short-circuited after skipping main review item"
+    );
+
+    // Simulate stalled REVIEWING pointing to terminal/skipped review_item_id.
+    assert!(
+        repo.mark_managed_subsession_reviewing(
+            &ws.workspace_id,
+            &sub_a.subsession.subsession_id,
+            &review_item_id,
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        repo.list_workspaces_with_pending_subsession_work()
+            .await
+            .unwrap()
+            .contains(&ws.workspace_id)
+    );
+    let reclaim_resp_2: ReclaimWorkspaceSubsessionsResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/reclaim",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ReclaimWorkspaceSubsessionsRequest {
+            draft_ids: None,
+            include_idle_acp_sessions: Some(false),
+            sweep_legacy_closed: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reclaim_resp_2.status, "MANAGED_SUBSESSION_REVIEW_TRIGGERED");
+    let review_item_id_2 = reclaim_resp_2
+        .main_review_item_id
+        .expect("second main_review_item_id");
+    assert_ne!(review_item_id_2, review_item_id);
+
+    // 7) F-02 + F-01: Skip review_item_id_2, clear reject_item_id, and RETRY SUB-A ->
+    //    resets workspace_managed_subsessions, dispatches via background oneshot path,
+    //    and transitions both task_item and managed_subsession to RUNNING cleanly.
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/items/{review_item_id_2}/actions"
+        ))
+        .bearer_auth(adm)
+        .json(&TaskItemActionRequest {
+            action: TaskItemAction::Skip,
+            reason: Some("release serial slot for retry".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let rb2_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let sub_a_cur = repo
+            .get_managed_subsession(&ws.workspace_id, &sub_a.subsession.subsession_id)
+            .await
+            .unwrap();
+        if sub_a_cur.status == ManagedSubsessionStatus::PendingMainReview
+            && sub_a_cur.review_item_id.is_none()
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < rb2_deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    *reject_item_id.lock().unwrap() = None;
+    let retry_resp: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/items/{}/actions",
+            sub_a.subsession.item_id
+        ))
+        .bearer_auth(adm)
+        .json(&TaskItemActionRequest {
+            action: TaskItemAction::Retry,
+            reason: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(retry_resp.status, TaskItemStatus::Running);
+    let sub_a_after_retry = repo
+        .get_managed_subsession(&ws.workspace_id, &sub_a.subsession.subsession_id)
+        .await
+        .unwrap();
+    assert_eq!(sub_a_after_retry.status, ManagedSubsessionStatus::Running);
+    assert!(sub_a_after_retry.review_item_id.is_none());
+    assert!(sub_a_after_retry.review_note.is_none());
 
     mock_hb_stop.store(true, Ordering::Relaxed);
     let _ = mock_hb_h.await;

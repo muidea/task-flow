@@ -8559,6 +8559,14 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
             .await
             .unwrap()
     );
+    let reviewing_ws = repo
+        .list_workspaces_with_pending_subsession_work()
+        .await
+        .unwrap();
+    assert!(
+        reviewing_ws.contains(&ws.workspace_id),
+        "REVIEWING managed subsession must surface in list_workspaces_with_pending_subsession_work: {reviewing_ws:?}"
+    );
     let reworked = repo
         .record_managed_subsession_rework(
             &ws.workspace_id,
@@ -8754,6 +8762,58 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
                 cur_epoch,
                 "duplicate",
             )
+            .await
+            .unwrap()
+    );
+    // Retrying a FAILED managed subsession item must reset workspace_managed_subsessions back to PENDING
+    // and clear review_item_id/review_note so mark_managed_subsession_running succeeds on redispatch.
+    repo.create_managed_subsession(taskflow_storage::CreateManagedSubsessionRecord {
+        subsession_id: "SUB-RETRY-1".into(),
+        workspace_id: ws.workspace_id.clone(),
+        session_key: "sub-retry1".into(),
+        parent_session_key: "main".into(),
+        title: "Retry Reset Sub".into(),
+        goal: "verify Retry resets managed subsession".into(),
+        context_brief: "subsessions/SUB-RETRY-1/BRIEF.md".into(),
+        context_files: vec!["subsessions/SUB-RETRY-1/BRIEF.md".into()],
+        focus_repos: vec![],
+        task_id: task.task_id.clone(),
+        item_id: warn_item.item_id.clone(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        repo.mark_managed_subsession_pending_review(
+            &ws.workspace_id,
+            "SUB-RETRY-1",
+            &warn_item.item_id,
+            Some("node n1 (400): bad profile"),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        repo.mark_managed_subsession_reviewing(&ws.workspace_id, "SUB-RETRY-1", "ITM-REV-OLD")
+            .await
+            .unwrap()
+    );
+    let retried_it = repo
+        .apply_task_item_action(&warn_item.item_id, TaskItemAction::Retry, None)
+        .await
+        .unwrap();
+    assert_eq!(retried_it.status, TaskItemStatus::Ready);
+    let reset_sub = repo
+        .get_managed_subsession(&ws.workspace_id, "SUB-RETRY-1")
+        .await
+        .unwrap();
+    assert_eq!(
+        reset_sub.status,
+        taskflow_proto::ManagedSubsessionStatus::Pending
+    );
+    assert!(reset_sub.review_item_id.is_none());
+    assert!(reset_sub.review_note.is_none());
+    assert!(
+        repo.mark_managed_subsession_running(&ws.workspace_id, "SUB-RETRY-1")
             .await
             .unwrap()
     );

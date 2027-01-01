@@ -19085,14 +19085,18 @@ function collectWorkspaceSubSessions() {
     const isAwaitingInput = itemSt === 'AWAITING_INPUT';
     const isQueued = ['READY', 'PENDING', 'PAUSED'].includes(itemSt);
     const isFailed = itemSt === 'FAILED';
+    const isManagedAwaitingReview =
+      isManagedSub &&
+      (managedSub?.status === 'PENDING_MAIN_REVIEW' || managedSub?.status === 'REVIEWING');
     const isAwaitingReview =
       !isRunning &&
       !isAwaitingInput &&
       !isQueued &&
       !isFailed &&
-      Boolean(draftId) &&
-      linkedDraft?.status === 'DISPATCHED' &&
-      (itemSt === 'COMPLETED' || itemSt === 'SESSION_IDLE' || !liveSess);
+      (isManagedAwaitingReview ||
+        (Boolean(draftId) &&
+          linkedDraft?.status === 'DISPATCHED' &&
+          (itemSt === 'COMPLETED' || itemSt === 'SESSION_IDLE' || !liveSess)));
     const hasLiveSession = Boolean(liveSess && !isRunning);
     const isIdleLive = !isAwaitingReview && (hasLiveSession || itemSt === 'SESSION_IDLE');
 
@@ -19171,6 +19175,21 @@ function collectWorkspaceSubSessions() {
   return rows;
 }
 
+function canTriggerConsoleMainReclaim(rows = null) {
+  const lc = state.liveConsole;
+  if (!lc.open || !lc.wsId) return false;
+  if (lc.interactive) return true;
+  const ws = getConsoleWorkspace();
+  const wsStatus = ws?.status || lc.wsStatus || '';
+  if (wsStatus !== 'BLOCKED' || !Boolean(ws?.assigned_node_id || lc.snapshot?.node_id)) {
+    return false;
+  }
+  const list = Array.isArray(rows) ? rows : collectWorkspaceSubSessions();
+  return list.some(
+    r => r.managedStatus === 'PENDING_MAIN_REVIEW' || r.managedStatus === 'REVIEWING'
+  );
+}
+
 function renderConsoleSubSessionsBar() {
   const bar = document.getElementById('wc-subsessions-bar');
   if (!bar) return;
@@ -19221,7 +19240,9 @@ function renderConsoleSubSessionsBar() {
       case 'failed':
         return '<span class="px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300 font-semibold">执行失败</span>';
       case 'awaiting_review':
-        return '<span class="px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold" title="子会话进程已回收，来源草案等待人工验收">已回收 · 待验收</span>';
+        return r.isManagedSub
+          ? '<span class="px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold" title="受控子会话已执行完毕，等待 main 主会话验收">待验收</span>'
+          : '<span class="px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold" title="子会话进程已回收，来源草案等待人工验收">已回收 · 待验收</span>';
       default:
         return '<span class="px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-500 border border-slate-200">已回收</span>';
     }
@@ -19377,7 +19398,7 @@ function renderConsoleSubSessionsBar() {
               : ''
           }
           ${
-            lc.interactive
+            canTriggerConsoleMainReclaim(rows)
               ? '<button type="button" data-subsess-act="trigger-main-reclaim" class="px-2 py-0.5 rounded-md border border-indigo-300 bg-white hover:bg-indigo-100 text-indigo-800 font-semibold text-[10px]" title="触发 main 主会话验收并清理已完成或失效的临时子会话">触发 main 验收回收</button>'
               : ''
           }
@@ -26509,7 +26530,11 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
     return;
   }
   if (act === 'trigger-main-reclaim') {
-    if (!lc.wsId || !ensureLiveConsoleInteractive()) return;
+    if (!lc.wsId) return;
+    if (!canTriggerConsoleMainReclaim()) {
+      ensureLiveConsoleInteractive();
+      return;
+    }
     btn.disabled = true;
     try {
       const resp = await api.reclaimWorkspaceSubsessions(lc.wsId, {

@@ -5888,7 +5888,7 @@ impl TaskFlowRepo {
                 UNION
                 SELECT workspace_id
                 FROM workspace_managed_subsessions
-                WHERE status = 'PENDING_MAIN_REVIEW'
+                WHERE status IN ('PENDING_MAIN_REVIEW', 'REVIEWING')
             )
             ORDER BY workspace_id ASC
             "#,

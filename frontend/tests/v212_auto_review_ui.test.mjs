@@ -6415,12 +6415,18 @@ test('controlled sub-* badges, managed status, focus_repos, error visibility, sk
     actionCalls.push({ itemId, payload });
     return { item_id: itemId, status: payload.action === 'SKIP' ? 'SKIPPED' : 'READY' };
   };
-  api.reclaimWorkspaceSubsessions = async () => ({
-    status: 'MANAGED_SUBSESSION_REVIEW_TRIGGERED',
-    triggered_main_reclaim_draft_ids: [],
-    swept_destroyed_session_keys: [],
-    main_review_item_id: 'ITM-MAIN-REV',
-  });
+  api.getWorkspaceDetail = async () => state.liveConsole.detail;
+  api.getWorkspaceRuntime = async () => state.liveConsole.snapshot;
+  const reclaimCalls = [];
+  api.reclaimWorkspaceSubsessions = async (...args) => {
+    reclaimCalls.push(args);
+    return {
+      status: 'MANAGED_SUBSESSION_REVIEW_TRIGGERED',
+      triggered_main_reclaim_draft_ids: [],
+      swept_destroyed_session_keys: [],
+      main_review_item_id: 'ITM-MAIN-REV',
+    };
+  };
 
   // 1) hasAutoDispatchableNextItem matches backend serial-blocking semantics.
   assert.equal(
@@ -6446,18 +6452,20 @@ test('controlled sub-* badges, managed status, focus_repos, error visibility, sk
   );
 
   // 2) Render controlled sub-* vs draft-* badges, managed status, focus_repos, last_error, skip/retry buttons.
+  //    F-04: Realistic BLOCKED state has assigned_node_id='node-1' and interactive=false.
   const bar = document.getElementById('wc-subsessions-bar');
-  state.workspaces = [{ workspace_id: 'WS-SUB', status: 'BLOCKED' }];
+  state.workspaces = [{ workspace_id: 'WS-SUB', status: 'BLOCKED', assigned_node_id: 'node-1' }];
   state.liveConsole.open = true;
   state.liveConsole.wsId = 'WS-SUB';
   state.liveConsole.wsStatus = 'BLOCKED';
   state.liveConsole.channel = 'acp';
-  state.liveConsole.interactive = true;
+  state.liveConsole.interactive = false;
+  state.liveConsole._showClosedSubSessions = false;
   state.liveConsole.sessionKey = 'main';
-  state.liveConsole.sessionKeys = ['main', 'sub-aaaa1111', 'draft-bbbb2222'];
-  state.liveConsole.snapshot = { sessions: [] };
+  state.liveConsole.sessionKeys = ['main', 'sub-aaaa1111', 'draft-bbbb2222', 'sub-cccc3333', 'sub-dddd4444'];
+  state.liveConsole.snapshot = { node_id: 'node-1', sessions: [] };
   state.liveConsole.detail = {
-    workspace: { workspace_id: 'WS-SUB', status: 'BLOCKED' },
+    workspace: { workspace_id: 'WS-SUB', status: 'BLOCKED', assigned_node_id: 'node-1' },
     items: [
       {
         item_id: 'ITM-SUB-FAIL',
@@ -6473,6 +6481,20 @@ test('controlled sub-* badges, managed status, focus_repos, error visibility, sk
         status: 'READY',
         driver_mode: 'ACP_AGENT',
         driver_config: { session_key: 'draft-bbbb2222', session_mode: 'SINGLE_TURN' },
+      },
+      {
+        item_id: 'ITM-SUB-DONE-PEND',
+        name: 'Slice C Completed',
+        status: 'COMPLETED',
+        driver_mode: 'ACP_AGENT',
+        driver_config: { session_key: 'sub-cccc3333', session_mode: 'SINGLE_TURN' },
+      },
+      {
+        item_id: 'ITM-SUB-DONE-REV',
+        name: 'Slice D Reviewing',
+        status: 'COMPLETED',
+        driver_mode: 'ACP_AGENT',
+        driver_config: { session_key: 'sub-dddd4444', session_mode: 'SINGLE_TURN' },
       },
     ],
     dispatched_drafts_by_item: { 'ITM-DRF-READY': 'DRF-20270101-123456' },
@@ -6496,30 +6518,63 @@ test('controlled sub-* badges, managed status, focus_repos, error visibility, sk
         task_id: 'TSK-1',
         item_id: 'ITM-SUB-FAIL',
       },
+      {
+        subsession_id: 'SUB-CCCC3333',
+        workspace_id: 'WS-SUB',
+        session_key: 'sub-cccc3333',
+        title: 'Slice C - Done Pending',
+        status: 'PENDING_MAIN_REVIEW',
+        focus_repos: ['api'],
+        task_id: 'TSK-1',
+        item_id: 'ITM-SUB-DONE-PEND',
+      },
+      {
+        subsession_id: 'SUB-DDDD4444',
+        workspace_id: 'WS-SUB',
+        session_key: 'sub-dddd4444',
+        title: 'Slice D - Done Reviewing',
+        status: 'REVIEWING',
+        focus_repos: ['web'],
+        task_id: 'TSK-1',
+        item_id: 'ITM-SUB-DONE-REV',
+      },
     ],
   };
 
   const rows = hooks.collectWorkspaceSubSessions();
   const subRow = rows.find(r => r.sessionKey === 'sub-aaaa1111');
   const drfRow = rows.find(r => r.sessionKey === 'draft-bbbb2222');
+  const subDonePend = rows.find(r => r.sessionKey === 'sub-cccc3333');
+  const subDoneRev = rows.find(r => r.sessionKey === 'sub-dddd4444');
   assert.ok(subRow, 'failed non-destroyed managed subsession must stay visible');
   assert.equal(subRow.isDraft, false);
   assert.equal(subRow.isManagedSub, true);
   assert.equal(drfRow.isDraft, true);
+  // F-05: COMPLETED controlled subsessions awaiting review must NOT collapse into closed.
+  assert.equal(subDonePend.stateCode, 'awaiting_review');
+  assert.equal(subDoneRev.stateCode, 'awaiting_review');
 
   hooks.renderConsoleSubSessionsBar();
   const html = bar.innerHTML;
   assert.ok(html.includes('受控子会话'), 'sub-* must render 受控子会话 badge');
   assert.ok(html.includes('待 main 验收'), 'managed subsession must render PENDING_MAIN_REVIEW badge');
+  assert.ok(html.includes('main 验收中'), 'managed subsession must render REVIEWING badge');
+  assert.ok(html.includes('2 待验收'), 'COMPLETED managed subsessions must count as 待验收');
+  assert.ok(!html.includes('已回收'), 'COMPLETED awaiting-review managed subsessions must not show 已回收');
+  assert.ok(html.includes('>待验收<'), 'managed subsession awaiting_review badge must render 待验收');
+  assert.ok(!html.includes('已回收 · 待验收'), 'managed subsessions must not render draft-only 已回收 · 待验收 badge');
+  assert.ok(html.includes('Slice C - Done Pending'), 'PENDING_MAIN_REVIEW completed card must be visible by default');
+  assert.ok(html.includes('Slice D - Done Reviewing'), 'REVIEWING completed card must be visible by default');
   assert.ok(html.includes('magiccas'), 'focus_repos must render on card');
   assert.ok(html.includes('bad &lt;profile&gt;'), 'last_error must be HTML escaped');
   assert.ok(html.includes('data-subsess-act="retry" data-item-id="ITM-SUB-FAIL"'));
   assert.ok(html.includes('data-subsess-act="skip" data-item-id="ITM-SUB-FAIL"'));
+  assert.ok(html.includes('data-subsess-act="trigger-main-reclaim"'), 'trigger-main-reclaim must render under BLOCKED + interactive=false with assigned node and pending managed subsession');
   assert.ok(!/\son[a-z]+\s*=/i.test(html), 'zero inline event handlers required');
   // Draft card retains 草案 badge.
   assert.ok(html.includes('>草案<'));
 
-  // 3) Click retry / skip / trigger-main-reclaim delegated handlers.
+  // 3) Click retry / skip / trigger-main-reclaim delegated handlers under BLOCKED + interactive=false.
   const makeBtn = (act, itemId = '') => ({
     disabled: false,
     getAttribute(k) {
@@ -6537,5 +6592,24 @@ test('controlled sub-* badges, managed status, focus_repos, error visibility, sk
   assert.equal(actionCalls[1].payload.action, 'SKIP');
 
   await bar.dispatchEvent({ type: 'click', target: makeBtn('trigger-main-reclaim') });
+  assert.equal(reclaimCalls.length, 1);
   assert.ok(toasts.some(t => String(t.msg || t).includes('已触发 main 主会话验收受控子会话')));
+
+  // 4) Negative cases for F-04 under BLOCKED + interactive=false.
+  state.workspaces = [{ workspace_id: 'WS-SUB', status: 'BLOCKED', assigned_node_id: null }];
+  state.liveConsole.snapshot = { node_id: null, sessions: [] };
+  state.liveConsole.detail.workspace = { workspace_id: 'WS-SUB', status: 'BLOCKED', assigned_node_id: null };
+  hooks.renderConsoleSubSessionsBar();
+  assert.ok(!bar.innerHTML.includes('data-subsess-act="trigger-main-reclaim"'), 'unbound BLOCKED workspace must hide trigger-main-reclaim');
+  await bar.dispatchEvent({ type: 'click', target: makeBtn('trigger-main-reclaim') });
+  assert.equal(reclaimCalls.length, 1, 'unbound BLOCKED workspace must block click');
+
+  state.workspaces = [{ workspace_id: 'WS-SUB', status: 'BLOCKED', assigned_node_id: 'node-1' }];
+  state.liveConsole.snapshot = { node_id: 'node-1', sessions: [] };
+  state.liveConsole.detail.workspace = { workspace_id: 'WS-SUB', status: 'BLOCKED', assigned_node_id: 'node-1' };
+  state.liveConsole.detail.managed_subsessions = state.liveConsole.detail.managed_subsessions.map(s => ({ ...s, status: 'RUNNING' }));
+  hooks.renderConsoleSubSessionsBar();
+  assert.ok(!bar.innerHTML.includes('data-subsess-act="trigger-main-reclaim"'), 'BLOCKED workspace without pending/reviewing managed subsession must hide trigger-main-reclaim');
+  await bar.dispatchEvent({ type: 'click', target: makeBtn('trigger-main-reclaim') });
+  assert.equal(reclaimCalls.length, 1, 'BLOCKED workspace without pending/reviewing managed subsession must block click');
 });

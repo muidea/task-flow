@@ -6927,6 +6927,27 @@ impl TaskFlowRepo {
             .map_err(db_err)?;
         }
 
+        if action == TaskItemAction::Retry {
+            sqlx::query(
+                r#"
+                UPDATE workspace_managed_subsessions
+                SET status = 'PENDING',
+                    review_item_id = NULL,
+                    review_note = NULL,
+                    updated_at = ?
+                WHERE workspace_id = ?
+                  AND item_id = ?
+                  AND status IN ('PENDING_MAIN_REVIEW', 'REVIEWING', 'FAILED')
+                "#,
+            )
+            .bind(&now)
+            .bind(&item.workspace_id)
+            .bind(item_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        }
+
         if matches!(action, TaskItemAction::Pause | TaskItemAction::Skip) {
             sqlx::query(
                 r#"

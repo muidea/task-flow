@@ -1678,56 +1678,55 @@ impl StateLedgerHandler {
         if let Some((ws_id, _ws_status, pref_opt, only_preferred)) = follow_up_dispatch_ws.clone()
             && skip_reconcile_info.is_none()
         {
-            match tokio::time::timeout(
-                Duration::from_secs(12),
-                dispatch_next_runnable_item_inner(
-                    &self.repo_handle,
-                    self.git_handle.as_ref(),
-                    &self.dispatch_locks,
-                    &self.transport,
-                    self.config.control_advertise_url.as_deref(),
-                    &ws_id,
-                    pref_opt.as_deref(),
-                    only_preferred,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(DispatchAttempt::Dispatched)) => {
-                    if let Ok(updated_it) = lease.get_task_item(&msg.item_id).await {
-                        res = Ok(updated_it);
-                    }
-                }
-                Ok(Ok(DispatchAttempt::Busy)) | Ok(Err(TaskFlowError::Conflict(_))) => {
-                    if let Some(pref_id) = pref_opt {
-                        enqueue_deferred_dispatch_map(
-                            &self.deferred_dispatches,
-                            &ws_id,
-                            pref_id,
-                            false,
-                        );
-                    }
-                }
-                Ok(Ok(DispatchAttempt::IdleOrSkipped)) => {
-                    if let Ok(updated_it) = lease.get_task_item(&msg.item_id).await {
-                        res = Ok(updated_it);
-                    }
-                }
-                Ok(Err(err)) => {
-                    if lease
-                        .list_pending_review_managed_subsessions(&ws_id)
-                        .await
-                        .is_ok_and(|v| !v.is_empty())
-                    {
-                        let repo_handle = self.repo_handle.clone();
-                        let git_handle = self.git_handle.clone();
-                        let transport = self.transport.clone();
-                        let advertise_url = self.config.control_advertise_url.clone();
-                        let inflight_reclaims = self.inflight_reclaims.clone();
-                        let dispatch_locks = self.dispatch_locks.clone();
-                        let ws_id_bg = ws_id.clone();
-                        let _ = self.tasks.spawn(move |_cancel| {
-                            Box::pin(async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let repo_handle = self.repo_handle.clone();
+            let git_handle = self.git_handle.clone();
+            let dispatch_locks = self.dispatch_locks.clone();
+            let transport = self.transport.clone();
+            let advertise_url = self.config.control_advertise_url.clone();
+            let deferred_dispatches = self.deferred_dispatches.clone();
+            let inflight_reclaims = self.inflight_reclaims.clone();
+            let ws_id_bg = ws_id.clone();
+            let pref_opt_bg = pref_opt.clone();
+            if self
+                .tasks
+                .spawn(move |_cancel| {
+                    Box::pin(async move {
+                        let d_res = Box::pin(dispatch_next_runnable_item_inner(
+                            &repo_handle,
+                            git_handle.as_ref(),
+                            &dispatch_locks,
+                            &transport,
+                            advertise_url.as_deref(),
+                            &ws_id_bg,
+                            pref_opt_bg.as_deref(),
+                            only_preferred,
+                        ))
+                        .await;
+                        if let Some(pref_id) = pref_opt_bg
+                            && matches!(
+                                d_res,
+                                Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
+                            )
+                        {
+                            enqueue_deferred_dispatch_map(
+                                &deferred_dispatches,
+                                &ws_id_bg,
+                                pref_id,
+                                false,
+                            );
+                        }
+                        let should_trigger_sub_review =
+                            matches!(d_res, Err(ref err) if !matches!(err, TaskFlowError::Conflict(_)));
+                        let _ = tx.send(d_res);
+                        if should_trigger_sub_review
+                            && let Ok(bg_lease) = repo_handle.acquire()
+                            && bg_lease
+                                .list_pending_review_managed_subsessions(&ws_id_bg)
+                                .await
+                                .is_ok_and(|v| !v.is_empty())
+                        {
+                            Box::pin(
                                 crate::subsession_lifecycle::trigger_main_review_for_managed_subsessions(
                                     &repo_handle,
                                     git_handle.as_ref(),
@@ -1736,21 +1735,37 @@ impl StateLedgerHandler {
                                     &inflight_reclaims,
                                     &dispatch_locks,
                                     &ws_id_bg,
-                                )
-                                .await;
-                                Ok(())
-                            })
-                        });
+                                ),
+                            )
+                            .await;
+                        }
+                        Ok(())
+                    })
+                })
+                .is_ok()
+            {
+                match tokio::time::timeout(Duration::from_secs(12), rx).await {
+                    Ok(Ok(Ok(DispatchAttempt::Dispatched)))
+                    | Ok(Ok(Ok(DispatchAttempt::IdleOrSkipped))) => {
+                        if let Ok(updated_it) = lease.get_task_item(&msg.item_id).await {
+                            res = Ok(updated_it);
+                        }
                     }
-                    return reply_result::<taskflow_proto::TaskItem>(Err(err));
+                    Ok(Ok(Ok(DispatchAttempt::Busy))) | Ok(Ok(Err(TaskFlowError::Conflict(_)))) => {
+                    }
+                    Ok(Ok(Err(err))) => {
+                        return reply_result::<taskflow_proto::TaskItem>(Err(err));
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        tracing::warn!(
+                            workspace_id = %ws_id,
+                            item_id = %msg.item_id,
+                            "timed out waiting for immediate item dispatch; continuing in background state"
+                        );
+                    }
                 }
-                Err(_elapsed) => {
-                    tracing::warn!(
-                        workspace_id = %ws_id,
-                        item_id = %msg.item_id,
-                        "timed out waiting for immediate item dispatch; continuing in background state"
-                    );
-                }
+            } else if let Some(pref_id) = pref_opt {
+                enqueue_deferred_dispatch_map(&self.deferred_dispatches, &ws_id, pref_id, false);
             }
         } else if follow_up_dispatch_ws.is_some() || skip_reconcile_info.is_some() {
             let repo_handle = self.repo_handle.clone();
@@ -1823,6 +1838,7 @@ impl StateLedgerHandler {
                                     TaskItemStatus::Skipped,
                                     None,
                                     skip_reason.as_deref(),
+                                    false,
                                     false,
                                 ),
                             )
@@ -2059,6 +2075,7 @@ impl StateLedgerHandler {
             && (item_done || item_session_idle || item_terminal_fail)
         {
             let mut reclaimed_main_review = false;
+            let mut rolled_back_managed_review = false;
             if let Some(ref trigger_item_id) = msg.req.trigger_item_id {
                 if item_done || item_session_idle {
                     let req_outcome = msg.req.structured_outcome.as_ref();
@@ -2150,6 +2167,16 @@ impl StateLedgerHandler {
                             }
                         }
                     }
+                    if crate::subsession_lifecycle::rollback_reviewing_managed_subsessions_for_review_item(
+                        &lease,
+                        &msg.workspace_id,
+                        trigger_item_id,
+                        None,
+                    )
+                    .await
+                    {
+                        rolled_back_managed_review = true;
+                    }
                 } else if item_terminal_fail {
                     let note = msg
                         .req
@@ -2161,6 +2188,16 @@ impl StateLedgerHandler {
                     let _ = lease
                         .fail_main_subsession_reclaim(&msg.workspace_id, trigger_item_id, note)
                         .await;
+                    if crate::subsession_lifecycle::rollback_reviewing_managed_subsessions_for_review_item(
+                        &lease,
+                        &msg.workspace_id,
+                        trigger_item_id,
+                        Some(note),
+                    )
+                    .await
+                    {
+                        rolled_back_managed_review = true;
+                    }
                 }
             }
 
@@ -2370,6 +2407,7 @@ impl StateLedgerHandler {
                         was_explicitly_destroyed,
                         is_synthetic_session_close,
                         reclaimed_main_review,
+                        rolled_back_managed_review,
                         guard_autofix_triggered,
                         review_disposition,
                         req_item_status,
@@ -3178,6 +3216,7 @@ struct StateCommitPostReviewArgs {
     was_explicitly_destroyed: bool,
     is_synthetic_session_close: bool,
     reclaimed_main_review: bool,
+    rolled_back_managed_review: bool,
     guard_autofix_triggered: bool,
     review_disposition: crate::review_orchestrator::ReviewCommitDisposition,
     req_item_status: Option<TaskItemStatus>,
@@ -3210,6 +3249,7 @@ async fn finish_state_commit_post_review(args: StateCommitPostReviewArgs) {
         was_explicitly_destroyed,
         is_synthetic_session_close,
         reclaimed_main_review,
+        rolled_back_managed_review,
         guard_autofix_triggered,
         review_disposition,
         req_item_status,
@@ -3453,6 +3493,7 @@ async fn finish_state_commit_post_review(args: StateCommitPostReviewArgs) {
                 req_structured_outcome.as_ref(),
                 req_item_error.as_deref(),
                 reclaimed_main_review,
+                rolled_back_managed_review,
             ),
         )
         .await;
@@ -4125,13 +4166,26 @@ async fn dispatch_next_runnable_item_unlocked_with_freshness(
     {
         return Ok(DispatchAttempt::IdleOrSkipped);
     }
-    if !only_preferred && preferred_item_id.is_none() {
-        let pending_subs = lease
-            .list_pending_review_managed_subsessions(workspace_id)
+    if !only_preferred {
+        let managed_subs = lease
+            .list_workspace_managed_subsessions(workspace_id)
             .await
             .unwrap_or_default();
         let mut has_failed_unreviewed_sub = false;
-        for sub in pending_subs {
+        for sub in managed_subs {
+            if !matches!(
+                sub.status,
+                taskflow_proto::ManagedSubsessionStatus::PendingMainReview
+                    | taskflow_proto::ManagedSubsessionStatus::Reviewing
+                    | taskflow_proto::ManagedSubsessionStatus::Failed
+            ) {
+                continue;
+            }
+            if item.item_id == sub.item_id
+                || sub.review_item_id.as_deref() == Some(item.item_id.as_str())
+            {
+                continue;
+            }
             if lease
                 .get_task_item(&sub.item_id)
                 .await
@@ -5689,6 +5743,7 @@ pub(crate) async fn replay_deferred_post_commit_for_review_cycle_source(
                 src_item.structured_outcome.as_ref(),
                 src_item.last_error.as_deref(),
                 reclaimed_main_review,
+                false,
             ),
         )
         .await;
