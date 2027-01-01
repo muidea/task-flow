@@ -4907,14 +4907,54 @@ function syncHash() {
   }
 }
 
+function safeDecodeHashSegment(seg) {
+  try {
+    return decodeURIComponent(String(seg || ''));
+  } catch (_) {
+    return '';
+  }
+}
+
+function normalizeWorkspaceRouteId(rawId) {
+  const id = String(rawId || '').trim();
+  if (!id) return '';
+  if (/[\/\\]|\.\.|[\x00-\x1f\x7f]/.test(id)) return '';
+  return id;
+}
+
+function parseConsoleRouteOptsFromQuery(queryPart) {
+  const params = queryPart ? new URLSearchParams(queryPart) : null;
+  const sessionKey = params?.get('session') || undefined;
+  const rawTurn = params?.get('turn');
+  const parsedTurn =
+    rawTurn !== null && rawTurn !== undefined && rawTurn !== '' && Number.isFinite(Number(rawTurn))
+      ? Number(rawTurn)
+      : null;
+  const todoId = params?.get('todo') || '';
+  const focusTarget =
+    parsedTurn !== null || todoId
+      ? {
+          kind: parsedTurn !== null ? 'PLAN_CONFIRM' : '',
+          turnIndex: parsedTurn,
+          todoId: todoId || undefined,
+        }
+      : undefined;
+  return {
+    ...(sessionKey ? { sessionKey } : {}),
+    ...(focusTarget ? { focusTarget } : {}),
+  };
+}
+
 async function applyHashRoute() {
   if (typeof window === 'undefined') return;
   const raw = (window.location.hash || '').replace(/^#\/?/, '');
   if (!raw) return;
   const [pathPart, queryPart] = raw.split('?');
-  const segs = pathPart.split('/').filter(Boolean).map(s => decodeURIComponent(s));
+  const rawSegs = pathPart.split('/').filter(Boolean);
+  const segs = rawSegs.map(safeDecodeHashSegment);
   if (!segs.length) return;
 
+  let shouldSyncCanonicalHash = false;
   state._applyingRoute = true;
   try {
     if (segs[0] === 'audit') {
@@ -4957,40 +4997,41 @@ async function applyHashRoute() {
       return;
     }
     if (segs[0] === 'workspaces') {
-      if (segs[1] && segs[2] === 'console') {
-        const params = queryPart ? new URLSearchParams(queryPart) : null;
-        const sessionKey = params?.get('session') || undefined;
-        const rawTurn = params?.get('turn');
-        const parsedTurn =
-          rawTurn !== null && rawTurn !== undefined && rawTurn !== '' && Number.isFinite(Number(rawTurn))
-            ? Number(rawTurn)
-            : null;
-        const todoId = params?.get('todo') || '';
-        const focusTarget =
-          parsedTurn !== null || todoId
-            ? {
-                kind: parsedTurn !== null ? 'PLAN_CONFIRM' : '',
-                turnIndex: parsedTurn,
-                todoId: todoId || undefined,
-              }
-            : undefined;
-        await openLiveConsole(segs[1], {
-          updateHash: false,
-          ...(sessionKey ? { sessionKey } : {}),
-          ...(focusTarget ? { focusTarget } : {}),
-        });
-        return;
-      }
-      if (segs[1] && segs[2] === 'files') {
-        const params = queryPart ? new URLSearchParams(queryPart) : null;
-        const rawScope = params?.get('scope') || undefined;
-        const rawRepo = params?.get('repo') || params?.get('repo_id') || undefined;
-        await openWorkspaceFilesView(segs[1], {
-          updateHash: false,
-          scope: rawScope,
-          ...(rawScope === 'data' && rawRepo ? { repoId: rawRepo } : {}),
-          path: params?.get('path') || undefined,
-        });
+      if (rawSegs.length >= 2) {
+        const targetWsId = normalizeWorkspaceRouteId(segs[1]);
+        if (!targetWsId) {
+          toast('工作区链接无效，已返回工作区列表', true);
+          switchTab('workspaces', { updateHash: false });
+          renderWorkspaces();
+          shouldSyncCanonicalHash = true;
+          return;
+        }
+        if (segs[2] === 'files') {
+          const params = queryPart ? new URLSearchParams(queryPart) : null;
+          const rawScope = params?.get('scope') || undefined;
+          const rawRepo = params?.get('repo') || params?.get('repo_id') || undefined;
+          await openWorkspaceFilesView(targetWsId, {
+            updateHash: false,
+            scope: rawScope,
+            ...(rawScope === 'data' && rawRepo ? { repoId: rawRepo } : {}),
+            path: params?.get('path') || undefined,
+          });
+          return;
+        }
+        if (!segs[2] || segs[2] === 'console') {
+          const ok = await openLiveConsole(targetWsId, {
+            updateHash: false,
+            ...parseConsoleRouteOptsFromQuery(queryPart),
+          });
+          if (!segs[2] || ok === false) {
+            shouldSyncCanonicalHash = true;
+          }
+          return;
+        }
+        toast('未识别的工作区子路径，已返回工作区列表', true);
+        switchTab('workspaces', { updateHash: false });
+        renderWorkspaces();
+        shouldSyncCanonicalHash = true;
         return;
       }
       if (queryPart) {
@@ -5014,6 +5055,9 @@ async function applyHashRoute() {
     }
   } finally {
     state._applyingRoute = false;
+    if (shouldSyncCanonicalHash) {
+      syncHash();
+    }
   }
 }
 
@@ -6735,7 +6779,7 @@ function renderOverview() {
             return `
             <div class="bg-white/90 px-2.5 py-1.5 rounded-lg border border-rose-200 space-y-1">
               <div class="flex items-center justify-between gap-2">
-                <span class="truncate"><strong class="badge-mono text-rose-800">${esc(w.workspace_id)}</strong> ${esc(w.name)}</span>
+                <button type="button" data-action="open-console" data-id="${esc(w.workspace_id)}" class="truncate text-left hover:underline" title="点击进入工作区控制台"><strong class="badge-mono text-rose-800">${esc(w.workspace_id)}</strong> ${esc(w.name)}</button>
                 <div class="flex items-center gap-1 shrink-0">
                   <button type="button" data-action="open-detail" data-id="${esc(w.workspace_id)}" class="px-2 py-0.5 rounded bg-rose-600 text-white">排查</button>
                   <button type="button" data-action="open-console" data-id="${esc(w.workspace_id)}" class="px-2 py-0.5 rounded bg-slate-900 text-white">控制台</button>
@@ -6754,7 +6798,7 @@ function renderOverview() {
         <div class="mt-2 space-y-1.5 text-xs">
           ${awaitingList.slice(0, 5).map(w => `
             <div class="flex items-center justify-between bg-white/90 px-2.5 py-1.5 rounded-lg border border-violet-200 gap-2">
-              <span class="truncate"><strong class="badge-mono text-violet-800">${esc(w.workspace_id)}</strong> ${esc(w.name)} (Epoch ${w.current_epoch})</span>
+              <button type="button" data-action="open-console" data-id="${esc(w.workspace_id)}" class="truncate text-left hover:underline" title="点击进入工作区控制台"><strong class="badge-mono text-violet-800">${esc(w.workspace_id)}</strong> ${esc(w.name)} (Epoch ${w.current_epoch})</button>
               <button type="button" data-action="open-console" data-id="${esc(w.workspace_id)}" class="px-2 py-0.5 rounded bg-violet-700 text-white shrink-0">响应</button>
             </div>
           `).join('') || '<div class="text-slate-400">暂无待响应工作区</div>'}
@@ -6779,7 +6823,7 @@ function renderOverview() {
           }).join('') || ''}
           ${drainingList.slice(0, 3).map(w => `
             <div class="flex items-center justify-between bg-white/90 px-2.5 py-1.5 rounded-lg border border-amber-200 gap-2">
-              <span class="truncate">待迁出 <strong class="badge-mono">${esc(w.workspace_id)}</strong> (${esc(w.assigned_node_id || '-')})</span>
+              <button type="button" data-action="open-console" data-id="${esc(w.workspace_id)}" class="truncate text-left hover:underline" title="点击进入工作区控制台">待迁出 <strong class="badge-mono">${esc(w.workspace_id)}</strong> (${esc(w.assigned_node_id || '-')})</button>
               <button type="button" data-action="open-migrate" data-id="${esc(w.workspace_id)}" class="px-2 py-0.5 rounded bg-amber-600 text-white shrink-0">迁出</button>
             </div>
           `).join('')}
@@ -7209,7 +7253,7 @@ function renderWorkspaces() {
             <div class="flex items-start gap-2 min-w-0">
               <span class="mt-0.5 shrink-0">${indicatorHtml}</span>
               <div class="min-w-0 flex-1">
-                <button type="button" data-action="open-files" data-id="${esc(w.workspace_id)}" class="group inline-flex flex-wrap items-center gap-1.5 text-left max-w-full" title="点击打开文件浏览">
+                <button type="button" data-action="open-console" data-id="${esc(w.workspace_id)}" class="group inline-flex flex-wrap items-center gap-1.5 text-left max-w-full" title="点击进入工作区控制台">
                   <span class="badge-mono font-bold text-indigo-700 group-hover:underline shrink-0">${esc(w.workspace_id)}</span>
                   <span class="${sm.titleCls} group-hover:text-indigo-700 group-hover:underline truncate">${esc(w.name)}</span>
                 </button>
@@ -7281,7 +7325,7 @@ function renderWorkspaces() {
                   </span>
                   <span class="text-[10px] px-1.5 py-0.5 rounded bg-white/80 border border-slate-200/80 text-slate-700 font-semibold shrink-0">${esc(w.priority)}</span>
                 </div>
-                <button type="button" data-action="open-files" data-id="${esc(w.workspace_id)}" class="${cardSm.titleCls} hover:text-indigo-700 hover:underline truncate block w-full text-left" title="点击打开文件浏览">${esc(w.name)}</button>
+                <button type="button" data-action="open-console" data-id="${esc(w.workspace_id)}" class="${cardSm.titleCls} hover:text-indigo-700 hover:underline truncate block w-full text-left" title="点击进入工作区控制台">${esc(w.name)}</button>
                 ${cardExtraBadge}
                 ${renderMigratedOutBadgeHtml(w)}
                 <div class="text-[11px] text-slate-600 truncate">${esc(w.common_goal)}</div>
@@ -21454,6 +21498,15 @@ async function loadSessionHistoryIntoConsole(wsId, sessionKey, { beforeSeq = nul
 }
 
 async function openLiveConsole(wsId, opts = {}) {
+  const cleanWsId = normalizeWorkspaceRouteId(wsId);
+  if (!cleanWsId) {
+    toast('未指定有效工作区，已返回工作区列表', true);
+    closeLiveConsole();
+    switchTab('workspaces', { updateHash: opts.updateHash !== false });
+    renderWorkspaces();
+    return false;
+  }
+  wsId = cleanWsId;
   if (
     !opts._confirmedDiscard &&
     state.activeTab === 'workspace-files' &&
@@ -21650,7 +21703,35 @@ async function openLiveConsole(wsId, opts = {}) {
       api.getWorkspaceSessionHistory(wsId, prefetchSessionKey),
       ...(needsNodes ? [api.getNodes()] : []),
     ]);
-    if (state.liveConsole !== lc || lc.wsId !== wsId || !lc.open) return;
+    if (state.liveConsole !== lc || lc.wsId !== wsId || !lc.open) return false;
+
+    if (detailRes.status === 'rejected') {
+      const errStatus = Number(detailRes.reason?.status || 0);
+      const errCode = String(detailRes.reason?.body?.code || '').trim().toUpperCase();
+      const errMsg = String(detailRes.reason?.message || '');
+      if (errStatus === 403) {
+        closeLiveConsole();
+        toast(errMsg || `无权限访问工作区 ${wsId}`, true);
+        switchTab('workspaces', { updateHash: opts.updateHash !== false });
+        renderWorkspaces();
+        return false;
+      }
+      if (errStatus === 401) {
+        closeLiveConsole();
+        return false;
+      }
+      if (
+        errStatus === 404 ||
+        errCode === 'ERR_NOT_FOUND' ||
+        (errStatus === 400 && /invalid|not found|workspace/i.test(errMsg))
+      ) {
+        closeLiveConsole();
+        toast(`工作区 ${wsId} 不存在或已删除，已返回工作区列表`, true);
+        switchTab('workspaces', { updateHash: opts.updateHash !== false });
+        renderWorkspaces();
+        return false;
+      }
+    }
 
     if (needsNodes && nodesRes?.status === 'fulfilled' && Array.isArray(nodesRes.value)) {
       state.nodes = nodesRes.value;
@@ -21823,6 +21904,7 @@ async function openLiveConsole(wsId, opts = {}) {
     if (lc.interactive && !lc.sse && !lc._sseConnecting) {
       await connectConsoleSse();
     }
+    return true;
   } finally {
     if (state.liveConsole === lc) {
       lc._opening = false;
@@ -23487,10 +23569,10 @@ function renderTopology() {
   document.getElementById('pending-pool-grid').innerHTML = poolWorkspaces.map(w => `
     <div draggable="true" data-drag-workspace="${esc(w.workspace_id)}" class="p-3 rounded-xl border border-amber-200 bg-amber-50/50 cursor-grab space-y-1 text-xs">
       <div class="flex items-center justify-between">
-        <span class="badge-mono font-bold text-amber-800">${esc(w.workspace_id)}</span>
+        <button type="button" data-action="open-console" data-id="${esc(w.workspace_id)}" class="badge-mono font-bold text-amber-800 hover:underline text-left" title="点击进入工作区控制台">${esc(w.workspace_id)}</button>
         <span class="px-1.5 py-0.5 rounded bg-white border border-amber-200">${esc(w.priority)} · ${w.required_slots} 槽位</span>
       </div>
-      <div class="font-semibold text-slate-900 truncate">${esc(w.name)}</div>
+      <button type="button" data-action="open-console" data-id="${esc(w.workspace_id)}" class="font-semibold text-slate-900 hover:text-indigo-700 hover:underline truncate block w-full text-left" title="点击进入工作区控制台">${esc(w.name)}</button>
       <div class="flex items-center justify-between pt-1">
         <span class="text-[11px] text-slate-500 truncate">${esc((w.affinity_tags || []).join(', ') || '通用标签')}</span>
         <button type="button" data-action="open-migrate" data-id="${esc(w.workspace_id)}" class="px-2 py-0.5 rounded bg-indigo-600 text-white shrink-0">派发</button>
@@ -23609,11 +23691,11 @@ function renderTopology() {
         <div class="space-y-1.5 flex-1">
           ${hosted.map(w => `
             <div draggable="true" data-drag-workspace="${esc(w.workspace_id)}" class="p-2.5 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between text-xs cursor-grab">
-              <div class="truncate pr-2">
+              <button type="button" data-action="open-console" data-id="${esc(w.workspace_id)}" class="truncate pr-2 text-left hover:underline" title="点击进入工作区控制台">
                 <span class="badge-mono font-semibold text-indigo-700">${esc(w.workspace_id)}</span>
                 <span class="font-medium ml-1">${esc(w.name)}</span>
                 <span class="text-slate-400 ml-1">(Epoch ${w.current_epoch} · v${w.context_revision})</span>
-              </div>
+              </button>
               <div class="flex gap-1 shrink-0">
                 <button type="button" data-action="open-files" data-id="${esc(w.workspace_id)}" class="px-2 py-0.5 rounded border border-emerald-200 bg-emerald-50 text-emerald-700">文件</button>
                 <button type="button" data-action="open-detail" data-id="${esc(w.workspace_id)}" class="px-2 py-0.5 rounded border border-slate-200 bg-white">编排</button>
@@ -24837,7 +24919,7 @@ function renderMigrations() {
           <div class="text-[11px] text-slate-500">${esc(modeLabel)} · ${esc(m.operator || '系统')}</div>
         </td>
         <td class="py-2.5 px-3">
-          <button type="button" data-action="open-detail" data-id="${esc(m.workspace_id)}" class="badge-mono font-semibold text-indigo-700 hover:underline">${esc(m.workspace_id)}</button>
+          <button type="button" data-action="open-console" data-id="${esc(m.workspace_id)}" class="badge-mono font-semibold text-indigo-700 hover:underline" title="点击进入工作区控制台">${esc(m.workspace_id)}</button>
           <div class="text-[11px] text-slate-500">Epoch ${m.from_epoch} -> ${m.to_epoch} (v${m.base_context_revision} -> ${m.sealed_context_revision ?? '-'})</div>
         </td>
         <td class="py-2.5 px-3 badge-mono">${srcHtml} -> ${dstHtml}</td>
@@ -39805,7 +39887,8 @@ async function openReferencesDrawer(type, id, conflictNotice = '', prefetchedRes
                 : isTriage
                   ? 'data-rref-open-triage="1"'
                   : `data-rref-edit-res="${esc(r.target_id)}"`;
-              const btnLabel = isWs ? '打开工作区' : isTriage ? '整理引擎设置' : '查看资产';
+              const btnLabel = isWs ? '进入控制台' : isTriage ? '整理引擎设置' : '查看资产';
+              const btnTitle = isWs ? ' title="打开工作区控制台"' : '';
               return `<div class="p-2.5 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
                 <div class="min-w-0">
                   <div class="flex items-center gap-1.5">
@@ -39814,7 +39897,7 @@ async function openReferencesDrawer(type, id, conflictNotice = '', prefetchedRes
                   </div>
                   <div class="badge-mono text-[10px] text-slate-500 mt-0.5 truncate">${esc(r.target_id)}${r.detail ? ` · ${esc(r.detail)}` : ''}</div>
                 </div>
-                <button type="button" ${jumpAttr} class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 text-[11px] font-semibold shrink-0">${btnLabel}</button>
+                <button type="button" ${jumpAttr}${btnTitle} class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 text-[11px] font-semibold shrink-0">${btnLabel}</button>
               </div>`;
             })
             .join('')
@@ -40721,7 +40804,7 @@ document.getElementById('resource-refs-drawer')?.addEventListener('click', async
   if (wsBtn) {
     const wsId = wsBtn.dataset.rrefOpenWs;
     closeResourceRefsDrawer();
-    if (wsId) await openWsDetail(wsId);
+    if (wsId) await openLiveConsole(wsId);
     return;
   }
   const triageBtn = e.target.closest('[data-rref-open-triage]');
@@ -52955,7 +53038,10 @@ function renderSiFindingsTabHtml() {
                 ? `<span class="px-2 py-1 rounded border border-slate-200 bg-slate-50 text-slate-500 text-[11px]" title="${esc(draftBlockReason)}">控制台直接处理</span>`
                 : `<button type="button" data-si-action="create-draft" data-si-fp="${esc(f.finding_fingerprint)}" title="${esc(f.classification === 'PLATFORM_CODE_IMPROVEMENT' || (!f.classification && f.dimension === 'PLATFORM_CODE') ? '投递至平台研发目标工作区' : '投递至受影响主责工作区')}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium text-[11px] disabled:opacity-50">${busy && inFlightKind === 'create-draft' ? '转换中...' : '转开发草案'}</button>`;
           const wsBadges = (f.affected_workspace_ids || [])
-            .map(w => `<span class="badge-mono px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 text-[10px] text-slate-600">${esc(w)}</span>`)
+            .map(
+              w =>
+                `<button type="button" data-si-action="open-ws-console" data-si-ws-id="${esc(w)}" class="badge-mono px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 hover:border-indigo-300 hover:text-indigo-700 hover:underline text-[10px] text-slate-600" title="进入工作区控制台">${esc(w)}</button>`
+            )
             .join('');
           const linksHtml = [
             f.linked_draft_id
@@ -53473,6 +53559,13 @@ document.addEventListener('click', async e => {
   if (action === 'filter-class') {
     state.selfInspection.classFilter = btn.getAttribute('data-si-class') || 'all';
     renderSelfInspectionModal();
+    return;
+  }
+  if (action === 'open-ws-console') {
+    if (state.selfInspection.saving) return;
+    const targetWsId = String(btn.getAttribute('data-si-ws-id') || '').trim();
+    closeModal('self-inspection-modal');
+    await openLiveConsole(targetWsId);
     return;
   }
   if (action === 'quick-nav') {
@@ -54437,7 +54530,7 @@ function renderWsImportModal() {
     `;
     footEl.innerHTML = `
       <button type="button" data-close-modal="ws-import-modal" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">关闭</button>
-      ${ws.workspace_id ? `<button type="button" id="ws-imp-open-result-btn" data-ws-id="${esc(ws.workspace_id)}" class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">查看工作区详情</button>` : ''}
+      ${ws.workspace_id ? `<button type="button" id="ws-imp-open-result-btn" data-ws-id="${esc(ws.workspace_id)}" class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">进入工作区控制台</button>` : ''}
     `;
     return;
   }
@@ -54622,14 +54715,14 @@ document.getElementById('ws-import-modal')?.addEventListener('input', e => {
     state.wsImport.targetOwnerGroup = String(t.value || '');
   }
 });
-document.getElementById('ws-import-modal')?.addEventListener('click', e => {
+document.getElementById('ws-import-modal')?.addEventListener('click', async e => {
   if (e.target?.closest?.('#ws-imp-apply-btn')) {
     submitWsImportApply();
   } else if (e.target?.closest?.('#ws-imp-open-result-btn')) {
     const btn = e.target.closest('#ws-imp-open-result-btn');
     const wsId = btn.dataset.wsId;
     closeModal('ws-import-modal');
-    if (wsId) openWsDetail(wsId);
+    if (wsId) await openLiveConsole(wsId);
   }
 });
 
