@@ -116,6 +116,10 @@ pub async fn run_governance_guards(ctx: GuardExecutionContext<'_>) -> Vec<GuardR
     .await
 }
 
+/// Runs governance guards and returns `(runs, batch_elapsed_ms)`, where `batch_elapsed_ms`
+/// is the monotonic end-to-end elapsed duration (`Instant::now().elapsed()`) of the whole
+/// guard batch—distinct from the cumulative sum of individual parallel rule `duration_ms`
+/// and not a UTC/system wall-clock timestamp.
 pub async fn run_governance_guards_with_wall_ms(
     ctx: GuardExecutionContext<'_>,
     tmp_dir: Option<&Path>,

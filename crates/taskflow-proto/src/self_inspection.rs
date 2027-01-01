@@ -30,6 +30,8 @@ pub struct TurnTelemetry {
     pub startup_ms: u64,
     #[serde(default)]
     pub prompt_ms: u64,
+    /// Monotonic end-to-end elapsed duration (ms) of the turn's guard batch (not a UTC timestamp,
+    /// and distinct from the cumulative sum of parallel rule `duration_ms`).
     #[serde(default)]
     pub guard_wall_ms: u64,
     #[serde(default)]

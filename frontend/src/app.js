@@ -46783,7 +46783,7 @@ function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc, guardBatchWallMs 
       : '跳过';
   const wallNote =
     Number(guardBatchWallMs || 0) > 0
-      ? ` · 墙钟 ${(Number(guardBatchWallMs) / 1000).toFixed(1)}s`
+      ? ` · 实际耗时 ${(Number(guardBatchWallMs) / 1000).toFixed(1)}s`
       : '';
   const skippedNote = `${wallNote}${skipped > 0 ? `（${skipped} 项${skipLabel}）` : ''}`;
 
@@ -46903,18 +46903,29 @@ function renderTurnGuardEvidenceHtml(guardRuns, turnIndex, lc, guardBatchWallMs 
   const sumDurationMs = safeRuns.reduce((a, b) => a + Number(b.duration_ms || 0), 0);
   const wallDurationMs = Number(guardBatchWallMs || 0);
   const fmtGuardDur = ms => (ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`);
+  const isParallelSumShown =
+    wallDurationMs > 0 && sumDurationMs > wallDurationMs + 500 && executed > 1;
   const rightDurationTxt =
     wallDurationMs > 0
-      ? sumDurationMs > wallDurationMs + 500 && executed > 1
+      ? isParallelSumShown
         ? `累计 ${fmtGuardDur(sumDurationMs)}`
         : fmtGuardDur(wallDurationMs)
       : `${sumDurationMs}ms`;
+  const leftSummaryTitle =
+    wallDurationMs > 0
+      ? ' title="批次实际耗时为门禁从开始到结束的端到端耗时（并行执行时通常低于各规则累计耗时）"'
+      : '';
+  const rightDurationTitle = isParallelSumShown
+    ? ' title="各条门禁规则执行耗时之和（多规则并行执行时高于批次实际耗时）"'
+    : wallDurationMs > 0
+      ? ' title="门禁批次端到端实际耗时"'
+      : ' title="各条门禁规则执行耗时之和"';
 
   return `
     <details data-turn-guards="${turnIndex}" ${isOpen ? 'open' : ''} class="rounded-xl border ${badgeCls} px-3 py-1.5 text-[11px] space-y-1.5">
       <summary class="cursor-pointer font-semibold select-none flex items-center justify-between gap-2">
-        <span>🛡 客观门禁证据：${esc(summaryTxt)}</span>
-        <span class="badge-mono text-[10px] opacity-80">${esc(rightDurationTxt)}</span>
+        <span${leftSummaryTitle}>🛡 客观门禁证据：${esc(summaryTxt)}</span>
+        <span class="badge-mono text-[10px] opacity-80"${rightDurationTitle}>${esc(rightDurationTxt)}</span>
       </summary>
       <div class="pt-1.5 border-t border-current/15 space-y-2">
         ${executedHtml}

@@ -4935,7 +4935,9 @@ test('RCY-9FA211CA4361 F-04/F-05/F-09: wall_ms render sig, beforeSeq chronologic
     null,
     [1]
   );
-  assert.ok(cardFallback.includes('墙钟 2.5s'), cardFallback);
+  assert.ok(cardFallback.includes('实际耗时 2.5s'), cardFallback);
+  assert.ok(!cardFallback.includes('墙钟'), cardFallback);
+  assert.ok(cardFallback.includes('title="门禁批次端到端实际耗时"'), cardFallback);
   assert.ok(cardFallback.includes('>2.5s<'), cardFallback);
 
   const parallelCard = hooks.renderAcpTurnCard(
@@ -4965,8 +4967,10 @@ test('RCY-9FA211CA4361 F-04/F-05/F-09: wall_ms render sig, beforeSeq chronologic
     null,
     [1]
   );
-  assert.ok(parallelCard.includes('墙钟 142.9s'), parallelCard);
+  assert.ok(parallelCard.includes('实际耗时 142.9s'), parallelCard);
+  assert.ok(!parallelCard.includes('墙钟'), parallelCard);
   assert.ok(parallelCard.includes('累计 385.1s'), parallelCard);
+  assert.ok(parallelCard.includes('title="各条门禁规则执行耗时之和（多规则并行执行时高于批次实际耗时）"'), parallelCard);
   assert.ok(!parallelCard.includes('385085ms'), parallelCard);
 
   // F-05: beforeSeq pagination merges, dedups, and rebuilds turns & executions chronologically.
