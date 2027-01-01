@@ -3027,10 +3027,57 @@ async fn await_stage2b_retry_backoff(
     Stage2bRetryBackoffOutcome::Proceed
 }
 
+fn control_plane_only_finding_draft_block_reason(
+    code: &str,
+    dimension: SelfInspectionDimension,
+    classification: Option<SelfInspectionClassification>,
+) -> Option<&'static str> {
+    if dimension == SelfInspectionDimension::PlatformCode
+        || classification == Some(SelfInspectionClassification::PlatformCodeImprovement)
+    {
+        return None;
+    }
+    match code {
+        "CONTEXT_MANIFEST_UNINITIALIZED_OR_STALE"
+        | "CONTEXT_MANIFEST_FEATURE_DEGRADATION"
+        | "UNTRACKED_HIGH_VALUE_ARTIFACTS"
+        | "REANCHOR_DELTA_BUDGET_TIGHT" => Some(
+            "该发现属于控制面上下文配置类问题，工作区 Agent 无权写入 Control context_manifest；请直接在控制台「打开治理优化」处理（如需强制转草案请传 force=true）",
+        ),
+        "OVERSIZED_MULTIREPO_TURN_TREND" => Some(
+            "该发现属于工作流拆分趋势提示，无需派发开发草案；请在控制台按需拆分 sub-* 子会话或点击「确认」（如需强制转草案请传 force=true）",
+        ),
+        "STORAGE_TMP_OR_GIT_BLOAT" | "SESSION_JSONL_BLOAT_OR_SEQ_WRAP" => Some(
+            "该发现属于控制面存储清理类运维问题，请直接在控制台「打开存储清理」执行（如需强制转草案请传 force=true）",
+        ),
+        "SHARED_BINDING_ZERO_HIT_ZOMBIE"
+        | "SHARED_REPO_CONTEXT_SILO"
+        | "EXPORT_REVISION_CHURN_NOISE"
+        | "HIGH_CONSUMPTION_EXPORT_PACK_CANDIDATE"
+        | "SHARED_PACK_ORIGIN_DRIFT" => Some(
+            "该发现属于控制面共享上下文/知识包配置类问题，请直接在控制台对应入口处理（如需强制转草案请传 force=true）",
+        ),
+        "PINNED_REVISION_DEBT"
+        | "MISSING_REPO_MARKER_FILES_OR_READONLY_PROFILE"
+        | "EMPTY_FILE_GLOBS_GUARD"
+        | "DUPLICATE_GUARD_COMMAND"
+        | "T0_POLICY_BUDGET_FOLDING_PRESSURE"
+        | "OVERRIDE_CONVERGENCE_PROMOTE_CANDIDATE"
+        | "RECURRING_REVIEW_FINDING_TO_CHARTER" => Some(
+            "该发现属于控制面规程/治理策略配置类问题，请直接在控制台「打开治理优化」或规程库处理（如需强制转草案请传 force=true）",
+        ),
+        _ => None,
+    }
+}
+
 fn apply_carried_stage2_assessments(
     findings: &mut [SelfInspectionFinding],
     carried: &HashMap<String, CarriedStage2Assessment>,
+    current_self_dev_git_head_sha: Option<&str>,
 ) {
+    let cur_sha = current_self_dev_git_head_sha
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     for f in findings.iter_mut() {
         if f.classification.is_some() || f.evidence.get("stage2").is_some() {
             continue;
@@ -3048,8 +3095,29 @@ fn apply_carried_stage2_assessments(
         if !s2_obj.is_object() {
             s2_obj = json!({});
         }
+        let src_sha = c
+            .source_git_head_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let code_baseline_stale = c.classification
+            == SelfInspectionClassification::PlatformCodeImprovement
+            && matches!((src_sha, cur_sha), (Some(s), Some(cur)) if !s.eq_ignore_ascii_case(cur));
         if let Some(m) = s2_obj.as_object_mut() {
             m.insert("carried_from_run_id".to_string(), json!(c.source_run_id));
+            if let Some(s) = src_sha {
+                m.insert("carried_from_git_head_sha".to_string(), json!(s));
+            }
+            if code_baseline_stale {
+                m.insert("carried_code_baseline_stale".to_string(), json!(true));
+                m.insert(
+                    "current_self_dev_git_head_sha".to_string(),
+                    json!(cur_sha.unwrap()),
+                );
+            } else {
+                m.remove("carried_code_baseline_stale");
+                m.remove("current_self_dev_git_head_sha");
+            }
         }
         if let Some(obj) = f.evidence.as_object_mut() {
             obj.insert("stage2".to_string(), s2_obj);
@@ -6875,6 +6943,21 @@ impl SelfInspectionCoordinator {
             )
             .await?;
 
+        let current_self_dev_git_head_sha: Option<String> = match settings.self_dev_workspace_id {
+            Some(ref self_ws_id) => repo
+                .get_workspace(self_ws_id)
+                .await
+                .ok()
+                .and_then(|self_ws| {
+                    self_ws
+                        .data_repo_head_sha
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                }),
+            None => None,
+        };
         let (health_score, health_score_breakdown) =
             compute_stage1_health_score_breakdown(&output.findings);
         let mut warnings = Vec::new();
@@ -6889,7 +6972,11 @@ impl SelfInspectionCoordinator {
                 .load_latest_stage2_assessments_by_fingerprints(&unassessed_fps)
                 .await
             {
-                Ok(carried) => apply_carried_stage2_assessments(&mut output.findings, &carried),
+                Ok(carried) => apply_carried_stage2_assessments(
+                    &mut output.findings,
+                    &carried,
+                    current_self_dev_git_head_sha.as_deref(),
+                ),
                 Err(err) => {
                     tracing::warn!(
                         run_id = %run_id,
@@ -6950,14 +7037,7 @@ impl SelfInspectionCoordinator {
                 json!(reconcile.reopened_fingerprints),
             );
             obj.insert("health_score_breakdown".to_string(), health_score_breakdown);
-            if let Some(ref self_ws_id) = settings.self_dev_workspace_id
-                && let Ok(self_ws) = repo.get_workspace(self_ws_id).await
-                && let Some(ref head_sha) = self_ws
-                    .data_repo_head_sha
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
+            if let Some(ref head_sha) = current_self_dev_git_head_sha {
                 obj.insert("stage1_self_dev_git_head_sha".to_string(), json!(head_sha));
             }
             if let Some(c) = coord {
@@ -7638,6 +7718,15 @@ pub(crate) async fn post_create_self_inspection_draft(
         .self_inspection
         .find_latest_finding(&repo, &fingerprint)
         .await?;
+    if !req.force
+        && let Some(reason) = control_plane_only_finding_draft_block_reason(
+            &state.code,
+            state.dimension,
+            finding_opt.as_ref().and_then(|f| f.classification),
+        )
+    {
+        return Err(TaskFlowError::InvalidRequest(reason.to_string()).into());
+    }
     let ws_id = resolve_draft_target_workspace_id(
         req.workspace_id.as_deref(),
         &settings,
@@ -13110,13 +13199,14 @@ mod tests {
             "fp-ack-p2".to_string(),
             CarriedStage2Assessment {
                 source_run_id: "SIR-PREV".into(),
+                source_git_head_sha: None,
                 classification: SelfInspectionClassification::ConfigOrOps,
                 confidence: Some(0.9),
                 evidence_refs: vec!["crates/taskflow-control-mods/src/self_inspection.rs:1".into()],
                 stage2_evidence: json!({ "root_cause": "cached" }),
             },
         );
-        apply_carried_stage2_assessments(&mut findings, &carried);
+        apply_carried_stage2_assessments(&mut findings, &carried, Some("aaaa1111"));
         assert_eq!(
             findings[0].classification,
             Some(SelfInspectionClassification::ConfigOrOps)
@@ -13623,5 +13713,171 @@ mod tests {
         assert!(sys_p.contains("6. 仅输出一个 ```taskflow-self-inspection JSON 代码块"));
         assert!(sys_p.contains("```taskflow-self-inspection\n{"));
         assert!(user_p.contains("禁止调用 exit_plan_mode 或写入计划文件"));
+    }
+
+    #[test]
+    fn control_plane_draft_guard_and_carried_code_staleness_behave_accurately() {
+        // Blocked control-plane / advisory codes
+        for code in [
+            "CONTEXT_MANIFEST_UNINITIALIZED_OR_STALE",
+            "OVERSIZED_MULTIREPO_TURN_TREND",
+            "STORAGE_TMP_OR_GIT_BLOAT",
+            "HIGH_CONSUMPTION_EXPORT_PACK_CANDIDATE",
+            "MISSING_REPO_MARKER_FILES_OR_READONLY_PROFILE",
+        ] {
+            assert!(
+                control_plane_only_finding_draft_block_reason(
+                    code,
+                    SelfInspectionDimension::Governance,
+                    Some(SelfInspectionClassification::ConfigOrOps),
+                )
+                .is_some(),
+                "expected {code} to be blocked from default create-draft"
+            );
+            assert!(
+                control_plane_only_finding_draft_block_reason(
+                    code,
+                    SelfInspectionDimension::ExecRuntime,
+                    None,
+                )
+                .is_some(),
+                "expected {code} (no classification) to be blocked from default create-draft"
+            );
+        }
+
+        // Allowed codes (T2 doc bloat, runtime failure, platform code, or PlatformCodeImprovement)
+        assert!(
+            control_plane_only_finding_draft_block_reason(
+                "T2_INDEX_DOCS_BLOAT",
+                SelfInspectionDimension::Governance,
+                Some(SelfInspectionClassification::ConfigOrOps),
+            )
+            .is_none()
+        );
+        assert!(
+            control_plane_only_finding_draft_block_reason(
+                "EXEC_HIGH_FAILURE_RATE",
+                SelfInspectionDimension::ExecRuntime,
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            control_plane_only_finding_draft_block_reason(
+                "PLATFORM_CROSS_WS_INTERNAL_ERROR",
+                SelfInspectionDimension::PlatformCode,
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            control_plane_only_finding_draft_block_reason(
+                "STORAGE_TMP_OR_GIT_BLOAT",
+                SelfInspectionDimension::ExecRuntime,
+                Some(SelfInspectionClassification::PlatformCodeImprovement),
+            )
+            .is_none()
+        );
+
+        // Carried Stage 2 staleness flags only when PlatformCodeImprovement HEAD changed.
+        let mk = |fp: &str| SelfInspectionFinding {
+            finding_fingerprint: fp.into(),
+            dimension: SelfInspectionDimension::ExecRuntime,
+            code: "STORAGE_TMP_OR_GIT_BLOAT".into(),
+            severity: SelfInspectionSeverity::P2,
+            status: SelfInspectionFindingStatus::Open,
+            title: "t".into(),
+            summary: "s".into(),
+            affected_workspace_ids: vec!["WS-A".into()],
+            occurrences: 1,
+            occurrence_count: 1,
+            recommended_action: Some("OPEN_STORAGE_CLEANUP".into()),
+            evidence: json!({}),
+            classification: None,
+            confidence: None,
+            evidence_refs: vec![],
+            snoozed_until: None,
+            note: None,
+            linked_draft_id: None,
+            linked_todo_id: None,
+            reopened_from_draft_id: None,
+        };
+        let mut carried = HashMap::new();
+        carried.insert(
+            "fp-code-stale".to_string(),
+            CarriedStage2Assessment {
+                source_run_id: "SIR-1".into(),
+                source_git_head_sha: Some("1111aaaa".into()),
+                classification: SelfInspectionClassification::PlatformCodeImprovement,
+                confidence: Some(0.9),
+                evidence_refs: vec![],
+                stage2_evidence: json!({ "root_cause": "old" }),
+            },
+        );
+        carried.insert(
+            "fp-code-fresh".to_string(),
+            CarriedStage2Assessment {
+                source_run_id: "SIR-1".into(),
+                source_git_head_sha: Some("2222BBBB".into()),
+                classification: SelfInspectionClassification::PlatformCodeImprovement,
+                confidence: Some(0.9),
+                evidence_refs: vec![],
+                stage2_evidence: json!({ "root_cause": "same" }),
+            },
+        );
+        carried.insert(
+            "fp-ops".to_string(),
+            CarriedStage2Assessment {
+                source_run_id: "SIR-1".into(),
+                source_git_head_sha: Some("1111aaaa".into()),
+                classification: SelfInspectionClassification::ConfigOrOps,
+                confidence: Some(0.9),
+                evidence_refs: vec![],
+                stage2_evidence: json!({
+                    "root_cause": "ops",
+                    "carried_code_baseline_stale": true,
+                    "current_self_dev_git_head_sha": "old-cur"
+                }),
+            },
+        );
+        let mut findings = vec![mk("fp-code-stale"), mk("fp-code-fresh"), mk("fp-ops")];
+        apply_carried_stage2_assessments(&mut findings, &carried, Some("2222bbbb"));
+
+        assert_eq!(
+            findings[0]
+                .evidence
+                .pointer("/stage2/carried_from_git_head_sha"),
+            Some(&json!("1111aaaa"))
+        );
+        assert_eq!(
+            findings[0]
+                .evidence
+                .pointer("/stage2/carried_code_baseline_stale"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            findings[0]
+                .evidence
+                .pointer("/stage2/current_self_dev_git_head_sha"),
+            Some(&json!("2222bbbb"))
+        );
+        assert_eq!(
+            findings[1]
+                .evidence
+                .pointer("/stage2/carried_code_baseline_stale"),
+            None
+        );
+        assert_eq!(
+            findings[2]
+                .evidence
+                .pointer("/stage2/carried_code_baseline_stale"),
+            None
+        );
+        assert_eq!(
+            findings[2]
+                .evidence
+                .pointer("/stage2/current_self_dev_git_head_sha"),
+            None
+        );
     }
 }

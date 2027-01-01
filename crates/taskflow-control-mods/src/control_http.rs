@@ -10981,7 +10981,32 @@ async fn get_workspace_harvest_audit(
         }
     }
 
-    let manifest_ref = ws.context_manifest.as_ref();
+    let readiness_check = build_context_manifest_readiness_check(ws.context_manifest.as_ref());
+    checks.push(readiness_check);
+
+    let report = WorkspaceHarvestAuditReport {
+        workspace_id: ws_id.clone(),
+        level,
+        audited_at: chrono::Utc::now().to_rfc3339(),
+        cached: false,
+        node_online,
+        pending_dispatched_drafts,
+        awaiting_review_drafts,
+        tmp_reclaimable_bytes,
+        tmp_cache_bytes,
+        checks,
+    };
+    if !any_live_probe_failed {
+        let _ = lease
+            .update_workspace_harvest_audit(&ws_id, Some(&report))
+            .await;
+    }
+    Ok(Json(report))
+}
+
+fn build_context_manifest_readiness_check(
+    manifest_ref: Option<&taskflow_proto::WorkspaceContextManifest>,
+) -> HarvestAuditCheckItem {
     let manifest_uninitialized = manifest_ref.is_none_or(|m| {
         m.tier0_charter_files.is_empty()
             && m.charter_notes.is_empty()
@@ -10990,7 +11015,7 @@ async fn get_workspace_harvest_audit(
             && m.tier3_archive_files.is_empty()
             && m.last_refreshed_at.is_none()
     });
-    let readiness_check = if let Some(m) = manifest_ref
+    if let Some(m) = manifest_ref
         && (!m.drift_hints.is_empty() || !m.pending_feature_proposals.is_empty())
     {
         let mut details = m.drift_hints.clone();
@@ -11056,7 +11081,17 @@ async fn get_workspace_harvest_audit(
             .and_then(|m| m.last_auto_calibrated_at.as_deref())
             .map(|ts| format!(" · 最近自动校准：{ts}"))
             .unwrap_or_default();
-        if !dead_features.is_empty() {
+        if feat_cnt == 0 {
+            HarvestAuditCheckItem {
+                key: "context_manifest_readiness".into(),
+                title: "上下文分层与动态漂移".into(),
+                status: "INFO".into(),
+                summary: format!(
+                    "上下文清单已创建但尚未配置任何 T1 特性映射（0 项），建议通过「管理 ▾ → 强制刷新上下文」补全 feature_context_map 以避免 T1 连续零命中{cal_note}"
+                ),
+                details: Vec::new(),
+            }
+        } else if !dead_features.is_empty() {
             HarvestAuditCheckItem {
                 key: "context_manifest_readiness".into(),
                 title: "上下文分层与动态漂移".into(),
@@ -11083,27 +11118,7 @@ async fn get_workspace_harvest_audit(
                 details: Vec::new(),
             }
         }
-    };
-    checks.push(readiness_check);
-
-    let report = WorkspaceHarvestAuditReport {
-        workspace_id: ws_id.clone(),
-        level,
-        audited_at: chrono::Utc::now().to_rfc3339(),
-        cached: false,
-        node_online,
-        pending_dispatched_drafts,
-        awaiting_review_drafts,
-        tmp_reclaimable_bytes,
-        tmp_cache_bytes,
-        checks,
-    };
-    if !any_live_probe_failed {
-        let _ = lease
-            .update_workspace_harvest_audit(&ws_id, Some(&report))
-            .await;
     }
-    Ok(Json(report))
 }
 
 async fn post_workspace_action(
@@ -23447,5 +23462,34 @@ mod tests {
             "session_key": "sub-1"
         }));
         assert!(super::detect_oversized_turn_soft_hint(&[it_idle_st], None).is_none());
+    }
+
+    #[test]
+    fn context_manifest_readiness_flags_zero_features_as_info_and_accepts_routed_feature() {
+        let empty_refreshed = taskflow_proto::WorkspaceContextManifest {
+            last_refreshed_at: Some("2026-12-31T00:00:00Z".into()),
+            feature_context_map: vec![],
+            ..Default::default()
+        };
+        let chk_zero = super::build_context_manifest_readiness_check(Some(&empty_refreshed));
+        assert_eq!(chk_zero.status, "INFO");
+        assert!(
+            chk_zero
+                .summary
+                .contains("尚未配置任何 T1 特性映射（0 项）")
+        );
+
+        let valid = taskflow_proto::WorkspaceContextManifest {
+            last_refreshed_at: Some("2026-12-31T00:00:00Z".into()),
+            feature_context_map: vec![taskflow_proto::FeatureContextEntry {
+                feature_key: "core".into(),
+                match_keywords: vec!["core".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let chk_ok = super::build_context_manifest_readiness_check(Some(&valid));
+        assert_eq!(chk_ok.status, "OK");
+        assert!(chk_ok.summary.contains("已配置 1 项 T1 特性映射"));
     }
 }

@@ -966,6 +966,8 @@ pub struct CreateSelfInspectionDraftRequest {
     pub title: Option<String>,
     #[serde(default)]
     pub summary: Option<String>,
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

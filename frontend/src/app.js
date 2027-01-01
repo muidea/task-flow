@@ -51642,6 +51642,59 @@ function getSiQuickNavSpec(finding) {
   return null;
 }
 
+const SI_CONTROL_PLANE_ONLY_DRAFT_REASONS = {
+  CONTEXT_MANIFEST_UNINITIALIZED_OR_STALE:
+    '控制面上下文配置类发现，工作区 Agent 无权写入 Control context_manifest，请使用「打开治理优化」处理',
+  CONTEXT_MANIFEST_FEATURE_DEGRADATION:
+    '控制面上下文配置类发现，工作区 Agent 无权写入 Control context_manifest，请使用「打开治理优化」处理',
+  UNTRACKED_HIGH_VALUE_ARTIFACTS:
+    '控制面上下文配置类发现，工作区 Agent 无权写入 Control context_manifest，请使用「打开治理优化」处理',
+  REANCHOR_DELTA_BUDGET_TIGHT:
+    '控制面上下文配置类发现，工作区 Agent 无权写入 Control context_manifest，请使用「打开治理优化」处理',
+  OVERSIZED_MULTIREPO_TURN_TREND:
+    '工作流拆分趋势提示，无需派发开发草案，请按需拆分 sub-* 子会话或点击「确认」',
+  STORAGE_TMP_OR_GIT_BLOAT:
+    '控制面存储清理类运维发现，请直接使用「打开存储清理」处理',
+  SESSION_JSONL_BLOAT_OR_SEQ_WRAP:
+    '控制面存储清理类运维发现，请直接使用「打开存储清理」处理',
+  SHARED_BINDING_ZERO_HIT_ZOMBIE:
+    '控制面共享上下文/知识包配置类发现，请在控制台对应入口处理',
+  SHARED_REPO_CONTEXT_SILO:
+    '控制面共享上下文/知识包配置类发现，请在控制台对应入口处理',
+  EXPORT_REVISION_CHURN_NOISE:
+    '控制面共享上下文/知识包配置类发现，请在控制台对应入口处理',
+  HIGH_CONSUMPTION_EXPORT_PACK_CANDIDATE:
+    '控制面共享上下文/知识包配置类发现，请在控制台对应入口处理',
+  SHARED_PACK_ORIGIN_DRIFT:
+    '控制面共享上下文/知识包配置类发现，请在控制台对应入口处理',
+  PINNED_REVISION_DEBT:
+    '控制面规程/治理策略配置类发现，请使用「打开治理优化」或规程库处理',
+  MISSING_REPO_MARKER_FILES_OR_READONLY_PROFILE:
+    '控制面规程/治理策略配置类发现，请使用「打开治理优化」或规程库处理',
+  EMPTY_FILE_GLOBS_GUARD:
+    '控制面规程/治理策略配置类发现，请使用「打开治理优化」或规程库处理',
+  DUPLICATE_GUARD_COMMAND:
+    '控制面规程/治理策略配置类发现，请使用「打开治理优化」或规程库处理',
+  T0_POLICY_BUDGET_FOLDING_PRESSURE:
+    '控制面规程/治理策略配置类发现，请使用「打开治理优化」或规程库处理',
+  OVERRIDE_CONVERGENCE_PROMOTE_CANDIDATE:
+    '控制面规程/治理策略配置类发现，请使用「打开治理优化」或规程库处理',
+  RECURRING_REVIEW_FINDING_TO_CHARTER:
+    '控制面规程/治理策略配置类发现，请使用「打开治理优化」或规程库处理',
+};
+
+function getSiDraftBlockReason(finding) {
+  if (!finding || typeof finding !== 'object') return '';
+  if (
+    finding.dimension === 'PLATFORM_CODE' ||
+    finding.classification === 'PLATFORM_CODE_IMPROVEMENT'
+  ) {
+    return '';
+  }
+  const code = String(finding.code || '').trim();
+  return SI_CONTROL_PLANE_ONLY_DRAFT_REASONS[code] || '';
+}
+
 function formatSiAutoActionLine(a) {
   if (!a || typeof a !== 'object') return '已执行自动动作';
   const kind = String(a.action || a.kind || '').toUpperCase();
@@ -52794,10 +52847,14 @@ function renderSiFindingsTabHtml() {
             typeof getSiFindingStatusBadgeCls === 'function'
               ? getSiFindingStatusBadgeCls(f.status)
               : 'border-slate-200 bg-slate-50 text-slate-600';
+          const draftBlockReason =
+            typeof getSiDraftBlockReason === 'function' ? getSiDraftBlockReason(f) : '';
           const draftActionBtnHtml =
             f.status === 'DRAFT_CREATED' && f.linked_draft_id
               ? `<button type="button" data-si-action="open-draft" data-si-draft-id="${esc(f.linked_draft_id)}" title="打开关联草案 ${esc(f.linked_draft_id)}" class="px-2 py-1 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold text-[11px]">查看草案 (${esc(f.linked_draft_id)})</button>`
-              : `<button type="button" data-si-action="create-draft" data-si-fp="${esc(f.finding_fingerprint)}" title="${esc(f.classification === 'PLATFORM_CODE_IMPROVEMENT' || (!f.classification && f.dimension === 'PLATFORM_CODE') ? '投递至平台研发目标工作区' : '投递至受影响主责工作区')}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium text-[11px] disabled:opacity-50">${busy && inFlightKind === 'create-draft' ? '转换中...' : '转开发草案'}</button>`;
+              : draftBlockReason
+                ? `<span class="px-2 py-1 rounded border border-slate-200 bg-slate-50 text-slate-500 text-[11px]" title="${esc(draftBlockReason)}">控制台直接处理</span>`
+                : `<button type="button" data-si-action="create-draft" data-si-fp="${esc(f.finding_fingerprint)}" title="${esc(f.classification === 'PLATFORM_CODE_IMPROVEMENT' || (!f.classification && f.dimension === 'PLATFORM_CODE') ? '投递至平台研发目标工作区' : '投递至受影响主责工作区')}" ${busy ? 'disabled' : ''} class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium text-[11px] disabled:opacity-50">${busy && inFlightKind === 'create-draft' ? '转换中...' : '转开发草案'}</button>`;
           const wsBadges = (f.affected_workspace_ids || [])
             .map(w => `<span class="badge-mono px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 text-[10px] text-slate-600">${esc(w)}</span>`)
             .join('');
@@ -52819,8 +52876,17 @@ function renderSiFindingsTabHtml() {
             f.classification && f.evidence?.stage2?.carried_from_run_id
               ? String(f.evidence.stage2.carried_from_run_id)
               : '';
+          const carriedCodeStale = Boolean(
+            carriedRunId && f.evidence?.stage2?.carried_code_baseline_stale
+          );
+          const carriedFromSha = String(f.evidence?.stage2?.carried_from_git_head_sha || '')
+            .trim()
+            .slice(0, 8);
+          const carriedStaleBadgeHtml = carriedCodeStale
+            ? `<span class="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-800 text-[10px] font-semibold" title="${esc(`该平台代码改进建议基于旧代码提交 ${carriedFromSha || '未知'}，当前平台代码基线已更新，建议重跑深度诊断复核`)}">代码基线已更新 · 建议复核</span>`
+            : '';
           const classBadgeHtml = f.classification
-            ? `<span class="px-1.5 py-0.5 rounded border border-sky-200 bg-sky-50 text-sky-700 text-[10px] font-semibold">${esc(SI_CLASS_LABELS[f.classification] || f.classification)}${Number.isFinite(Number(f.confidence)) ? ` · ${Math.round(Number(f.confidence) * 100)}%` : ''}</span>${carriedRunId ? `<span class="badge-mono px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 text-slate-500 text-[10px]" title="沿用前轮 Stage 2 深度诊断结论">沿用 ${esc(carriedRunId)}</span>` : ''}`
+            ? `<span class="px-1.5 py-0.5 rounded border border-sky-200 bg-sky-50 text-sky-700 text-[10px] font-semibold">${esc(SI_CLASS_LABELS[f.classification] || f.classification)}${Number.isFinite(Number(f.confidence)) ? ` · ${Math.round(Number(f.confidence) * 100)}%` : ''}</span>${carriedRunId ? `<span class="badge-mono px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 text-slate-500 text-[10px]" title="沿用前轮 Stage 2 深度诊断结论">沿用 ${esc(carriedRunId)}</span>` : ''}${carriedStaleBadgeHtml}`
             : f.evidence?.stage2_skipped_budget
               ? '<span class="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-100 text-slate-500 text-[10px]" title="本轮仅将优先级最高的 Top-8 发现送入 Stage 2 深度核验，本条保留 Stage 1 聚合结果">超出 Top-8 核验预算</span>'
               : '';

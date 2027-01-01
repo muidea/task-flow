@@ -741,6 +741,62 @@ async fn v220_self_inspection_phase1_e2e() {
         .status();
     assert_eq!(dup_draft_status.as_u16(), 409);
 
+    // 6b. Control-plane-only finding rejects default create-draft with 400 and allows force=true.
+    let fp_ctrl_only = "fp-ctrl-manifest-only";
+    let mut ctrl_finding = vec![taskflow_proto::SelfInspectionFinding {
+        finding_fingerprint: fp_ctrl_only.into(),
+        dimension: taskflow_proto::SelfInspectionDimension::Governance,
+        code: "CONTEXT_MANIFEST_UNINITIALIZED_OR_STALE".into(),
+        severity: taskflow_proto::SelfInspectionSeverity::P2,
+        status: taskflow_proto::SelfInspectionFindingStatus::Open,
+        title: "manifest missing".into(),
+        summary: "feature_context_map=0".into(),
+        affected_workspace_ids: vec![ws_a.clone()],
+        occurrences: 5,
+        occurrence_count: 5,
+        recommended_action: Some("OPEN_CONTEXT_REFRESH".into()),
+        evidence: json!({}),
+        classification: None,
+        confidence: None,
+        evidence_refs: vec![],
+        snoozed_until: None,
+        note: None,
+        linked_draft_id: None,
+        linked_todo_id: None,
+        reopened_from_draft_id: None,
+    }];
+    repo.reconcile_self_inspection_finding_states_after_run(
+        &detail.run_id,
+        SelfInspectionTriggerKind::Manual,
+        "2026-12-27T00:30:00.000Z",
+        std::slice::from_ref(&ws_a),
+        &mut ctrl_finding,
+    )
+    .await
+    .unwrap();
+    let blocked_status = client
+        .post(format!(
+            "{base_url}/api/v1/self-inspection/findings/{fp_ctrl_only}/create-draft"
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({ "workspace_id": ws_a }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(blocked_status.as_u16(), 400);
+    let forced_status = client
+        .post(format!(
+            "{base_url}/api/v1/self-inspection/findings/{fp_ctrl_only}/create-draft"
+        ))
+        .header("Authorization", &auth)
+        .json(&json!({ "workspace_id": ws_a, "force": true }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(forced_status.as_u16(), 201);
+
     // 7. Create todo (MANUAL_FOLLOWUP + SELF_INSPECTION) and confirm user turn on `main` does NOT auto-resolve it.
     let fp_todo = detail
         .findings

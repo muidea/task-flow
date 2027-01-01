@@ -2915,5 +2915,153 @@ test('self-inspection split counts, breakdown suffix, and carried Stage 2 badge 
   const html = sandbox.renderSiFindingsTabHtml();
   assert.ok(html.includes('（待处理 1 · 跟进中 6）'), html);
   assert.ok(html.includes('沿用 SIR-6634FB83'), html);
+  assert.ok(html.includes('查看草案 (DRF-1)'), html);
+  assert.ok(!html.includes('代码基线已更新 · 建议复核'), html);
+  assert.ok(!/on(click|change|input|submit)=/i.test(html));
+});
+
+test('SI control-plane draft guard and carried code baseline staleness badge', () => {
+  const start = appSrc.indexOf('const SI_DIM_LABELS = {');
+  const end = appSrc.indexOf("document.addEventListener('submit', async e => {", start);
+  assert.ok(start > 0 && end > start);
+  const snippet = appSrc.slice(start, end);
+
+  const sandbox = {
+    state: {
+      activeTab: 'overview',
+      allWorkspaces: [],
+      nodes: [],
+      resources: [],
+      selfInspectionSummary: {
+        health_score: 90,
+        open_findings_total: 5,
+        action_required_findings_total: 5,
+        in_progress_findings_total: 0,
+      },
+      selfInspection: {
+        open: true,
+        tab: 'findings',
+        dimFilter: 'all',
+        statusFilter: 'open',
+        classFilter: 'all',
+        loading: false,
+        triggering: false,
+        cancelling: false,
+        saving: false,
+        error: null,
+        runs: [],
+        settings: {},
+        actionInFlight: new Set(),
+        selectedRun: {
+          run_id: 'SIR-GUARD',
+          trigger_kind: 'MANUAL',
+          active_turns_count: 2,
+          duration_ms: 10,
+          stage1_health_score: 90,
+          stage1_metrics: {},
+          findings: [
+            {
+              finding_fingerprint: 'fp-manifest',
+              dimension: 'GOVERNANCE',
+              code: 'CONTEXT_MANIFEST_UNINITIALIZED_OR_STALE',
+              severity: 'P2',
+              status: 'OPEN',
+              title: 'manifest open',
+              summary: 's',
+              affected_workspace_ids: ['WS-1'],
+              evidence: {},
+            },
+            {
+              finding_fingerprint: 'fp-trend',
+              dimension: 'EXEC_RUNTIME',
+              code: 'OVERSIZED_MULTIREPO_TURN_TREND',
+              severity: 'P2',
+              status: 'OPEN',
+              title: 'trend open',
+              summary: 's',
+              affected_workspace_ids: ['WS-1'],
+              evidence: {},
+            },
+            {
+              finding_fingerprint: 'fp-bloat-ops',
+              dimension: 'EXEC_RUNTIME',
+              code: 'STORAGE_TMP_OR_GIT_BLOAT',
+              severity: 'P2',
+              status: 'OPEN',
+              title: 'bloat ops',
+              summary: 's',
+              affected_workspace_ids: ['WS-1'],
+              evidence: {},
+            },
+            {
+              finding_fingerprint: 'fp-bloat-code',
+              dimension: 'EXEC_RUNTIME',
+              code: 'STORAGE_TMP_OR_GIT_BLOAT',
+              severity: 'P2',
+              status: 'OPEN',
+              classification: 'PLATFORM_CODE_IMPROVEMENT',
+              confidence: 0.9,
+              title: 'bloat code',
+              summary: 's',
+              affected_workspace_ids: ['WS-1'],
+              evidence: {
+                stage2: {
+                  carried_from_run_id: 'SIR-OLD',
+                  carried_from_git_head_sha: '2e7dea461234',
+                  carried_code_baseline_stale: true,
+                },
+              },
+            },
+            {
+              finding_fingerprint: 'fp-t2',
+              dimension: 'GOVERNANCE',
+              code: 'T2_INDEX_DOCS_BLOAT',
+              severity: 'P2',
+              status: 'OPEN',
+              title: 't2 bloat',
+              summary: 's',
+              affected_workspace_ids: ['WS-1'],
+              evidence: {
+                stage2: {
+                  carried_from_run_id: 'SIR-OLD',
+                  carried_code_baseline_stale: false,
+                },
+              },
+            },
+          ],
+          warnings: [],
+          auto_actions: [],
+        },
+      },
+    },
+    esc: s =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;'),
+    document: { getElementById: () => null, addEventListener: () => {} },
+  };
+  vm.runInNewContext(snippet, sandbox);
+
+  assert.ok(sandbox.getSiDraftBlockReason({ code: 'CONTEXT_MANIFEST_UNINITIALIZED_OR_STALE', dimension: 'GOVERNANCE' }));
+  assert.ok(sandbox.getSiDraftBlockReason({ code: 'OVERSIZED_MULTIREPO_TURN_TREND', dimension: 'EXEC_RUNTIME' }));
+  assert.ok(sandbox.getSiDraftBlockReason({ code: 'STORAGE_TMP_OR_GIT_BLOAT', dimension: 'EXEC_RUNTIME' }));
+  assert.equal(sandbox.getSiDraftBlockReason({ code: 'T2_INDEX_DOCS_BLOAT', dimension: 'GOVERNANCE' }), '');
+  assert.equal(
+    sandbox.getSiDraftBlockReason({
+      code: 'STORAGE_TMP_OR_GIT_BLOAT',
+      dimension: 'EXEC_RUNTIME',
+      classification: 'PLATFORM_CODE_IMPROVEMENT',
+    }),
+    ''
+  );
+
+  const html = sandbox.renderSiFindingsTabHtml();
+  assert.equal((html.match(/控制台直接处理/g) || []).length, 3, html);
+  assert.equal((html.match(/data-si-action="create-draft"/g) || []).length, 2, html);
+  assert.ok(html.includes('沿用 SIR-OLD'), html);
+  assert.equal((html.match(/代码基线已更新 · 建议复核/g) || []).length, 1, html);
+  assert.ok(html.includes('2e7dea46'), html);
   assert.ok(!/on(click|change|input|submit)=/i.test(html));
 });

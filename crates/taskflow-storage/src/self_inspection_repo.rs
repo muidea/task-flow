@@ -447,6 +447,7 @@ pub struct CreateSelfInspectionDraftInput {
 #[derive(Debug, Clone)]
 pub struct CarriedStage2Assessment {
     pub source_run_id: String,
+    pub source_git_head_sha: Option<String>,
     pub classification: SelfInspectionClassification,
     pub confidence: Option<f64>,
     pub evidence_refs: Vec<String>,
@@ -1674,9 +1675,9 @@ impl TaskFlowRepo {
         if wanted.is_empty() {
             return Ok(HashMap::new());
         }
-        let rows: Vec<(String, String)> = sqlx::query_as(
+        let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
             r#"
-            SELECT run_id, findings_json
+            SELECT run_id, findings_json, stage1_metrics_json, stage2_summary_json
             FROM platform_self_inspection_runs
             WHERE stage2_status = 'COMPLETED'
             ORDER BY created_at DESC, rowid DESC
@@ -1687,8 +1688,41 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
 
+        let extract_run_head_sha =
+            |stage1_metrics_json: &str, stage2_summary_json: Option<&str>| {
+                stage2_summary_json
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .and_then(|v| {
+                        v.get("inspected_git_head_sha")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .or_else(|| {
+                        serde_json::from_str::<Value>(stage1_metrics_json)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("stage1_self_dev_git_head_sha")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            })
+                    })
+            };
+
+        let mut run_head_shas: HashMap<String, String> = HashMap::new();
+        for (run_id, _findings_json, stage1_metrics_json, stage2_summary_json) in &rows {
+            if let Some(sha) =
+                extract_run_head_sha(stage1_metrics_json, stage2_summary_json.as_deref())
+            {
+                run_head_shas.insert(run_id.clone(), sha);
+            }
+        }
+
         let mut out = HashMap::new();
-        for (run_id, findings_json) in rows {
+        for (run_id, findings_json, _stage1_metrics_json, _stage2_summary_json) in rows {
             if wanted.is_empty() {
                 break;
             }
@@ -1717,12 +1751,27 @@ impl TaskFlowRepo {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&run_id)
                     .to_string();
+                let source_git_head_sha = stage2_ev
+                    .get("carried_from_git_head_sha")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| run_head_shas.get(&source_run_id).cloned())
+                    .or_else(|| {
+                        if source_run_id == run_id {
+                            run_head_shas.get(&run_id).cloned()
+                        } else {
+                            None
+                        }
+                    });
                 let fp_owned = f.finding_fingerprint.clone();
                 wanted.remove(fp);
                 out.insert(
                     fp_owned,
                     CarriedStage2Assessment {
                         source_run_id,
+                        source_git_head_sha,
                         classification,
                         confidence: f.confidence,
                         evidence_refs: f.evidence_refs,
@@ -5608,6 +5657,129 @@ mod tests {
                 .update_self_inspection_stage2_job_id(&r2.run_id, "SIA-ATTEMPT-3")
                 .await
                 .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn load_carried_stage2_resolves_source_git_head_sha_across_fallbacks_and_chains() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let ws_a = "WS-SHA".to_string();
+
+        let mk_f = |fp: &str, stage2_ev: Value| SelfInspectionFinding {
+            finding_fingerprint: fp.into(),
+            dimension: SelfInspectionDimension::ExecRuntime,
+            code: "STORAGE_TMP_OR_GIT_BLOAT".into(),
+            severity: SelfInspectionSeverity::P2,
+            status: SelfInspectionFindingStatus::Open,
+            title: "t".into(),
+            summary: "s".into(),
+            affected_workspace_ids: vec![ws_a.clone()],
+            occurrences: 1,
+            occurrence_count: 1,
+            recommended_action: Some("OPEN_STORAGE_CLEANUP".into()),
+            evidence: json!({ "stage2": stage2_ev }),
+            classification: Some(SelfInspectionClassification::PlatformCodeImprovement),
+            confidence: Some(0.9),
+            evidence_refs: vec![],
+            snoozed_until: None,
+            note: None,
+            linked_draft_id: None,
+            linked_todo_id: None,
+            reopened_from_draft_id: None,
+        };
+
+        // Run 1: SHA only in stage1_metrics.stage1_self_dev_git_head_sha
+        let r1 = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-30T00:00:00.000Z",
+                "2026-12-30T01:00:00.000Z",
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            )
+            .await
+            .unwrap();
+        repo.finish_self_inspection_run(FinishSelfInspectionRunInput {
+            run_id: r1.run_id.clone(),
+            status: SelfInspectionRunStatus::Completed,
+            inspected_workspace_ids: vec![ws_a.clone()],
+            active_turns_count: 1,
+            stage1_health_score: 98,
+            stage1_metrics: json!({ "stage1_self_dev_git_head_sha": "aaa111" }),
+            stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            stage2_status: SelfInspectionStage2Status::Completed,
+            stage2_job_id: None,
+            stage2_summary: Some(json!({})),
+            findings: vec![mk_f("fp-s1", json!({ "root_cause": "r1" }))],
+            auto_actions: vec![],
+            warnings: vec![],
+            error_message: None,
+            duration_ms: 10,
+        })
+        .await
+        .unwrap();
+
+        // Run 2: SHA in stage2_summary.inspected_git_head_sha + chained legacy carried row (no explicit carried_from_git_head_sha) + explicit carried SHA row
+        let r2 = repo
+            .create_self_inspection_run(
+                SelfInspectionTriggerKind::Manual,
+                "2026-12-30T02:00:00.000Z",
+                "2026-12-30T03:00:00.000Z",
+                SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            )
+            .await
+            .unwrap();
+        repo.finish_self_inspection_run(FinishSelfInspectionRunInput {
+            run_id: r2.run_id.clone(),
+            status: SelfInspectionRunStatus::Completed,
+            inspected_workspace_ids: vec![ws_a.clone()],
+            active_turns_count: 1,
+            stage1_health_score: 94,
+            stage1_metrics: json!({ "stage1_self_dev_git_head_sha": "bbb222-s1" }),
+            stage2_mode: SelfInspectionStage2Mode::ReadonlyAcpOnSelfWs,
+            stage2_status: SelfInspectionStage2Status::Completed,
+            stage2_job_id: None,
+            stage2_summary: Some(json!({ "inspected_git_head_sha": "bbb222-s2" })),
+            findings: vec![
+                mk_f("fp-s2", json!({ "root_cause": "fresh r2" })),
+                mk_f("fp-s1", json!({ "carried_from_run_id": r1.run_id })),
+                mk_f(
+                    "fp-exp",
+                    json!({
+                        "carried_from_run_id": r1.run_id,
+                        "carried_from_git_head_sha": "ccc333-explicit"
+                    }),
+                ),
+            ],
+            auto_actions: vec![],
+            warnings: vec![],
+            error_message: None,
+            duration_ms: 10,
+        })
+        .await
+        .unwrap();
+
+        let loaded = repo
+            .load_latest_stage2_assessments_by_fingerprints(&[
+                "fp-s1".into(),
+                "fp-s2".into(),
+                "fp-exp".into(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(loaded["fp-s2"].source_run_id, r2.run_id);
+        assert_eq!(
+            loaded["fp-s2"].source_git_head_sha.as_deref(),
+            Some("bbb222-s2")
+        );
+        assert_eq!(loaded["fp-s1"].source_run_id, r1.run_id);
+        assert_eq!(
+            loaded["fp-s1"].source_git_head_sha.as_deref(),
+            Some("aaa111")
+        );
+        assert_eq!(loaded["fp-exp"].source_run_id, r1.run_id);
+        assert_eq!(
+            loaded["fp-exp"].source_git_head_sha.as_deref(),
+            Some("ccc333-explicit")
         );
     }
 }
