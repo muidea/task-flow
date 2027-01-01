@@ -4492,6 +4492,11 @@ async fn persist_state_commit_handoff_drafts_if_eligible(
 
     for item in items
         .iter()
+        .filter(|it| {
+            !it.title.trim().is_empty()
+                && !it.summary.trim().is_empty()
+                && !it.reason_outside_workspace.trim().is_empty()
+        })
         .take(taskflow_proto::MAX_HANDOFF_DRAFTS_PER_TURN)
     {
         let mut hasher = Sha256::new();

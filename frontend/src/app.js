@@ -11889,7 +11889,7 @@ function looksLikeHarvestJsonBodyFe(bodyText) {
     if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return false;
     return HARVEST_KNOWN_KEYS_FE.filter(k => Object.prototype.hasOwnProperty.call(inner, k)).length >= 2;
   }
-  if (keys.length > 10) return false;
+  if (keys.length > 12) return false;
   if (typeof obj.summary !== 'string' || !obj.summary.trim()) return false;
   let alignStr = '';
   if (typeof obj.goal_alignment === 'string') {
@@ -12087,20 +12087,33 @@ function normalizeHarvestDisplayObjFe(rawText) {
 
   const handoffDrafts = [];
   if (Array.isArray(obj.handoff_drafts)) {
-    for (const hd of obj.handoff_drafts.slice(0, 3)) {
+    for (const hd of obj.handoff_drafts) {
       if (!hd || typeof hd !== 'object' || Array.isArray(hd)) continue;
       const title = typeof hd.title === 'string' ? hd.title.trim() : '';
       const sum = typeof hd.summary === 'string' ? hd.summary.trim() : '';
-      const reason = String(hd.reason_outside_workspace ?? hd.reason ?? '').trim();
-      const targetHint = String(hd.target_workspace_hint ?? hd.target_workspace ?? '').trim();
-      if (!title || !sum || !reason) continue;
+      const rawReason = hd.reason_outside_workspace ?? hd.reason;
+      const reason = typeof rawReason === 'string' ? rawReason.trim() : '';
+      const rawTarget = hd.target_workspace_hint ?? hd.target_workspace;
+      const targetHint = typeof rawTarget === 'string' ? rawTarget.trim() : '';
+      if (
+        !title ||
+        !sum ||
+        !reason ||
+        isEmptyOpenItemPlaceholderFe(title) ||
+        isEmptyOpenItemPlaceholderFe(sum) ||
+        isEmptyOpenItemPlaceholderFe(reason)
+      ) {
+        continue;
+      }
       handoffDrafts.push({
         title,
         summary: sum,
         reasonOutsideWorkspace: reason,
-        targetWorkspaceHint: targetHint,
+        targetWorkspaceHint:
+          targetHint && !isEmptyOpenItemPlaceholderFe(targetHint) ? targetHint : '',
         priority: typeof hd.priority === 'string' ? hd.priority.trim().toUpperCase() : '',
       });
+      if (handoffDrafts.length >= 3) break;
     }
   }
 
@@ -56503,19 +56516,37 @@ function openHandoffDraftModal(wsId, turnIndex, openItemText) {
     return;
   }
   const cleanOpen = String(openItemText || '').trim();
-  const parsedTurn =
-    turnIndex !== undefined && turnIndex !== null && String(turnIndex).trim() !== ''
-      ? Number(turnIndex)
-      : null;
-  const turnNum = parsedTurn !== null && Number.isFinite(parsedTurn) ? parsedTurn : null;
+  let turnNum = null;
+  if (turnIndex !== undefined && turnIndex !== null && String(turnIndex).trim() !== '') {
+    const rawNum = Number(turnIndex);
+    if (Number.isFinite(rawNum) && rawNum >= 0 && rawNum <= 0xffffffff) {
+      turnNum = Math.trunc(rawNum);
+    }
+  }
   const wsList = Array.isArray(state.allWorkspaces) ? state.allWorkspaces : [];
   const originWs = wsList.find(w => w.workspace_id === originWsId);
   const originLabel = originWs?.name ? `${originWs.name} (${originWsId})` : originWsId;
   const lc = state.liveConsole;
-  const activeTaskId =
-    lc?.wsId === originWsId ? String(lc.activeTaskId || '').trim() || null : null;
   const activeItemId =
-    lc?.wsId === originWsId ? String(lc.activeItemId || '').trim() || null : null;
+    lc?.wsId === originWsId
+      ? String(
+          lc.activeItemId ||
+            lc.detail?.workspace?.active_item_id ||
+            originWs?.active_item_id ||
+            ''
+        ).trim() || null
+      : String(originWs?.active_item_id || '').trim() || null;
+  const matchedItem =
+    lc?.wsId === originWsId && activeItemId && Array.isArray(lc.detail?.items)
+      ? lc.detail.items.find(it => it && it.item_id === activeItemId)
+      : null;
+  const activeTaskId =
+    String(
+      matchedItem?.task_id ||
+        (lc?.wsId === originWsId ? lc.detail?.workspace?.active_task_id : null) ||
+        originWs?.active_task_id ||
+        ''
+    ).trim() || null;
   const sessionKey =
     lc?.wsId === originWsId ? String(lc.sessionKey || 'main').trim() || 'main' : 'main';
 
@@ -56559,14 +56590,14 @@ function openHandoffDraftModal(wsId, turnIndex, openItemText) {
     ].join('');
     targetSel.value = '';
   }
-  const bodyEl = document.getElementById('handoff-draft-body');
-  if (bodyEl) bodyEl.scrollTop = 0;
   const subBtn = document.getElementById('handoff-draft-submit-btn');
   if (subBtn) {
     subBtn.disabled = false;
     subBtn.textContent = '创建交接草案';
   }
   openModal('handoff-draft-modal');
+  const bodyEl = document.getElementById('handoff-draft-body');
+  if (bodyEl) bodyEl.scrollTop = 0;
 }
 
 document.getElementById('handoff-draft-form')?.addEventListener('submit', async e => {

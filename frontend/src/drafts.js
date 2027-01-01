@@ -3763,8 +3763,8 @@ export function initDraftsModule(ctx) {
           </label>
         </div>
       `;
-      body.scrollTop = 0;
       openModal('draft-triage-settings-drawer');
+      body.scrollTop = 0;
     } catch (err) {
       toast(`加载整理设置失败: ${err.message}`, true);
     }

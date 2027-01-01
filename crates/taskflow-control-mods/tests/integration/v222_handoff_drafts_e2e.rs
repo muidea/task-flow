@@ -16,9 +16,9 @@ use taskflow_proto::{
     CreateWorkspaceRequest, DispatchDraftRequest, DispatchDraftResponse, DraftDispatchMode,
     DraftDomain, DraftEntry, DraftKind, DraftListResponse, DraftOriginMetadata, DraftSource,
     DraftStatus, DraftTriageMode, ExecutionDriverMode, GitRepoSource, InteractionTimeoutPolicy,
-    MigrateWorkspaceRequest, MigrationMode, MigrationPhase, SessionMode, TaskItemStatus,
-    TaskPriority, TurnHandoffDraftItem, TurnHarvestDeliverables, TurnHarvestRecord,
-    UpdateDraftTriageSettingsRequest, Workspace, WorkspaceStatus,
+    MigrateWorkspaceRequest, MigrationMode, MigrationPhase, ReportWorkspaceStatusRequest,
+    SessionMode, TaskItemStatus, TaskPriority, TurnHandoffDraftItem, TurnHarvestDeliverables,
+    TurnHarvestRecord, UpdateDraftTriageSettingsRequest, Workspace, WorkspaceStatus,
 };
 use taskflow_storage::{
     StorageFactory, TaskFlowRepo,
@@ -431,7 +431,29 @@ async fn v222_handoff_api_auth_redaction_idempotency_triage_exclusion_and_dispat
         .unwrap();
     assert_eq!(self_target.status(), reqwest::StatusCode::BAD_REQUEST);
 
-    // 5. Valid create with leaked orchestrator token -> 201, redacted, idempotent retry -> 200.
+    // 5. Valid create with real task/item on ws_a and leaked orchestrator token -> 201, redacted, idempotent retry -> 200.
+    let task_origin = repo
+        .create_work_task(
+            &ws_a.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Origin Task".into(),
+                goal_description: String::new(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item_origin = repo
+        .create_task_item(
+            &ws_a.workspace_id,
+            &task_origin.task_id,
+            make_acp_item_req("Origin Item", "main"),
+        )
+        .await
+        .unwrap();
     let valid_req = CreateWorkspaceHandoffDraftRequest {
         title: "Adjust payments-api timeout".into(),
         summary: format!("Found origin-kw caller hitting payments-api with token={tok_a}"),
@@ -441,8 +463,8 @@ async fn v222_handoff_api_auth_redaction_idempotency_triage_exclusion_and_dispat
         priority: Some(TaskPriority::P1),
         kind: Some(DraftKind::Issue),
         tags: vec!["timeout".into()],
-        task_id: Some("TSK-ORIGIN".into()),
-        item_id: Some("ITM-ORIGIN".into()),
+        task_id: Some(task_origin.task_id.clone()),
+        item_id: Some(item_origin.item_id.clone()),
         session_key: Some("main".into()),
         turn_index: Some(3),
         source_open_item: Some("payments-api timeout outside OriginBackend".into()),
@@ -1080,6 +1102,399 @@ async fn v222_turn_harvest_handoff_drafts_auto_ingest_caps_skip_rules_and_depth_
         .await
         .unwrap();
     assert!(list_b_after.entries.is_empty());
+
+    shutdown(handle).await;
+}
+
+#[tokio::test]
+async fn v222_rcy_1de6_orchestrator_depth_backfill_autofix_gates_and_completed_acp_recovery() {
+    let tmp = TempDir::new().unwrap();
+    let admin_tok = "admin-v222-rcy-tok";
+    let cluster_tok = "cluster-v222-rcy-tok";
+    let (handle, base_url, db_url) = start_control(tmp.path(), admin_tok, cluster_tok).await;
+    let client = no_proxy_client();
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    let (ws_a, _) = repo
+        .create_workspace(
+            make_ws_req("AlphaOrigin", "Alpha backend", vec!["alpha-svc"]),
+            None,
+        )
+        .await
+        .unwrap();
+    let (ws_b, _) = repo
+        .create_workspace(
+            make_ws_req("BetaMain", "Beta core", vec!["beta-core"]),
+            None,
+        )
+        .await
+        .unwrap();
+    let ws_b = bind_ws_to_node(&repo, &ws_b.workspace_id).await;
+    let tok_b = repo.derive_orchestrator_token(&ws_b.workspace_id);
+    let url_b = format!(
+        "{base_url}/api/v1/workspaces/{}/handoff-drafts",
+        ws_b.workspace_id
+    );
+
+    let task_a = repo
+        .create_work_task(
+            &ws_a.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Task A".into(),
+                goal_description: String::new(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item_a = repo
+        .create_task_item(
+            &ws_a.workspace_id,
+            &task_a.task_id,
+            make_acp_item_req("Item A", "main"),
+        )
+        .await
+        .unwrap();
+
+    // Persistent main task + item on ws_b (reused across ACP_TURN dispatches).
+    let main_task_b = repo
+        .create_work_task(
+            &ws_b.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "ACP 常会话任务".into(),
+                goal_description: "persistent main".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let main_item_b = repo
+        .create_task_item(
+            &ws_b.workspace_id,
+            &main_task_b.task_id,
+            make_acp_item_req("Main ACP", "main"),
+        )
+        .await
+        .unwrap();
+    let guard_fix_item_b = repo
+        .create_task_item(
+            &ws_b.workspace_id,
+            &main_task_b.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(2),
+                depends_on: vec![],
+                name: "Guard AutoFix".into(),
+                exec_type: "ACP_AGENT".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(
+                    serde_json::to_value(AcpDriverConfig {
+                        session_key: Some("main".into()),
+                        session_mode: SessionMode::MultiTurn,
+                        permission_mode: AcpPermissionMode::AutoInWorkspace,
+                        guard_auto_fix: Some(taskflow_proto::GuardAutoFixMeta {
+                            round: 1,
+                            max_rounds: 2,
+                            failed_rule_ids: vec!["rust-clippy".into()],
+                            source_turn_count: Some(1),
+                        }),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ),
+                exec_command: "run guard fix".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let review_fix_item_b = repo
+        .create_task_item(
+            &ws_b.workspace_id,
+            &main_task_b.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(3),
+                depends_on: vec![],
+                name: "Review AutoFix".into(),
+                exec_type: "ACP_AGENT".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(
+                    serde_json::to_value(AcpDriverConfig {
+                        session_key: Some("main".into()),
+                        session_mode: SessionMode::MultiTurn,
+                        permission_mode: AcpPermissionMode::AutoInWorkspace,
+                        review_auto_fix: Some(taskflow_proto::ReviewAutoFixMeta {
+                            cycle_id: "RCY-TEST".into(),
+                            round: 1,
+                            max_rounds: 2,
+                            blocking_finding_ids: vec!["F-01".into()],
+                            p0_count: 0,
+                            p1_count: 1,
+                            p2_count: 0,
+                            source_turn_count: Some(1),
+                        }),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ),
+                exec_command: "run review fix".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let review_sub_item_b = repo
+        .create_task_item(
+            &ws_b.workspace_id,
+            &main_task_b.task_id,
+            make_acp_item_req("Review Subsession", "review-1"),
+        )
+        .await
+        .unwrap();
+
+    // Seed a depth=2 ACP_TURN draft actively DISPATCHED to ws_b's main task+item.
+    let d2 = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: Some("DRF-RCY-1DE6-D2".into()),
+            raw_content: "depth 2 acp turn".into(),
+            source: DraftSource::WorkspaceHandoff,
+            source_token_id: Some(format!("ws-handoff:{}", ws_a.workspace_id)),
+            external_ref: Some("rcy-1de6-d2".into()),
+            title: Some("Depth 2 ACP Turn".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Issue),
+            tags: vec!["handoff".into()],
+            priority: Some(TaskPriority::P2),
+            origin: Some(DraftOriginMetadata {
+                origin_workspace_id: ws_a.workspace_id.clone(),
+                origin_workspace_name: Some(ws_a.name.clone()),
+                reason_outside_workspace: "Forwarded twice".into(),
+                handoff_depth: 2,
+                source_channel: Some("ORCHESTRATOR_API".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    repo.mark_draft_dispatched(DraftDispatchRecord {
+        draft_id: d2.draft_id.clone(),
+        dispatched_mode: DraftDispatchMode::AcpTurn,
+        workspace_id: ws_b.workspace_id.clone(),
+        task_id: Some(main_task_b.task_id.clone()),
+        item_id: Some(main_item_b.item_id.clone()),
+        session_key: Some("main".into()),
+        commit_sha: None,
+        attachment_updates: vec![],
+    })
+    .await
+    .unwrap();
+
+    // Set ws_b active pointers to the persistent main task+item via real /report API.
+    let mut seq_b = 0u64;
+    let mut set_ws_b_active = |task_id: &str, item_id: &str| {
+        seq_b += 1;
+        let cur_seq = seq_b;
+        let url = format!(
+            "{base_url}/internal/v1/workspaces/{}/report",
+            ws_b.workspace_id
+        );
+        let tok = ws_b.instance_token.clone().unwrap_or_default();
+        let client_c = client.clone();
+        let tid = task_id.to_string();
+        let iid = item_id.to_string();
+        let epoch = ws_b.current_epoch;
+        async move {
+            let r = client_c
+                .post(url)
+                .header("X-TaskFlow-Cluster-Token", cluster_tok)
+                .json(&ReportWorkspaceStatusRequest {
+                    epoch,
+                    instance_token: tok,
+                    status: Some(WorkspaceStatus::Active),
+                    active_task_id: Some(tid),
+                    active_item_id: Some(iid),
+                    item_status: Some(TaskItemStatus::Running),
+                    item_progress_pct: Some(10),
+                    pending_interaction: None,
+                    clear_pending_interaction: false,
+                    last_error: None,
+                    disk_quota_exceeded: false,
+                    runtime_seq: cur_seq,
+                    pre_checkpoint: false,
+                })
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success(), "report failed: {}", r.status());
+        }
+    };
+    set_ws_b_active(&main_task_b.task_id, &main_item_b.item_id).await;
+
+    // [F-01] 1. Omitting task_id & item_id backfills active_item_id/active_task_id -> depth=3 -> 409.
+    let omit_ids = client
+        .post(&url_b)
+        .bearer_auth(&tok_b)
+        .json(&CreateWorkspaceHandoffDraftRequest {
+            title: "Bypass attempt without IDs".into(),
+            summary: "Should be blocked by active depth=2".into(),
+            reason_outside_workspace: "Owned by AlphaOrigin".into(),
+            idempotency_key: Some("rcy-omit-ids".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(omit_ids.status(), reqwest::StatusCode::CONFLICT);
+
+    // [F-01] 2. Passing only item_id (omitting task_id) backfills task_id -> depth=3 -> 409.
+    let item_only = client
+        .post(&url_b)
+        .bearer_auth(&tok_b)
+        .json(&CreateWorkspaceHandoffDraftRequest {
+            title: "Item only depth=3".into(),
+            summary: "Should backfill task_id and hit depth=3".into(),
+            reason_outside_workspace: "Owned by AlphaOrigin".into(),
+            item_id: Some(main_item_b.item_id.clone()),
+            idempotency_key: Some("rcy-item-only".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(item_only.status(), reqwest::StatusCode::CONFLICT);
+
+    // [F-01] 3. Cross-workspace item_id -> 400 BAD_REQUEST.
+    let cross_ws_item = client
+        .post(&url_b)
+        .bearer_auth(&tok_b)
+        .json(&CreateWorkspaceHandoffDraftRequest {
+            title: "Cross ws item".into(),
+            summary: "Should reject item from ws_a".into(),
+            reason_outside_workspace: "Owned by AlphaOrigin".into(),
+            item_id: Some(item_a.item_id.clone()),
+            idempotency_key: Some("rcy-cross-ws-item".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_ws_item.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // [F-01] 4. guard_auto_fix active item (omitted IDs) -> 409; review_auto_fix item -> 409.
+    set_ws_b_active(&main_task_b.task_id, &guard_fix_item_b.item_id).await;
+    let guard_fix_resp = client
+        .post(&url_b)
+        .bearer_auth(&tok_b)
+        .json(&CreateWorkspaceHandoffDraftRequest {
+            title: "During guard autofix".into(),
+            summary: "Should be blocked".into(),
+            reason_outside_workspace: "Owned by AlphaOrigin".into(),
+            idempotency_key: Some("rcy-guard-fix".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guard_fix_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    let review_fix_resp = client
+        .post(&url_b)
+        .bearer_auth(&tok_b)
+        .json(&CreateWorkspaceHandoffDraftRequest {
+            title: "During review autofix".into(),
+            summary: "Should be blocked".into(),
+            reason_outside_workspace: "Owned by AlphaOrigin".into(),
+            item_id: Some(review_fix_item_b.item_id.clone()),
+            idempotency_key: Some("rcy-review-fix".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(review_fix_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // [F-01] 5. Active item in review-1 subsession (even when session_key omitted) -> 400.
+    set_ws_b_active(&main_task_b.task_id, &review_sub_item_b.item_id).await;
+    let review_sub_resp = client
+        .post(&url_b)
+        .bearer_auth(&tok_b)
+        .json(&CreateWorkspaceHandoffDraftRequest {
+            title: "From active review-1".into(),
+            summary: "Should be rejected".into(),
+            reason_outside_workspace: "Owned by AlphaOrigin".into(),
+            idempotency_key: Some("rcy-review-sub".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(review_sub_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Restore ws_b active_item_id to main_item_b.
+    set_ws_b_active(&main_task_b.task_id, &main_item_b.item_id).await;
+
+    // [F-02] Complete the depth=2 ACP_TURN draft -> main session auto handoff recovers cleanly.
+    let comp = client
+        .post(format!("{base_url}/api/v1/drafts/{}/complete", d2.draft_id))
+        .bearer_auth(admin_tok)
+        .json(&json!({
+            "resolution_summary": "completed depth=2 acp turn",
+            "complete_acp_session": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(comp.status(), reqwest::StatusCode::OK);
+
+    let recovered = client
+        .post(&url_b)
+        .bearer_auth(&tok_b)
+        .json(&CreateWorkspaceHandoffDraftRequest {
+            title: "Recovered after completion".into(),
+            summary: "Now depth resets to 1".into(),
+            reason_outside_workspace: "Owned by AlphaOrigin".into(),
+            idempotency_key: Some("rcy-recovered-after-complete".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recovered.status(), reqwest::StatusCode::CREATED);
+    let rec_body: CreateWorkspaceHandoffDraftResponse = recovered.json().await.unwrap();
+    assert_eq!(
+        rec_body.draft.origin.as_ref().map(|o| o.handoff_depth),
+        Some(1)
+    );
+    assert_eq!(
+        rec_body
+            .draft
+            .origin
+            .as_ref()
+            .and_then(|o| o.origin_item_id.as_deref()),
+        Some(main_item_b.item_id.as_str())
+    );
+    assert_eq!(
+        rec_body
+            .draft
+            .origin
+            .as_ref()
+            .and_then(|o| o.origin_task_id.as_deref()),
+        Some(main_task_b.task_id.as_str())
+    );
 
     shutdown(handle).await;
 }

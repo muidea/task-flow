@@ -3976,6 +3976,7 @@ impl TaskFlowRepo {
             SELECT COALESCE(MAX(handoff_depth), 0)
             FROM draft_entries
             WHERE dispatched_workspace_id = ?
+              AND status = 'DISPATCHED'
               AND (
                 (? IS NOT NULL AND dispatched_task_id = ?)
                 OR (? IS NOT NULL AND dispatched_item_id = ?)
@@ -7352,6 +7353,103 @@ mod tests {
             .await
             .unwrap(),
             1
+        );
+
+        // [F-02] depth=2 ACP_TURN draft blocks while DISPATCHED and clears after complete_draft.
+        let main_task = repo
+            .create_work_task(
+                &ws_b.workspace_id,
+                CreateWorkTaskRequest {
+                    task_id: None,
+                    seq_order: None,
+                    name: "ACP 常会话任务".into(),
+                    goal_description: "persistent main".into(),
+                    priority: TaskPriority::P2,
+                    task_params: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let main_item = repo
+            .create_task_item(
+                &ws_b.workspace_id,
+                &main_task.task_id,
+                CreateTaskItemRequest {
+                    item_id: None,
+                    step_index: Some(1),
+                    depends_on: vec![],
+                    name: "Main ACP".into(),
+                    exec_type: "ACP_AGENT".into(),
+                    driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+                    driver_config: Some(json!({
+                        "session_key": "main",
+                        "session_mode": "MULTI_TURN",
+                    })),
+                    exec_command: "run acp turn".into(),
+                    quiesce_hook_cmd: None,
+                    env_overrides: Default::default(),
+                    resumable: true,
+                    cross_platform: true,
+                },
+            )
+            .await
+            .unwrap();
+        let d2 = repo
+            .create_draft(CreateDraftRecord {
+                draft_id: Some("DRF-V222-DEPTH2-ACP".into()),
+                raw_content: "depth 2 acp turn".into(),
+                source: DraftSource::WorkspaceHandoff,
+                source_token_id: Some(format!("ws-handoff:{}", ws_a.workspace_id)),
+                external_ref: Some("ref-d2-acp".into()),
+                title: Some("Depth 2 ACP".into()),
+                domain: Some(DraftDomain::Work),
+                kind: Some(DraftKind::Issue),
+                tags: vec!["handoff".into()],
+                priority: Some(TaskPriority::P2),
+                origin: Some(taskflow_proto::DraftOriginMetadata {
+                    origin_workspace_id: ws_a.workspace_id.clone(),
+                    reason_outside_workspace: "Owned by Beta".into(),
+                    handoff_depth: 2,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        repo.mark_draft_dispatched(DraftDispatchRecord {
+            draft_id: d2.draft_id.clone(),
+            dispatched_mode: DraftDispatchMode::AcpTurn,
+            workspace_id: ws_b.workspace_id.clone(),
+            task_id: Some(main_task.task_id.clone()),
+            item_id: Some(main_item.item_id.clone()),
+            session_key: Some("main".into()),
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            repo.resolve_task_handoff_depth(
+                &ws_b.workspace_id,
+                Some(&main_task.task_id),
+                Some(&main_item.item_id),
+            )
+            .await
+            .unwrap(),
+            2
+        );
+        repo.complete_draft(&d2.draft_id, Some("verified".into()), "MANUAL")
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.resolve_task_handoff_depth(
+                &ws_b.workspace_id,
+                Some(&main_task.task_id),
+                Some(&main_item.item_id),
+            )
+            .await
+            .unwrap(),
+            0
         );
     }
 }

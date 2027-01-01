@@ -219,3 +219,173 @@ test('v2.22 harvest parser, quiet suppression, handoff chip, open-item button, a
   assert.equal(els.get('hd-error').classList.contains('hidden'), true);
   assert.equal(els.get('handoff-draft-submit-btn').disabled, false);
 });
+
+test('v2.22 [F-03] 11-key json/bare harvest fences are recognized and invalid handoff items do not consume the 3-item cap', () => {
+  const start = appSrc.indexOf('const HARVEST_KNOWN_KEYS_FE =');
+  const end = appSrc.indexOf('function isRestrictedWorkspaceRelPath(', start);
+  assert.ok(start > 0 && end > start);
+  const snippet = appSrc.slice(start, end);
+  const sandbox = {
+    esc: s =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;'),
+    normalizeGoalAlignmentFe: s => {
+      const u = String(s || '').trim().toUpperCase();
+      return ['PASS', 'INTENTIONAL_CHANGE', 'PARTIAL', 'BLOCKED'].includes(u) ? u : '';
+    },
+    hasTaskflowScopeTokenFe: v => JSON.stringify(v).includes('TSK-'),
+    isEmptyOpenItemPlaceholderFe: s => !String(s || '').trim() || /^none$/i.test(String(s).trim()),
+  };
+  vm.runInNewContext(snippet, sandbox);
+
+  const elevenKeyPayload = {
+    scope: ['TSK-1'],
+    goal_alignment: 'PASS',
+    change_kind: 'FEATURE',
+    summary: 'completed local scope with handoff',
+    deliverables: { workspace_docs: [], data_repo_commit: null, release_tag: null },
+    verification: ['node tests'],
+    open_items: [],
+    review_verdict: 'LGTM',
+    severity_counts: { p0: 0, p1: 0, p2: 0 },
+    needs_human_action: null,
+    handoff_drafts: [
+      { title: '', summary: 'missing title', reason: 'r0' },
+      { title: 'none', summary: 'placeholder', reason_outside_workspace: 'r1' },
+      { title: 'non-string reason', summary: 's', reason_outside_workspace: 123 },
+      { title: 'Valid 1', summary: 'Sum 1', reason: 'Other WS 1' },
+      { title: 'Valid 2', summary: 'Sum 2', reason_outside_workspace: 'Other WS 2' },
+      { title: 'Valid 3', summary: 'Sum 3', reason: 'Other WS 3', target_workspace: 'none' },
+      { title: 'Valid 4 capped', summary: 'Sum 4', reason: 'Other WS 4' },
+    ],
+  };
+  assert.equal(Object.keys(elevenKeyPayload).length, 11);
+  const raw11 = JSON.stringify(elevenKeyPayload, null, 2);
+  assert.equal(sandbox.looksLikeHarvestJsonBodyFe(raw11), true);
+
+  for (const fence of ['```json', '```']) {
+    const split = sandbox.splitAcpAssistantHarvest(`Done.\n\n${fence}\n${raw11}\n\`\`\``, true);
+    assert.equal(split.harvestBlocks.length, 1);
+    assert.equal(split.bodyText.includes('handoff_drafts'), false);
+    assert.deepEqual(
+      Array.from(split.harvestBlocks[0].parsed.handoffDrafts, h => h.title),
+      ['Valid 1', 'Valid 2', 'Valid 3']
+    );
+    assert.equal(split.harvestBlocks[0].parsed.handoffDrafts[2].targetWorkspaceHint, '');
+  }
+});
+
+test('v2.22 [F-04] openHandoffDraftModal truncates fractional turns, resolves real activeTaskId, and resets scrollTop after openModal', () => {
+  const fnStart = appSrc.indexOf('function openHandoffDraftModal(');
+  const fnEnd = appSrc.indexOf("document.getElementById('handoff-draft-form')", fnStart);
+  assert.ok(fnStart > 0 && fnEnd > fnStart);
+  const fnSrc = appSrc.slice(fnStart, fnEnd);
+
+  const runOpen = (lc, originWs, turnIndex) => {
+    const trace = [];
+    const els = new Map();
+    const mkEl = id => {
+      let scrollTopVal = 140;
+      const cls = new Set(['hidden']);
+      const el = {
+        id,
+        value: '',
+        textContent: '',
+        innerHTML: '',
+        disabled: false,
+        get scrollTop() {
+          return scrollTopVal;
+        },
+        set scrollTop(v) {
+          scrollTopVal = v;
+          if (id === 'handoff-draft-body') trace.push(`scrollTop=${v}`);
+        },
+        classList: {
+          add: (...c) => c.forEach(x => cls.add(x)),
+          remove: (...c) => c.forEach(x => cls.delete(x)),
+        },
+      };
+      els.set(id, el);
+      return el;
+    };
+    for (const id of [
+      'hd-origin-ctx',
+      'hd-error',
+      'hd-title-inp',
+      'hd-reason-inp',
+      'hd-summary-inp',
+      'hd-priority-sel',
+      'hd-target-ws-sel',
+      'handoff-draft-body',
+      'handoff-draft-submit-btn',
+    ]) {
+      mkEl(id);
+    }
+    const sandbox = {
+      state: {
+        allWorkspaces: [originWs, { workspace_id: 'WS-DST', name: 'Target' }],
+        liveConsole: lc,
+        handoffDraftModal: null,
+      },
+      document: { getElementById: id => els.get(id) || null },
+      esc: s => String(s ?? ''),
+      toast: () => {},
+      openModal: id => trace.push(`openModal:${id}`),
+    };
+    vm.runInNewContext(fnSrc, sandbox);
+    sandbox.openHandoffDraftModal(originWs.workspace_id, turnIndex, 'cross-ws item');
+    return { ctx: sandbox.state.handoffDraftModal, trace };
+  };
+
+  // Fractional sub-slot turn truncated to integer; taskId resolved from lc.detail.items (no lc.activeTaskId).
+  const r1 = runOpen(
+    {
+      wsId: 'WS-SRC',
+      activeItemId: 'ITM-1',
+      sessionKey: 'main',
+      detail: {
+        workspace: { active_task_id: 'TSK-WS-FALLBACK', active_item_id: 'ITM-1' },
+        items: [{ item_id: 'ITM-1', task_id: 'TSK-ITEM-REAL' }],
+      },
+    },
+    { workspace_id: 'WS-SRC', name: 'Origin', active_task_id: 'TSK-LIST' },
+    209.001
+  );
+  assert.equal(r1.ctx.turnIndex, 209);
+  assert.equal(r1.ctx.taskId, 'TSK-ITEM-REAL');
+  assert.equal(r1.ctx.itemId, 'ITM-1');
+  assert.deepEqual(Array.from(r1.trace), ['openModal:handoff-draft-modal', 'scrollTop=0']);
+
+  // Fallback to lc.detail.workspace.active_task_id and reject invalid/out-of-range turnIndex.
+  const r2 = runOpen(
+    {
+      wsId: 'WS-SRC',
+      activeItemId: null,
+      detail: { workspace: { active_task_id: 'TSK-WS-FALLBACK' }, items: [] },
+    },
+    { workspace_id: 'WS-SRC', name: 'Origin', active_task_id: 'TSK-LIST' },
+    -1
+  );
+  assert.equal(r2.ctx.turnIndex, null);
+  assert.equal(r2.ctx.taskId, 'TSK-WS-FALLBACK');
+
+  const r3 = runOpen(
+    { wsId: 'WS-OTHER' },
+    { workspace_id: 'WS-SRC', name: 'Origin', active_task_id: 'TSK-LIST', active_item_id: 'ITM-L' },
+    0x100000000
+  );
+  assert.equal(r3.ctx.turnIndex, null);
+  assert.equal(r3.ctx.taskId, 'TSK-LIST');
+  assert.equal(r3.ctx.itemId, 'ITM-L');
+
+  const r4 = runOpen(null, { workspace_id: 'WS-SRC', name: 'Origin' }, 'abc');
+  assert.equal(r4.ctx.turnIndex, null);
+
+  // Verify drafts.js resets triage settings drawer scrollTop after openModal.
+  const openIdx = draftsSrc.indexOf("openModal('draft-triage-settings-drawer');");
+  const resetIdx = draftsSrc.indexOf('body.scrollTop = 0;', openIdx);
+  assert.ok(openIdx > 0 && resetIdx > openIdx && resetIdx - openIdx < 80);
+});

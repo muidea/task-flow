@@ -4977,18 +4977,112 @@ pub(crate) async fn create_workspace_handoff_draft_core(
         }
     }
 
-    let task_id_clean = params
+    let is_orchestrator_api = params.source_channel == "ORCHESTRATOR_API";
+    let explicit_task_id = params
         .task_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let item_id_clean = params
+    let explicit_item_id = params
         .item_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let mut item_id_clean = explicit_item_id.clone().or_else(|| {
+        origin_ws
+            .active_item_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    let mut task_id_clean = explicit_task_id.clone();
+    let mut resolved_item_rec: Option<taskflow_proto::TaskItem> = None;
+
+    if let Some(ref iid) = item_id_clean {
+        match repo.get_task_item(iid).await {
+            Ok(item_rec) => {
+                if item_rec.workspace_id != origin_ws_id {
+                    if explicit_item_id.is_some() {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "item '{iid}' does not belong to origin workspace '{origin_ws_id}'"
+                        )));
+                    }
+                    item_id_clean = None;
+                } else {
+                    if let Some(ref tid) = explicit_task_id
+                        && tid != &item_rec.task_id
+                        && (explicit_item_id.is_some() || is_orchestrator_api)
+                    {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "task_id '{tid}' does not match item '{iid}' task '{}'",
+                            item_rec.task_id
+                        )));
+                    }
+                    if task_id_clean.is_none() {
+                        task_id_clean = Some(item_rec.task_id.clone());
+                    }
+                    resolved_item_rec = Some(item_rec);
+                }
+            }
+            Err(_) => {
+                if explicit_item_id.is_some() && is_orchestrator_api {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "item '{iid}' not found for origin workspace '{origin_ws_id}'"
+                    )));
+                }
+                if explicit_item_id.is_none() {
+                    item_id_clean = None;
+                }
+            }
+        }
+    }
+    if task_id_clean.is_none() {
+        task_id_clean = origin_ws
+            .active_task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    if is_orchestrator_api
+        && let Some(ref tid) = explicit_task_id
+        && resolved_item_rec.is_none()
+    {
+        match repo.get_work_task(tid).await {
+            Ok(wt) if wt.workspace_id == origin_ws_id => {}
+            _ => {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "task '{tid}' does not belong to origin workspace '{origin_ws_id}'"
+                )));
+            }
+        }
+    }
+    if is_orchestrator_api && let Some(ref item_rec) = resolved_item_rec {
+        let acp_cfg = item_rec.acp_driver_config();
+        let item_sk = taskflow_proto::sanitize_session_key(
+            acp_cfg
+                .as_ref()
+                .and_then(|c| c.session_key.as_deref())
+                .unwrap_or("main"),
+        );
+        if taskflow_proto::is_review_subsession_key(&item_sk) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "review subsession '{item_sk}' cannot create cross-workspace handoff drafts"
+            )));
+        }
+        if acp_cfg
+            .as_ref()
+            .is_some_and(|c| c.guard_auto_fix.is_some() || c.review_auto_fix.is_some())
+        {
+            return Err(TaskFlowError::Conflict(
+                "guard/review auto-fix turns cannot create automated cross-workspace handoff drafts"
+                    .into(),
+            ));
+        }
+    }
     let parent_depth = repo
         .resolve_task_handoff_depth(
             &origin_ws_id,
@@ -5099,7 +5193,15 @@ pub(crate) async fn create_workspace_handoff_draft_core(
     let session_key_clean = params
         .session_key
         .as_deref()
-        .map(taskflow_proto::sanitize_session_key);
+        .filter(|s| !s.trim().is_empty())
+        .map(taskflow_proto::sanitize_session_key)
+        .or_else(|| {
+            resolved_item_rec
+                .as_ref()
+                .and_then(|it| it.acp_driver_config())
+                .and_then(|c| c.session_key)
+                .map(|sk| taskflow_proto::sanitize_session_key(&sk))
+        });
     let mut raw_content = format!(
         "【跨工作区遗留项交接】\n来源工作区：{} ({})\n",
         origin_ws.name, origin_ws.workspace_id

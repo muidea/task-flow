@@ -17057,9 +17057,7 @@ fn try_extract_structured_harvest_block(
             parsed.needs_human_action = None;
         }
     }
-    parsed
-        .handoff_drafts
-        .truncate(taskflow_proto::MAX_HANDOFF_DRAFTS_PER_TURN);
+    parsed.handoff_drafts.truncate(16);
     for hd in &mut parsed.handoff_drafts {
         hd.title = taskflow_proto::truncate_utf8_bytes(
             hd.title.trim(),
@@ -17096,6 +17094,9 @@ fn try_extract_structured_harvest_block(
     parsed.handoff_drafts.retain(|hd| {
         !hd.title.is_empty() && !hd.summary.is_empty() && !hd.reason_outside_workspace.is_empty()
     });
+    parsed
+        .handoff_drafts
+        .truncate(taskflow_proto::MAX_HANDOFF_DRAFTS_PER_TURN);
     parsed.source_kind = "STRUCTURED_BLOCK".to_string();
     Some(parsed)
 }
