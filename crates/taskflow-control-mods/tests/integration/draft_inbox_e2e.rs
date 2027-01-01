@@ -17473,6 +17473,7 @@ async fn e2e_v25_v210_multiturn_idle_suspend_triggers_turn_completed_and_close_p
                 "session_key": "main",
                 "session_mode": "MULTI_TURN",
                 "prompt": "implement billing module",
+                "auto_dispatch": false,
             })),
             exec_command: String::new(),
             quiesce_hook_cmd: None,
@@ -19044,7 +19045,11 @@ async fn e2e_rcy_19135_squash_sync_validation_and_node_retry() {
     let calls_for_route = Arc::clone(&compact_calls);
     let mock_reports: Arc<std::sync::Mutex<Vec<HostedWorkspaceReport>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hb_sync_lock = Arc::new(tokio::sync::Mutex::new(()));
     let reports_activate = Arc::clone(&mock_reports);
+    let reports_compact = Arc::clone(&mock_reports);
+    let hb_sync_compact = Arc::clone(&hb_sync_lock);
+    let hb_sync_loop = Arc::clone(&hb_sync_lock);
 
     let mock_agent = axum::Router::new()
         .route(
@@ -19146,28 +19151,44 @@ async fn e2e_rcy_19135_squash_sync_validation_and_node_retry() {
         )
         .route(
             "/agent/v1/workspaces/{ws_id}/git/compact",
-            post(move |Json(req): Json<CompactWorkspaceGitRequest>| {
-                let mode = Arc::clone(&mode_for_route);
-                let calls = Arc::clone(&calls_for_route);
-                async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    if mode.load(Ordering::SeqCst) == 0 {
-                        // Simulate legacy Agent returning 200 OK without synced_commit_sha.
-                        Json(json!({
-                            "before_bytes": 300 * 1024 * 1024u64,
-                            "after_bytes": 512u64,
-                            "freed_bytes": 1024u64
-                        }))
-                    } else {
-                        Json(json!({
-                            "before_bytes": 300 * 1024 * 1024u64,
-                            "after_bytes": 256u64,
-                            "freed_bytes": 2048u64,
-                            "synced_commit_sha": req.squash_to_commit_sha
-                        }))
+            post(
+                move |axum::extract::Path(ws_id): axum::extract::Path<String>,
+                      Json(req): Json<CompactWorkspaceGitRequest>| {
+                    let mode = Arc::clone(&mode_for_route);
+                    let calls = Arc::clone(&calls_for_route);
+                    let reports = Arc::clone(&reports_compact);
+                    let hb_sync = Arc::clone(&hb_sync_compact);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        if mode.load(Ordering::SeqCst) == 0 {
+                            // Simulate legacy Agent returning 200 OK without synced_commit_sha.
+                            Json(json!({
+                                "before_bytes": 300 * 1024 * 1024u64,
+                                "after_bytes": 512u64,
+                                "freed_bytes": 1024u64
+                            }))
+                        } else {
+                            let _hb_guard = hb_sync.lock().await;
+                            if let Ok(mut guard) = reports.lock() {
+                                for w in guard.iter_mut() {
+                                    if w.workspace_id == ws_id {
+                                        w.local_head_sha = Some(req.squash_to_commit_sha.clone());
+                                        w.synced_commit_sha =
+                                            Some(req.squash_to_commit_sha.clone());
+                                    }
+                                }
+                            }
+                            drop(_hb_guard);
+                            Json(json!({
+                                "before_bytes": 300 * 1024 * 1024u64,
+                                "after_bytes": 256u64,
+                                "freed_bytes": 2048u64,
+                                "synced_commit_sha": req.squash_to_commit_sha
+                            }))
+                        }
                     }
-                }
-            }),
+                },
+            ),
         );
     let mock_tunnel = spawn_mock_agent_tunnel_loop(&ctrl_url, node_id, cls, mock_agent);
 
@@ -19199,6 +19220,7 @@ async fn e2e_rcy_19135_squash_sync_validation_and_node_retry() {
     let mock_hb_h = tokio::spawn(async move {
         let mut seq = 1i64;
         while !hb_stop_flag.load(Ordering::Relaxed) {
+            let _hb_guard = hb_sync_loop.lock().await;
             let snapshot = hb_reports.lock().unwrap().clone();
             let _ = hb_client
                 .post(format!(
@@ -19217,6 +19239,7 @@ async fn e2e_rcy_19135_squash_sync_validation_and_node_retry() {
                 })
                 .send()
                 .await;
+            drop(_hb_guard);
             seq += 1;
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
