@@ -12389,7 +12389,7 @@ fn infer_active_governance_profile_slugs(
 
 fn build_main_orchestration_prompt_hint(ws_id: &str) -> String {
     format!(
-        "[TaskFlow Controlled Subsession Orchestration]\n- Controlled isolated subsessions (`sub-*`) can ONLY be created, dispatched, and reviewed by you (`main`) via Control API (`$TASKFLOW_CONTROL_API_URL`, header `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN`):\n  * Create & execute: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions` with `{{\"title\":\"...\",\"goal\":\"...\",\"prompt\":\"...\",\"context_brief\":\"...\",\"context_files\":[...],\"agent_profile\":\"...\",\"model\":\"...\"}}` (writes `subsessions/<sub_id>/BRIEF.md` and dispatches serial item).\n  * List & status: `GET $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions`.\n  * Review outcome & accept/rework: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions/<sub_id>/review` with `{{\"decision\":\"ACCEPT\"|\"REWORK\",\"note\":\"...\",\"rework_instruction\":\"...\"}}` (`ACCEPT` immediately destroys the ephemeral `sub-*` session; `REWORK` schedules a follow-up item on the same `sub-*` session).\n- Register a cross-workspace soft todo when human confirmation or extra info is needed: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/todos` with `{{\"kind\":\"PLAN_CONFIRM\"|\"INFO_SUPPLEMENT\",\"title\":\"...\",\"summary\":\"...\",\"options\":[...],\"priority\":\"P1\"}}` (same `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN` header; never include secrets).\n- Create a cross-workspace handoff draft ONLY when confirmed a leftover item cannot be closed inside the current workspace and requires another workspace: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/handoff-drafts` with `{{\"title\":\"...\",\"summary\":\"...\",\"reason_outside_workspace\":\"...\",\"target_workspace_hint\":\"...\",\"action_items\":[...],\"priority\":\"P2\"}}` (same `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN` header; never self-target, never include secrets; omit from `open_items[]` unless current workspace delivery is blocked).\n- Keep all sub-session work scoped, review outputs in `subsessions/<sub_id>/`, and never leak runtime secrets.",
+        "[TaskFlow Controlled Subsession Orchestration]\n- Controlled isolated subsessions (`sub-*`) can ONLY be created, dispatched, and reviewed by you (`main`) via Control API (`$TASKFLOW_CONTROL_API_URL`, header `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN`):\n  * Create & execute: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions` with `{{\"title\":\"...\",\"goal\":\"...\",\"prompt\":\"...\",\"context_brief\":\"...\",\"context_files\":[...],\"agent_profile\":\"...\",\"model\":\"...\"}}` (writes `subsessions/<sub_id>/BRIEF.md` and dispatches serial item).\n  * List & status: `GET $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions`.\n  * Review outcome & accept/rework: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions/<sub_id>/review` with `{{\"decision\":\"ACCEPT\"|\"REWORK\",\"note\":\"...\",\"rework_instruction\":\"...\"}}` (`ACCEPT` immediately destroys the ephemeral `sub-*` session; `REWORK` schedules a follow-up item on the same `sub-*` session).\n- Register a cross-workspace soft todo when human confirmation or extra info is needed: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/todos` with `{{\"kind\":\"PLAN_CONFIRM\"|\"INFO_SUPPLEMENT\",\"title\":\"...\",\"summary\":\"...\",\"options\":[...],\"priority\":\"P1\"}}` (same `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN` header; never include secrets).\n- Create a cross-workspace handoff draft ONLY when confirmed a leftover item cannot be closed inside the current workspace and requires another workspace: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/handoff-drafts` with `{{\"title\":\"...\",\"summary\":\"...\",\"reason_outside_workspace\":\"...\",\"target_workspace_hint\":\"...\",\"action_items\":[...],\"priority\":\"P2\"}}` (same `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN` header; never self-target, never include secrets; omit from `open_items[]` unless current workspace delivery is blocked).\n- Proactively split large cross-module or multi-repo changes (>5 repos or >2000 production lines) into scoped `sub-*` subsessions; keep all sub-session work bounded, review outputs in `subsessions/<sub_id>/`, and never leak runtime secrets.",
         ws_id, ws_id, ws_id, ws_id, ws_id
     )
 }
@@ -13286,13 +13286,105 @@ fn collect_reanchor_reasons(
     reasons
 }
 
-fn is_vendored_path_for_telemetry(path: &str) -> bool {
-    let norm = path.trim().replace('\\', "/");
-    let low = norm.trim_start_matches("./").to_ascii_lowercase();
-    low.starts_with("vendor/")
-        || low.contains("/vendor/")
-        || low.starts_with("node_modules/")
-        || low.contains("/node_modules/")
+fn expand_git_numstat_paths(raw: &str) -> Vec<String> {
+    let s = raw.trim().trim_matches('"');
+    if let (Some(open), Some(close)) = (s.find('{'), s.find('}'))
+        && open < close
+        && let Some((old_mid, new_mid)) = s[open + 1..close].split_once(" => ")
+    {
+        let prefix = &s[..open];
+        let suffix = &s[close + 1..];
+        return vec![
+            format!("{prefix}{old_mid}{suffix}"),
+            format!("{prefix}{new_mid}{suffix}"),
+        ];
+    }
+    if let Some((old_p, new_p)) = s.split_once(" => ") {
+        return vec![old_p.trim().to_string(), new_p.trim().to_string()];
+    }
+    vec![s.to_string()]
+}
+
+fn is_non_prod_path_for_telemetry(path: &str) -> bool {
+    let replaced = path.trim().replace('\\', "/");
+    let norm = replaced
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+        .to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+    if norm.starts_with("vendor/")
+        || norm.contains("/vendor/")
+        || norm.starts_with("node_modules/")
+        || norm.contains("/node_modules/")
+    {
+        return true;
+    }
+    let fname = norm.rsplit('/').next().unwrap_or(&norm);
+    if matches!(
+        fname,
+        "cargo.lock"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "go.sum"
+            | "poetry.lock"
+            | "uv.lock"
+            | "composer.lock"
+            | "gemfile.lock"
+            | "pipfile.lock"
+            | "flake.lock"
+            | "bun.lock"
+            | "bun.lockb"
+    ) {
+        return true;
+    }
+    if norm.starts_with("artifacts/")
+        || norm.starts_with("docs/")
+        || norm.starts_with("drafts/")
+        || norm.starts_with("outcomes/")
+        || norm.ends_with(".md")
+        || norm == ".taskflow"
+        || norm.starts_with(".taskflow/")
+    {
+        return true;
+    }
+    if norm.starts_with("tests/")
+        || norm.contains("/tests/")
+        || norm.starts_with("benches/")
+        || norm.contains("/benches/")
+        || norm.starts_with("examples/")
+        || norm.contains("/examples/")
+        || norm.starts_with("__tests__/")
+        || norm.contains("/__tests__/")
+    {
+        return true;
+    }
+    fname.ends_with("_test.rs")
+        || fname.ends_with("_tests.rs")
+        || fname.ends_with("_e2e.rs")
+        || fname.ends_with(".test.js")
+        || fname.ends_with(".test.mjs")
+        || fname.ends_with(".test.cjs")
+        || fname.ends_with(".test.ts")
+        || fname.ends_with(".test.tsx")
+        || fname.ends_with(".spec.js")
+        || fname.ends_with(".spec.mjs")
+        || fname.ends_with(".spec.cjs")
+        || fname.ends_with(".spec.ts")
+        || fname.ends_with(".spec.tsx")
+        || fname.ends_with("_test.go")
+        || fname.ends_with("_test.py")
+        || (fname.starts_with("test_") && fname.ends_with(".py"))
+}
+
+fn is_excluded_numstat_path_for_telemetry(raw: &str) -> bool {
+    let paths = expand_git_numstat_paths(raw);
+    !paths.is_empty() && paths.iter().all(|p| is_non_prod_path_for_telemetry(p))
 }
 
 fn validated_git_base_sha(raw: Option<&str>) -> Option<&str> {
@@ -13308,7 +13400,14 @@ async fn run_git_diff_numstat_against(dir: &Path, base_ref: &str) -> Option<Stri
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         tokio::process::Command::new("git")
-            .args(["diff", "--numstat", base_ref, "--"])
+            .args([
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--numstat",
+                base_ref,
+                "--",
+            ])
             .current_dir(dir)
             .output(),
     )
@@ -13388,7 +13487,7 @@ async fn estimate_changed_lines_for_telemetry(
             let Some(add_s) = parts.next() else { continue };
             let Some(del_s) = parts.next() else { continue };
             let Some(path_s) = parts.next() else { continue };
-            if is_vendored_path_for_telemetry(path_s) {
+            if is_excluded_numstat_path_for_telemetry(path_s) {
                 continue;
             }
             let add_n = add_s.parse::<u32>().unwrap_or(0);
@@ -52193,6 +52292,86 @@ for line in sys.stdin:
             est_multi, 2,
             "only writable svc-a (+2) counted, ReadOnlyPull skipped"
         );
+    }
+
+    #[tokio::test]
+    async fn estimate_changed_lines_excludes_tests_docs_lockfiles_and_handles_renames() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("repo");
+        std::fs::create_dir_all(data_dir.join("src")).unwrap();
+        std::fs::create_dir_all(data_dir.join("docs")).unwrap();
+        std::fs::create_dir_all(data_dir.join("tests")).unwrap();
+        std::fs::create_dir_all(data_dir.join("frontend/tests")).unwrap();
+        let run_git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&data_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&["init", "-b", "master"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "t"]);
+        std::fs::write(data_dir.join("src/app.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(data_dir.join("Cargo.lock"), "v = 1\n").unwrap();
+        std::fs::write(data_dir.join("docs/guide.md"), "# g\n").unwrap();
+        std::fs::write(data_dir.join("README.md"), "# r\n").unwrap();
+        std::fs::write(data_dir.join("tests/e2e_test.rs"), "#[test] fn t() {}\n").unwrap();
+        std::fs::write(
+            data_dir.join("frontend/tests/ui.test.mjs"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+        let base_sha = run_git(&["rev-parse", "HEAD"]);
+
+        std::fs::write(data_dir.join("src/app.rs"), "fn a() {\n    let x = 1;\n}\n").unwrap();
+        std::fs::write(data_dir.join("Cargo.lock"), "v = 2\nw = 3\nx = 4\n").unwrap();
+        std::fs::write(data_dir.join("docs/guide.md"), "# g\n1\n2\n3\n").unwrap();
+        std::fs::write(data_dir.join("README.md"), "# r\n1\n2\n3\n").unwrap();
+        std::fs::write(
+            data_dir.join("tests/e2e_test.rs"),
+            "#[test] fn t() {\n    assert!(true);\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            data_dir.join("frontend/tests/ui.test.mjs"),
+            "export const x = 1;\nexport const y = 2;\nexport const z = 3;\n",
+        )
+        .unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "mixed changes"]);
+
+        let empty_heads = BTreeMap::new();
+        let est = super::estimate_changed_lines_for_telemetry(
+            Some(&data_dir),
+            None,
+            &[],
+            Some(&base_sha),
+            &empty_heads,
+        )
+        .await;
+        assert_eq!(est, 4, "only src/app.rs (+3/-1) should be counted");
+
+        assert!(super::is_excluded_numstat_path_for_telemetry(
+            "docs/{a.md => b.md}"
+        ));
+        assert!(super::is_excluded_numstat_path_for_telemetry(
+            "{ => tests}/foo_test.rs"
+        ));
+        assert!(!super::is_excluded_numstat_path_for_telemetry(
+            "{src => tests}/foo.rs"
+        ));
+        assert!(!super::is_excluded_numstat_path_for_telemetry(
+            "src/foo.rs => tests/foo_test.rs"
+        ));
+
+        let hint = super::build_main_orchestration_prompt_hint("WS-1");
+        assert!(hint.contains(">2000 production lines"), "hint was: {hint}");
+        assert!(hint.contains("sub-*"), "hint was: {hint}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

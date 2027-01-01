@@ -44,6 +44,8 @@ pub struct TurnTelemetry {
     pub tool_calls_count: u32,
     #[serde(default)]
     pub changed_repos_count: u32,
+    /// Estimated production-code lines changed during the turn (excluding vendor, lockfiles,
+    /// non-code docs, and test-only files).
     #[serde(default)]
     pub changed_lines_est: u32,
     #[serde(default)]

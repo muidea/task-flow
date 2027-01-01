@@ -786,7 +786,17 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
     let mut cluster_reanchor_reason_totals: BTreeMap<String, u32> = BTreeMap::new();
     let mut total_checkpoint_retries = 0u32;
     let mut checkpoint_ms_samples = Vec::new();
-    let mut oversized_turns_by_ws: BTreeMap<String, u32> = BTreeMap::new();
+    let mut oversized_events_by_ws: BTreeMap<String, Vec<&TurnTelemetryEventRecord>> =
+        BTreeMap::new();
+    let mut subsession_turns_by_ws: BTreeMap<String, u32> = BTreeMap::new();
+    let is_split_subsession_key =
+        |session_key: &str| session_key.trim().to_ascii_lowercase().starts_with("sub-");
+    let is_review_session_key = |session_key: &str| {
+        session_key
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("review-")
+    };
 
     for (ws_id, ws_events) in &events_by_ws {
         let non_cancel: Vec<&&TurnTelemetryEventRecord> = ws_events
@@ -966,8 +976,18 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
             if ev.telemetry.changed_repos_count > 1 {
                 ws_multi_repo.insert(ws_id.clone());
             }
-            if ev.telemetry.changed_repos_count > 5 || ev.telemetry.changed_lines_est > 2000 {
-                *oversized_turns_by_ws.entry(ws_id.clone()).or_insert(0) += 1;
+            if is_split_subsession_key(&ev.session_key) {
+                *subsession_turns_by_ws.entry(ws_id.clone()).or_insert(0) += 1;
+            }
+            if ev.outcome_status != "CANCELLED"
+                && !is_split_subsession_key(&ev.session_key)
+                && !is_review_session_key(&ev.session_key)
+                && (ev.telemetry.changed_repos_count > 5 || ev.telemetry.changed_lines_est > 2000)
+            {
+                oversized_events_by_ws
+                    .entry(ws_id.clone())
+                    .or_default()
+                    .push(ev);
             }
         }
     }
@@ -998,22 +1018,61 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
         );
     }
 
-    for (ws_id, count) in oversized_turns_by_ws {
-        if count >= 3 {
+    for (ws_id, mut oversized_events) in oversized_events_by_ws {
+        if oversized_events.len() >= 3 {
+            let count = oversized_events.len() as u32;
+            let max_lines = oversized_events
+                .iter()
+                .map(|e| e.telemetry.changed_lines_est)
+                .max()
+                .unwrap_or(0);
+            let max_repos = oversized_events
+                .iter()
+                .map(|e| e.telemetry.changed_repos_count)
+                .max()
+                .unwrap_or(0);
+            let sub_turns = subsession_turns_by_ws.get(&ws_id).copied().unwrap_or(0);
+            oversized_events.sort_by(|a, b| {
+                b.telemetry
+                    .changed_lines_est
+                    .cmp(&a.telemetry.changed_lines_est)
+                    .then_with(|| {
+                        b.telemetry
+                            .changed_repos_count
+                            .cmp(&a.telemetry.changed_repos_count)
+                    })
+                    .then_with(|| b.recorded_at.cmp(&a.recorded_at))
+                    .then_with(|| a.event_id.cmp(&b.event_id))
+            });
+            let sample_turns: Vec<Value> = oversized_events
+                .iter()
+                .take(5)
+                .map(|e| {
+                    json!({
+                        "task_id": e.task_id,
+                        "item_id": e.item_id,
+                        "session_key": e.session_key,
+                        "turn_index": e.turn_index,
+                        "changed_lines_est": e.telemetry.changed_lines_est,
+                        "changed_repos_count": e.telemetry.changed_repos_count,
+                        "recorded_at": e.recorded_at,
+                    })
+                })
+                .collect();
             let ws_label = fmt_ws_ref(&ws_id);
             let is_multi = ws_multi_repo.contains(&ws_id);
             let (title, summary) = if is_multi {
                 (
                     format!("工作区 {ws_label} 存在多仓大变更轮次趋势"),
                     format!(
-                        "单窗口内出现 {count} 轮大范围变更（>5 仓或 >2000 行），建议拆分为 sub-* 子会话。"
+                        "单窗口内出现 {count} 轮未拆分大范围变更（>5 仓或 >2000 生产代码行，峰值 {max_lines} 行 / {max_repos} 仓），建议拆分为 sub-* 子会话。"
                     ),
                 )
             } else {
                 (
                     format!("工作区 {ws_label} 存在单轮大变更趋势"),
                     format!(
-                        "单窗口内出现 {count} 轮大范围变更（>2000 行），建议拆分为 sub-* 子会话。"
+                        "单窗口内出现 {count} 轮未拆分大范围变更（>2000 生产代码行，峰值 {max_lines} 行），建议拆分为 sub-* 子会话。"
                     ),
                 )
             };
@@ -1029,7 +1088,14 @@ pub fn run_stage1_engine(inp: &Stage1Input<'_>) -> Stage1Output {
                 vec![ws_id.clone()],
                 count,
                 "SUGGEST_SUBSESSION_SPLIT",
-                json!({ "oversized_turns": count, "is_multi_repo": is_multi }),
+                json!({
+                    "oversized_turns": count,
+                    "is_multi_repo": is_multi,
+                    "max_changed_lines": max_lines,
+                    "max_changed_repos": max_repos,
+                    "subsession_turns": sub_turns,
+                    "sample_turns": sample_turns,
+                }),
             );
         }
     }
@@ -11184,6 +11250,223 @@ mod tests {
         assert!(silo.title.contains("多仓平台 (WS-MULTI)"));
         assert!(silo.title.contains("宿主仓 (WS-OWNER)"));
         assert!(silo.summary.contains("尚未开启上下文导出"));
+    }
+
+    #[test]
+    fn oversized_turn_trend_excludes_subsessions_and_emits_top_sample_turns() {
+        let now = parse_rfc3339("2027-01-01T07:00:00.000Z").unwrap();
+        let from = now - ChronoDuration::hours(24);
+        let mk_ws = |id: &str, name: &str| SelfInspectionWorkspaceRow {
+            workspace_id: id.into(),
+            name: name.into(),
+            status: "IDLE".into(),
+            assigned_node_id: None,
+            head_commit_sha: None,
+            context_manifest_json: None,
+            last_harvest_audit_json: None,
+            last_diagnostic_snapshot: None,
+            process_data_store_json: None,
+            last_error: None,
+        };
+        let workspaces = vec![mk_ws("WS-A", "已拆分仓"), mk_ws("WS-B", "未拆分仓")];
+        let mk_ev = |ws_id: &str,
+                     idx: i64,
+                     session_key: &str,
+                     outcome: &str,
+                     lines: u32,
+                     repos: u32,
+                     ts: &str| TurnTelemetryEventRecord {
+            event_id: format!("EVT-{ws_id}-{idx}"),
+            workspace_id: ws_id.into(),
+            task_id: format!("TSK-{ws_id}"),
+            item_id: format!("ITM-{ws_id}-{idx}"),
+            turn_index: idx,
+            session_key: session_key.into(),
+            outcome_status: outcome.into(),
+            error_class: None,
+            telemetry: taskflow_proto::TurnTelemetry {
+                changed_lines_est: lines,
+                changed_repos_count: repos,
+                ..Default::default()
+            },
+            guard_summaries: vec![],
+            shared_ref_aliases: vec![],
+            recorded_at: ts.into(),
+        };
+        let events = vec![
+            // WS-A: only sub-*, review-*, and CANCELLED oversized turns -> must NOT fire.
+            mk_ev(
+                "WS-A",
+                1,
+                "sub-alpha",
+                "COMPLETED",
+                2500,
+                1,
+                "2027-01-01T01:00:00.000Z",
+            ),
+            mk_ev(
+                "WS-A",
+                2,
+                "sub-alpha",
+                "COMPLETED",
+                2600,
+                1,
+                "2027-01-01T02:00:00.000Z",
+            ),
+            mk_ev(
+                "WS-A",
+                3,
+                "sub-beta",
+                "COMPLETED",
+                2700,
+                1,
+                "2027-01-01T03:00:00.000Z",
+            ),
+            mk_ev(
+                "WS-A",
+                4,
+                "sub-beta",
+                "COMPLETED",
+                2800,
+                1,
+                "2027-01-01T04:00:00.000Z",
+            ),
+            mk_ev(
+                "WS-A",
+                5,
+                "review-001",
+                "COMPLETED",
+                3000,
+                1,
+                "2027-01-01T05:00:00.000Z",
+            ),
+            mk_ev(
+                "WS-A",
+                6,
+                "main",
+                "CANCELLED",
+                4000,
+                1,
+                "2027-01-01T06:00:00.000Z",
+            ),
+            // WS-B: 6 oversized main turns + 2 sub-* turns -> fires with count=6, subsession_turns=2, top-5 samples.
+            mk_ev(
+                "WS-B",
+                1,
+                "main",
+                "COMPLETED",
+                2100,
+                1,
+                "2027-01-01T01:00:00.000Z",
+            ),
+            mk_ev(
+                "WS-B",
+                2,
+                "main",
+                "COMPLETED",
+                3500,
+                1,
+                "2027-01-01T02:00:00.000Z",
+            ),
+            mk_ev(
+                "WS-B",
+                3,
+                "main",
+                "COMPLETED",
+                2400,
+                1,
+                "2027-01-01T03:00:00.000Z",
+            ),
+            mk_ev(
+                "WS-B",
+                4,
+                "main",
+                "COMPLETED",
+                4200,
+                1,
+                "2027-01-01T04:00:00.000Z",
+            ),
+            mk_ev(
+                "WS-B",
+                5,
+                "main",
+                "COMPLETED",
+                2900,
+                1,
+                "2027-01-01T05:00:00.000Z",
+            ),
+            mk_ev(
+                "WS-B",
+                6,
+                "main",
+                "COMPLETED",
+                3100,
+                1,
+                "2027-01-01T06:00:00.000Z",
+            ),
+            mk_ev(
+                "WS-B",
+                7,
+                "sub-1",
+                "COMPLETED",
+                5000,
+                1,
+                "2027-01-01T06:10:00.000Z",
+            ),
+            mk_ev(
+                "WS-B",
+                8,
+                "sub-2",
+                "COMPLETED",
+                2200,
+                1,
+                "2027-01-01T06:20:00.000Z",
+            ),
+        ];
+
+        let out = run_stage1_engine(&Stage1Input {
+            now,
+            window_from: from,
+            window_to: now,
+            settings: &SelfInspectionSettings::default(),
+            workspaces: &workspaces,
+            events: &events,
+            all_recent_events: &events,
+            review_cycles: &[],
+            stagnant_queues: &[],
+            stagnant_subsessions: &[],
+            gov_bindings: &[],
+            shared_bindings: &[],
+            exports: &[],
+            packs: &[],
+            refresh_jobs: &[],
+            failed_errors: &[],
+            anomalies: &AnomalyWindowSnapshot::default(),
+            pack_origin_digests: &BTreeMap::new(),
+            existing_finding_states: &[],
+            nodes: &[],
+            compiled_gov_by_ws: &BTreeMap::new(),
+            compiled_gov_authoritative: false,
+        });
+
+        let ov_findings: Vec<_> = out
+            .findings
+            .iter()
+            .filter(|f| f.code == "OVERSIZED_MULTIREPO_TURN_TREND")
+            .collect();
+        assert_eq!(ov_findings.len(), 1);
+        let f = ov_findings[0];
+        assert_eq!(f.affected_workspace_ids, vec!["WS-B"]);
+        assert_eq!(f.evidence["oversized_turns"], json!(6));
+        assert_eq!(f.evidence["subsession_turns"], json!(2));
+        assert_eq!(f.evidence["max_changed_lines"], json!(4200));
+        let samples = f.evidence["sample_turns"].as_array().unwrap();
+        assert_eq!(samples.len(), 5);
+        let sample_lines: Vec<u64> = samples
+            .iter()
+            .map(|s| s["changed_lines_est"].as_u64().unwrap())
+            .collect();
+        assert_eq!(sample_lines, vec![4200, 3500, 3100, 2900, 2400]);
     }
 
     #[tokio::test]
