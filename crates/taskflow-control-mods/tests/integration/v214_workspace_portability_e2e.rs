@@ -1824,6 +1824,7 @@ async fn t7_dispatched_draft_never_auto_completed_and_attachment_sha256_roundtri
             match_candidates: vec![],
             matched_catalog_rev: None,
             initial_locked_fields: None,
+            origin: None,
         })
         .await
         .unwrap();
@@ -3002,6 +3003,7 @@ async fn f04_external_git_skips_bare_repo_disk_rolls_back_and_recovers_stale_app
             match_candidates: vec![],
             matched_catalog_rev: None,
             initial_locked_fields: None,
+            origin: None,
         })
         .await
         .unwrap();
@@ -3165,6 +3167,7 @@ async fn f05_structure_aware_scrubbing_preserves_json_and_strips_url_passwords()
             match_candidates: vec![],
             matched_catalog_rev: None,
             initial_locked_fields: None,
+            origin: None,
         })
         .await
         .unwrap();
@@ -3402,6 +3405,7 @@ async fn f07_direct_credential_rebind_draft_fk_nullify_and_digest_recompute() {
             match_candidates: vec![],
             matched_catalog_rev: None,
             initial_locked_fields: None,
+            origin: None,
         })
         .await
         .unwrap();

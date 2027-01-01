@@ -861,6 +861,42 @@ fn build_draft_handover_markdown(
         out.push_str(&format!("- 外部参考号: `{ext}`\n"));
     }
     out.push('\n');
+    if let Some(ref origin) = draft.origin {
+        out.push_str("## 跨工作区交接来源\n\n");
+        let origin_label = match origin.origin_workspace_name.as_deref() {
+            Some(name) if !name.trim().is_empty() => {
+                format!("{} (`{}`)", name.trim(), origin.origin_workspace_id)
+            }
+            _ => format!("`{}`", origin.origin_workspace_id),
+        };
+        out.push_str(&format!("- 来源工作区: {origin_label}\n"));
+        if let Some(ref tid) = origin.origin_task_id {
+            out.push_str(&format!("- 来源任务: `{tid}`\n"));
+        }
+        if let Some(ref iid) = origin.origin_item_id {
+            out.push_str(&format!("- 来源执行项: `{iid}`\n"));
+        }
+        if let Some(ref sk) = origin.origin_session_key {
+            out.push_str(&format!("- 来源会话: `{sk}`\n"));
+        }
+        if let Some(tidx) = origin.origin_turn_index {
+            out.push_str(&format!("- 来源轮次: `#{tidx}`\n"));
+        }
+        if let Some(ref ch) = origin.source_channel {
+            out.push_str(&format!("- 触发通道: `{ch}`\n"));
+        }
+        out.push_str(&format!("- 交接链深: `{}`\n", origin.handoff_depth));
+        if let Some(ref hint) = origin.target_workspace_hint {
+            out.push_str(&format!("- 建议目标工作区: `{hint}`\n"));
+        }
+        if !origin.reason_outside_workspace.trim().is_empty() {
+            out.push_str(&format!(
+                "- 需跨工作区收口原因: {}\n",
+                origin.reason_outside_workspace.trim()
+            ));
+        }
+        out.push('\n');
+    }
     if let Some(ref summary) = draft.organized_summary {
         out.push_str("## 整理摘要\n\n");
         out.push_str(summary);
@@ -1568,6 +1604,7 @@ async fn create_draft(
             None
         },
         initial_locked_fields: None,
+        origin: None,
     };
 
     let mut created = lease.create_draft(rec).await?;
@@ -4816,6 +4853,7 @@ async fn ingest_external_draft(
                 None
             },
             initial_locked_fields: Some(initial_locked),
+            origin: None,
         })
         .await?;
 
@@ -4871,6 +4909,391 @@ async fn ingest_external_draft(
         Json(IngestDraftResponse {
             draft: created,
             deduplicated: false,
+        }),
+    ))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HandoffDraftCreateParams {
+    pub origin_workspace_id: String,
+    pub source_channel: &'static str,
+    pub external_ref: String,
+    pub title: String,
+    pub summary: String,
+    pub reason_outside_workspace: String,
+    pub target_workspace_hint: Option<String>,
+    pub action_items: Vec<String>,
+    pub priority: Option<taskflow_proto::TaskPriority>,
+    pub kind: Option<DraftKind>,
+    pub tags: Vec<String>,
+    pub task_id: Option<String>,
+    pub item_id: Option<String>,
+    pub session_key: Option<String>,
+    pub turn_index: Option<u32>,
+    pub source_open_item: Option<String>,
+}
+
+pub(crate) async fn create_workspace_handoff_draft_core(
+    repo: &taskflow_storage::TaskFlowRepo,
+    params: HandoffDraftCreateParams,
+) -> taskflow_proto::TaskFlowResult<(DraftEntry, bool, Option<String>)> {
+    use taskflow_proto::{
+        DraftOriginMetadata, DraftSource, MAX_HANDOFF_ACTION_ITEM_BYTES, MAX_HANDOFF_ACTION_ITEMS,
+        MAX_HANDOFF_CHAIN_DEPTH, MAX_HANDOFF_DRAFTS_PER_WORKSPACE_24H, MAX_HANDOFF_REASON_BYTES,
+        MAX_HANDOFF_SUMMARY_BYTES, MAX_HANDOFF_TARGET_HINT_BYTES, MAX_HANDOFF_TITLE_BYTES,
+        TaskFlowError, TaskPriority, truncate_utf8_bytes,
+    };
+
+    let origin_ws_id = params.origin_workspace_id.trim().to_string();
+    if origin_ws_id.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "origin_workspace_id is required".into(),
+        ));
+    }
+    let origin_ws = repo.get_workspace(&origin_ws_id).await?;
+    let source_token_id = format!("ws-handoff:{origin_ws_id}");
+    let external_ref = params.external_ref.trim().to_string();
+    if external_ref.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "handoff external_ref is required".into(),
+        ));
+    }
+
+    // Check idempotent replay first so retries never fail automated quota gates.
+    if let Some(existing) = repo
+        .find_draft_by_ingest_ref(&source_token_id, &external_ref)
+        .await?
+    {
+        return Ok((existing, false, None));
+    }
+
+    let is_automated = matches!(params.source_channel, "TURN_HARVEST" | "ORCHESTRATOR_API");
+    if is_automated {
+        let triage_cfg = repo.get_draft_triage_settings().await?;
+        if !triage_cfg.auto_handoff_drafts_enabled {
+            return Err(TaskFlowError::Conflict(
+                "auto handoff drafts are disabled in draft triage settings".into(),
+            ));
+        }
+    }
+
+    let task_id_clean = params
+        .task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let item_id_clean = params
+        .item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let parent_depth = repo
+        .resolve_task_handoff_depth(
+            &origin_ws_id,
+            task_id_clean.as_deref(),
+            item_id_clean.as_deref(),
+        )
+        .await?;
+    let next_depth = parent_depth.saturating_add(1);
+    if is_automated && next_depth > MAX_HANDOFF_CHAIN_DEPTH {
+        return Err(TaskFlowError::Conflict(format!(
+            "handoff chain depth {next_depth} exceeds maximum {MAX_HANDOFF_CHAIN_DEPTH}"
+        )));
+    }
+    if is_automated {
+        let since_24h = (Utc::now() - chrono::Duration::hours(24))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let recent_cnt = repo
+            .count_workspace_handoff_drafts_since(&origin_ws_id, &since_24h)
+            .await?;
+        if recent_cnt >= MAX_HANDOFF_DRAFTS_PER_WORKSPACE_24H {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{origin_ws_id}' reached 24h auto handoff draft quota ({MAX_HANDOFF_DRAFTS_PER_WORKSPACE_24H})"
+            )));
+        }
+    }
+
+    let secrets =
+        crate::todos_http::load_workspace_todo_redaction_secrets(repo, &origin_ws_id).await;
+    let redact_trim_cap = |raw: &str, max_bytes: usize| -> String {
+        let r = crate::context_refresh::sanitize_excerpt_inline_secrets(raw, &secrets);
+        truncate_utf8_bytes(r.trim(), max_bytes)
+    };
+
+    let clean_title = redact_trim_cap(&params.title, MAX_HANDOFF_TITLE_BYTES);
+    let clean_summary = redact_trim_cap(&params.summary, MAX_HANDOFF_SUMMARY_BYTES);
+    let clean_reason = redact_trim_cap(&params.reason_outside_workspace, MAX_HANDOFF_REASON_BYTES);
+    if clean_title.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "handoff draft title is required".into(),
+        ));
+    }
+    if clean_summary.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "handoff draft summary is required".into(),
+        ));
+    }
+    if clean_reason.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "reason_outside_workspace is required for cross-workspace handoff drafts".into(),
+        ));
+    }
+
+    let clean_hint = params
+        .target_workspace_hint
+        .as_deref()
+        .map(|h| redact_trim_cap(h, MAX_HANDOFF_TARGET_HINT_BYTES))
+        .filter(|s| !s.is_empty());
+    let clean_open_item = params
+        .source_open_item
+        .as_deref()
+        .map(|s| redact_trim_cap(s, 1000))
+        .filter(|s| !s.is_empty());
+    let clean_actions: Vec<String> = params
+        .action_items
+        .iter()
+        .take(MAX_HANDOFF_ACTION_ITEMS)
+        .map(|a| redact_trim_cap(a, MAX_HANDOFF_ACTION_ITEM_BYTES))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let all_workspaces = repo
+        .list_workspaces(&taskflow_proto::WorkspaceListQuery::default())
+        .await?;
+    let mut matched_workspace_id: Option<String> = None;
+    let mut match_confidence: Option<f32> = None;
+    let mut match_reason: Option<String> = None;
+    let mut match_candidates: Vec<DraftMatchCandidate> = Vec::new();
+    let mut triage_hint: Option<String> = clean_hint.clone();
+
+    if let Some(ref hint) = clean_hint {
+        let hint_lc = hint.to_ascii_lowercase();
+        let is_self_target = hint.eq_ignore_ascii_case(&origin_ws.workspace_id)
+            || hint.trim().to_lowercase() == origin_ws.name.trim().to_lowercase();
+        if is_self_target {
+            return Err(TaskFlowError::InvalidRequest(
+                "目标工作区不能指向来源工作区自身，跨工作区交接草案仅用于需其他工作区处理的遗留项"
+                    .into(),
+            ));
+        }
+        if let Some(target) = all_workspaces.iter().find(|w| {
+            w.workspace_id != origin_ws.workspace_id
+                && (w.workspace_id.eq_ignore_ascii_case(hint)
+                    || w.name.trim().to_ascii_lowercase() == hint_lc)
+        }) {
+            matched_workspace_id = Some(target.workspace_id.clone());
+            match_confidence = Some(0.95);
+            match_reason = Some(format!("来源工作区交接建议目标：{}", target.name));
+            match_candidates.push(DraftMatchCandidate {
+                workspace_id: target.workspace_id.clone(),
+                workspace_name: target.name.clone(),
+                confidence: 0.95,
+                reason: format!("由 {} 交接时显式指定建议目标", origin_ws.name),
+            });
+            triage_hint = Some(target.workspace_id.clone());
+        }
+    }
+
+    let session_key_clean = params
+        .session_key
+        .as_deref()
+        .map(taskflow_proto::sanitize_session_key);
+    let mut raw_content = format!(
+        "【跨工作区遗留项交接】\n来源工作区：{} ({})\n",
+        origin_ws.name, origin_ws.workspace_id
+    );
+    if let Some(ref tid) = task_id_clean {
+        raw_content.push_str(&format!("来源任务：{tid}\n"));
+    }
+    if let Some(ref iid) = item_id_clean {
+        raw_content.push_str(&format!("来源执行项：{iid}\n"));
+    }
+    if let Some(tidx) = params.turn_index {
+        raw_content.push_str(&format!("来源轮次：#{tidx}\n"));
+    }
+    raw_content.push_str(&format!("需跨工作区收口原因：{clean_reason}\n"));
+    if let Some(ref hint) = clean_hint {
+        raw_content.push_str(&format!("建议目标工作区：{hint}\n"));
+    }
+    if let Some(ref oi) = clean_open_item {
+        raw_content.push_str(&format!("原未完项：{oi}\n"));
+    }
+    raw_content.push_str(&format!("\n遗留项详情：\n{clean_summary}\n"));
+    if !clean_actions.is_empty() {
+        raw_content.push_str("\n建议行动项：\n");
+        for act in &clean_actions {
+            raw_content.push_str(&format!("- {act}\n"));
+        }
+    }
+
+    let mut tags = vec!["handoff".to_string(), "跨工作区".to_string()];
+    for t in params.tags {
+        let ct = redact_trim_cap(&t, 48);
+        if !ct.is_empty()
+            && !tags
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&ct))
+        {
+            tags.push(ct);
+        }
+    }
+    tags.truncate(20);
+
+    let mut locked = vec![
+        "title".to_string(),
+        "domain".to_string(),
+        "kind".to_string(),
+        "priority".to_string(),
+    ];
+    if matched_workspace_id.is_some() {
+        locked.push("matched_workspace_id".to_string());
+    }
+
+    let origin = DraftOriginMetadata {
+        origin_workspace_id: origin_ws.workspace_id.clone(),
+        origin_workspace_name: Some(origin_ws.name.clone()),
+        origin_task_id: task_id_clean,
+        origin_item_id: item_id_clean,
+        origin_session_key: session_key_clean,
+        origin_turn_index: params.turn_index,
+        reason_outside_workspace: clean_reason,
+        target_workspace_hint: clean_hint,
+        handoff_depth: next_depth,
+        source_channel: Some(params.source_channel.to_string()),
+    };
+
+    let (draft, deduplicated) = repo
+        .create_or_get_draft_by_ingest_ref(taskflow_storage::CreateDraftRecord {
+            draft_id: None,
+            raw_content,
+            source: DraftSource::WorkspaceHandoff,
+            source_token_id: Some(source_token_id),
+            external_ref: Some(external_ref),
+            title: Some(clean_title),
+            domain: Some(DraftDomain::Work),
+            kind: params.kind.or(Some(DraftKind::Issue)),
+            tags,
+            priority: params.priority.or(Some(TaskPriority::P2)),
+            matched_workspace_id,
+            match_confidence,
+            match_reason,
+            match_candidates,
+            matched_catalog_rev: None,
+            initial_locked_fields: Some(locked),
+            origin: Some(origin),
+        })
+        .await?;
+    let created = !deduplicated;
+
+    Ok((draft, created, if created { triage_hint } else { None }))
+}
+
+pub(crate) async fn post_workspace_handoff_draft(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<taskflow_proto::CreateWorkspaceHandoffDraftRequest>,
+) -> Result<
+    (
+        StatusCode,
+        Json<taskflow_proto::CreateWorkspaceHandoffDraftResponse>,
+    ),
+    AppHttpError,
+> {
+    let created_by =
+        crate::todos_http::check_admin_or_scoped_orchestrator_auth(&s, &headers, &ws_id)?;
+    let source_channel = match created_by {
+        taskflow_proto::TodoCreatedBy::AdminUi => "MANUAL_UI",
+        _ => "ORCHESTRATOR_API",
+    };
+    if created_by == taskflow_proto::TodoCreatedBy::OrchestratorApi
+        && let Some(raw_sk) = req.session_key.as_deref()
+    {
+        let clean_sk = taskflow_proto::sanitize_session_key(raw_sk);
+        if taskflow_proto::is_review_subsession_key(&clean_sk) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "review subsession '{clean_sk}' cannot create cross-workspace handoff drafts"
+            ))
+            .into());
+        }
+    }
+    let external_ref = if let Some(key) = req
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("handoff-api:{key}")
+    } else {
+        let mut hasher = Sha256::new();
+        hasher.update(req.task_id.as_deref().unwrap_or("").trim().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(req.item_id.as_deref().unwrap_or("").trim().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(
+            req.turn_index
+                .map(|n| n.to_string())
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        hasher.update(b"\0");
+        hasher.update(req.title.trim().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(req.reason_outside_workspace.trim().as_bytes());
+        let digest: String = hasher
+            .finalize()
+            .iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("handoff-api:{digest}")
+    };
+    let repo = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let (draft, created, triage_hint) = create_workspace_handoff_draft_core(
+        &repo,
+        HandoffDraftCreateParams {
+            origin_workspace_id: ws_id,
+            source_channel,
+            external_ref,
+            title: req.title,
+            summary: req.summary,
+            reason_outside_workspace: req.reason_outside_workspace,
+            target_workspace_hint: req.target_workspace_hint,
+            action_items: req.action_items,
+            priority: req.priority,
+            kind: req.kind,
+            tags: req.tags,
+            task_id: req.task_id,
+            item_id: req.item_id,
+            session_key: req.session_key,
+            turn_index: req.turn_index,
+            source_open_item: req.source_open_item,
+        },
+    )
+    .await?;
+    let triage_enqueued = if created {
+        s.triage_coord
+            .enqueue(draft.draft_id.clone(), triage_hint, false);
+        true
+    } else {
+        false
+    };
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(taskflow_proto::CreateWorkspaceHandoffDraftResponse {
+            draft,
+            created,
+            triage_enqueued,
         }),
     ))
 }
@@ -5146,6 +5569,7 @@ mod tests {
             delivery_sync_note: None,
             execution: None,
             submit_notice: None,
+            origin: None,
             attachments: vec![],
             created_at: String::new(),
             updated_at: String::new(),

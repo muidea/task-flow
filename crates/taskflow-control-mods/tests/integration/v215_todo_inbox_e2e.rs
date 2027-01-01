@@ -271,6 +271,7 @@ fn make_harvest_with_notice(
             options: vec!["opt-1".into(), "opt-2".into()],
             priority: Some(TaskPriority::P1),
         }),
+        handoff_drafts: vec![],
     }
 }
 
@@ -700,6 +701,7 @@ async fn v215_multi_workspace_persisted_and_four_derived_signals_aggregation() {
             match_candidates: vec![],
             matched_catalog_rev: None,
             initial_locked_fields: None,
+            origin: None,
         })
         .await
         .unwrap();
@@ -1327,6 +1329,7 @@ async fn v215_draft_awaiting_review_manual_completion_invariant() {
             match_candidates: vec![],
             matched_catalog_rev: None,
             initial_locked_fields: None,
+            origin: None,
         })
         .await
         .unwrap();

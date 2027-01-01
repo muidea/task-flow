@@ -3707,6 +3707,7 @@ mod tests {
             delivery_sync_note: None,
             execution: None,
             submit_notice: None,
+            origin: None,
             attachments: vec![],
             created_at: "2026-12-17T00:00:00Z".into(),
             updated_at: "2026-12-17T00:00:00Z".into(),

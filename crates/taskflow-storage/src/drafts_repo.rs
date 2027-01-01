@@ -14,10 +14,10 @@ use taskflow_proto::{
     DraftCleanupStatusBreakdown, DraftDispatchAudit, DraftDispatchConsistencyReport,
     DraftDispatchMode, DraftDomain, DraftEntry, DraftExecutionSnapshot, DraftIngestTokenSummary,
     DraftKind, DraftListCounts, DraftListQuery, DraftListResponse, DraftMatchCandidate,
-    DraftSource, DraftStatus, DraftTriageMode, DraftTriageSettings, DraftTriageStatus,
-    MergeDraftsRequest, OrphanedDraftDispatchAnomaly, PatchDraftIngestTokenRequest,
-    PatchDraftRequest, PatchTaskItemRequest, ProcessDataStoreConfig, SessionMode,
-    SubsessionReclaimStatus, TaskFlowError, TaskFlowResult, TaskItem, TaskItemAction,
+    DraftOriginMetadata, DraftSource, DraftStatus, DraftTriageMode, DraftTriageSettings,
+    DraftTriageStatus, MergeDraftsRequest, OrphanedDraftDispatchAnomaly,
+    PatchDraftIngestTokenRequest, PatchDraftRequest, PatchTaskItemRequest, ProcessDataStoreConfig,
+    SessionMode, SubsessionReclaimStatus, TaskFlowError, TaskFlowResult, TaskItem, TaskItemAction,
     TaskItemStatus, TaskPriority, TaskStatus, TurnAttachmentRef, UpdateDraftCleanupSettingsRequest,
     UpdateDraftTriageSettingsRequest, WorkTask, Workspace, WorkspaceStatus,
     is_ephemeral_draft_session_key,
@@ -49,6 +49,8 @@ pub struct CreateDraftRecord {
     /// Optional explicit initial user-locked fields. When `None`, defaults to locking
     /// any non-empty `title`/`domain`/`kind`/`tags`/`priority`/`matched_workspace_id` supplied on creation.
     pub initial_locked_fields: Option<Vec<String>>,
+    /// Cross-workspace handoff provenance when `source == DraftSource::WorkspaceHandoff`.
+    pub origin: Option<DraftOriginMetadata>,
 }
 
 #[derive(Debug, Clone)]
@@ -273,6 +275,9 @@ struct DraftEntryRow {
     delivered_release_tag: Option<String>,
     delivery_md_pending: i64,
     delivery_sync_note: Option<String>,
+    origin_workspace_id: Option<String>,
+    origin_meta_json: Option<String>,
+    handoff_depth: i64,
     created_at: String,
     updated_at: String,
 }
@@ -369,6 +374,34 @@ impl DraftEntryRow {
             })?
             .unwrap_or_default();
 
+        let origin = self
+            .origin_meta_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| serde_json::from_str::<DraftOriginMetadata>(s).ok())
+            .map(|mut o| {
+                if o.origin_workspace_id.trim().is_empty()
+                    && let Some(ref wid) = self.origin_workspace_id
+                {
+                    o.origin_workspace_id = wid.clone();
+                }
+                if o.handoff_depth == 0 && self.handoff_depth > 0 {
+                    o.handoff_depth = self.handoff_depth as u32;
+                }
+                o
+            })
+            .or_else(|| {
+                self.origin_workspace_id
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|wid| DraftOriginMetadata {
+                        origin_workspace_id: wid,
+                        handoff_depth: self.handoff_depth.max(0) as u32,
+                        ..Default::default()
+                    })
+            });
+
         Ok(DraftEntry {
             draft_id: self.draft_id,
             raw_content: self.raw_content,
@@ -441,6 +474,7 @@ impl DraftEntryRow {
             delivery_sync_note: self.delivery_sync_note,
             execution: None,
             submit_notice: None,
+            origin,
             attachments,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -543,6 +577,7 @@ struct DraftTriageSettingsRow {
     acp_preferred_node_id: Option<String>,
     auto_review_enabled: i64,
     auto_review_max_followups: i64,
+    auto_handoff_drafts_enabled: i64,
     updated_at: String,
 }
 
@@ -561,6 +596,7 @@ impl DraftTriageSettingsRow {
             acp_preferred_node_id: self.acp_preferred_node_id,
             auto_review_enabled: self.auto_review_enabled != 0,
             auto_review_max_followups: self.auto_review_max_followups.clamp(1, 3) as u32,
+            auto_handoff_drafts_enabled: self.auto_handoff_drafts_enabled != 0,
             updated_at: self.updated_at,
         })
     }
@@ -621,6 +657,7 @@ const DRAFT_ENTRY_SELECT: &str = r#"
            subsession_reclaim_status, subsession_reclaimed_at, subsession_destroyed_at,
            main_review_item_id, main_review_turn_id, main_review_summary,
            delivered_commit_sha, delivered_commits_json, delivered_release_tag, delivery_md_pending, delivery_sync_note,
+           origin_workspace_id, origin_meta_json, handoff_depth,
            created_at, updated_at
     FROM draft_entries
 "#;
@@ -1490,6 +1527,9 @@ struct PreparedCreateDraft {
     match_candidates: Vec<DraftMatchCandidate>,
     matched_catalog_rev: i64,
     locked: Vec<String>,
+    origin_workspace_id: Option<String>,
+    origin_meta_json: Option<String>,
+    handoff_depth: i64,
 }
 
 async fn insert_draft_tx(
@@ -1504,8 +1544,9 @@ async fn insert_draft_tx(
             title, domain, kind, tags_json, priority, user_locked_fields_json,
             matched_workspace_id, match_confidence, match_reason,
             match_candidates_json, matched_catalog_rev,
+            origin_workspace_id, origin_meta_json, handoff_depth,
             triage_status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'CAPTURED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, 'CAPTURED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
         "#,
     )
     .bind(&prepared.draft_id)
@@ -1524,6 +1565,9 @@ async fn insert_draft_tx(
     .bind(prepared.match_reason.as_deref())
     .bind(serde_json::to_string(&prepared.match_candidates).unwrap_or_else(|_| "[]".into()))
     .bind(prepared.matched_catalog_rev)
+    .bind(prepared.origin_workspace_id.as_deref())
+    .bind(prepared.origin_meta_json.as_deref())
+    .bind(prepared.handoff_depth)
     .bind(now)
     .bind(now)
     .execute(conn)
@@ -1698,6 +1742,21 @@ fn prepare_create_draft_values(input: CreateDraftRecord) -> TaskFlowResult<Prepa
         out
     };
 
+    let origin_workspace_id = input
+        .origin
+        .as_ref()
+        .map(|o| o.origin_workspace_id.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let handoff_depth = input
+        .origin
+        .as_ref()
+        .map(|o| o.handoff_depth as i64)
+        .unwrap_or(0);
+    let origin_meta_json = input
+        .origin
+        .as_ref()
+        .and_then(|o| serde_json::to_string(o).ok());
+
     Ok(PreparedCreateDraft {
         draft_id,
         raw_content: input.raw_content,
@@ -1715,6 +1774,9 @@ fn prepare_create_draft_values(input: CreateDraftRecord) -> TaskFlowResult<Prepa
         match_candidates,
         matched_catalog_rev,
         locked,
+        origin_workspace_id,
+        origin_meta_json,
+        handoff_depth,
     })
 }
 
@@ -1776,6 +1838,15 @@ impl TaskFlowRepo {
                     .push_bind(ws_owned)
                     .push(")");
             }
+        }
+        if let Some(origin_ws) = q
+            .origin_workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            qb.push(" AND origin_workspace_id = ")
+                .push_bind(origin_ws.to_string());
         }
         if let Some(has_att) = q.has_attachments {
             if has_att {
@@ -3860,13 +3931,76 @@ impl TaskFlowRepo {
         Ok(res.rows_affected() == 1)
     }
 
+    pub async fn count_workspace_handoff_drafts_since(
+        &self,
+        origin_workspace_id: &str,
+        since_utc: &str,
+    ) -> TaskFlowResult<u64> {
+        let wid = origin_workspace_id.trim();
+        if wid.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.begin_read().await?;
+        let (cnt,): (i64,) = sqlx::query_as(
+            r#"
+            SELECT COUNT(1)
+            FROM draft_entries
+            WHERE source = 'WORKSPACE_HANDOFF'
+              AND origin_workspace_id = ?
+              AND created_at >= ?
+            "#,
+        )
+        .bind(wid)
+        .bind(since_utc.trim())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        Ok(cnt.max(0) as u64)
+    }
+
+    pub async fn resolve_task_handoff_depth(
+        &self,
+        origin_workspace_id: &str,
+        task_id: Option<&str>,
+        item_id: Option<&str>,
+    ) -> TaskFlowResult<u32> {
+        let wid = origin_workspace_id.trim();
+        let tid = task_id.map(str::trim).filter(|s| !s.is_empty());
+        let iid = item_id.map(str::trim).filter(|s| !s.is_empty());
+        if wid.is_empty() || (tid.is_none() && iid.is_none()) {
+            return Ok(0);
+        }
+        let mut tx = self.begin_read().await?;
+        let (max_depth,): (i64,) = sqlx::query_as(
+            r#"
+            SELECT COALESCE(MAX(handoff_depth), 0)
+            FROM draft_entries
+            WHERE dispatched_workspace_id = ?
+              AND (
+                (? IS NOT NULL AND dispatched_task_id = ?)
+                OR (? IS NOT NULL AND dispatched_item_id = ?)
+              )
+            "#,
+        )
+        .bind(wid)
+        .bind(tid)
+        .bind(tid)
+        .bind(iid)
+        .bind(iid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        Ok(max_depth.max(0) as u32)
+    }
+
     pub async fn get_draft_triage_settings(&self) -> TaskFlowResult<DraftTriageSettings> {
         let mut tx = self.begin_read().await?;
         let row: Option<DraftTriageSettingsRow> = sqlx::query_as(
             r#"
             SELECT mode, llm_endpoint_resource_id, llm_model_override, llm_timeout_secs,
                    enable_vision_for_images, acp_agent_profile, acp_preferred_node_id,
-                   auto_review_enabled, auto_review_max_followups, updated_at
+                   auto_review_enabled, auto_review_max_followups,
+                   auto_handoff_drafts_enabled, updated_at
             FROM draft_triage_settings
             WHERE singleton_id = 1
             "#,
@@ -3886,6 +4020,7 @@ impl TaskFlowRepo {
                 acp_preferred_node_id: None,
                 auto_review_enabled: false,
                 auto_review_max_followups: 1,
+                auto_handoff_drafts_enabled: true,
                 updated_at: now_utc_str(),
             }),
         }
@@ -3905,7 +4040,8 @@ impl TaskFlowRepo {
             r#"
             SELECT mode, llm_endpoint_resource_id, llm_model_override, llm_timeout_secs,
                    enable_vision_for_images, acp_agent_profile, acp_preferred_node_id,
-                   auto_review_enabled, auto_review_max_followups, updated_at
+                   auto_review_enabled, auto_review_max_followups,
+                   auto_handoff_drafts_enabled, updated_at
             FROM draft_triage_settings
             WHERE singleton_id = 1
             "#,
@@ -3913,18 +4049,20 @@ impl TaskFlowRepo {
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
-        let (cur_timeout, cur_vision, cur_auto_review, cur_max_followups) = match cur_row {
-            Some(r) => {
-                let m = r.into_model()?;
-                (
-                    m.llm_timeout_secs,
-                    m.enable_vision_for_images,
-                    m.auto_review_enabled,
-                    m.auto_review_max_followups,
-                )
-            }
-            None => (25, false, false, 1),
-        };
+        let (cur_timeout, cur_vision, cur_auto_review, cur_max_followups, cur_auto_handoff) =
+            match cur_row {
+                Some(r) => {
+                    let m = r.into_model()?;
+                    (
+                        m.llm_timeout_secs,
+                        m.enable_vision_for_images,
+                        m.auto_review_enabled,
+                        m.auto_review_max_followups,
+                        m.auto_handoff_drafts_enabled,
+                    )
+                }
+                None => (25, false, false, 1, true),
+            };
         let now = now_utc_str();
         let timeout = req.llm_timeout_secs.unwrap_or(cur_timeout).clamp(5, 180) as i64;
         let vision = req.enable_vision_for_images.unwrap_or(cur_vision);
@@ -3933,14 +4071,16 @@ impl TaskFlowRepo {
             .auto_review_max_followups
             .unwrap_or(cur_max_followups)
             .clamp(1, 3) as i64;
+        let auto_handoff = req.auto_handoff_drafts_enabled.unwrap_or(cur_auto_handoff);
 
         sqlx::query(
             r#"
             INSERT INTO draft_triage_settings (
                 singleton_id, mode, llm_endpoint_resource_id, llm_model_override,
                 llm_timeout_secs, enable_vision_for_images, acp_agent_profile,
-                acp_preferred_node_id, auto_review_enabled, auto_review_max_followups, updated_at
-            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                acp_preferred_node_id, auto_review_enabled, auto_review_max_followups,
+                auto_handoff_drafts_enabled, updated_at
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(singleton_id) DO UPDATE SET
                 mode = excluded.mode,
                 llm_endpoint_resource_id = excluded.llm_endpoint_resource_id,
@@ -3951,6 +4091,7 @@ impl TaskFlowRepo {
                 acp_preferred_node_id = excluded.acp_preferred_node_id,
                 auto_review_enabled = excluded.auto_review_enabled,
                 auto_review_max_followups = excluded.auto_review_max_followups,
+                auto_handoff_drafts_enabled = excluded.auto_handoff_drafts_enabled,
                 updated_at = excluded.updated_at
             "#,
         )
@@ -3963,6 +4104,7 @@ impl TaskFlowRepo {
         .bind(normalize_opt_str(req.acp_preferred_node_id))
         .bind(if auto_review { 1 } else { 0 })
         .bind(max_followups)
+        .bind(if auto_handoff { 1 } else { 0 })
         .bind(&now)
         .execute(&mut *tx)
         .await
@@ -3972,7 +4114,8 @@ impl TaskFlowRepo {
             r#"
             SELECT mode, llm_endpoint_resource_id, llm_model_override, llm_timeout_secs,
                    enable_vision_for_images, acp_agent_profile, acp_preferred_node_id,
-                   auto_review_enabled, auto_review_max_followups, updated_at
+                   auto_review_enabled, auto_review_max_followups,
+                   auto_handoff_drafts_enabled, updated_at
             FROM draft_triage_settings
             WHERE singleton_id = 1
             "#,
@@ -7002,6 +7145,213 @@ mod tests {
                 .unwrap()
                 .status,
             DraftStatus::Dispatched
+        );
+    }
+
+    #[tokio::test]
+    async fn v222_handoff_draft_storage_origin_filter_quota_depth_and_toggle() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let make_ws = |id: &str, name: &str| CreateWorkspaceRequest {
+            workspace_id: Some(id.into()),
+            name: name.into(),
+            owner_group: "default".into(),
+            common_goal: "test".into(),
+            retention_policy: WorkspaceRetentionPolicy::default(),
+            git_source: GitRepoSource::default(),
+            default_input_timeout: InteractionTimeoutPolicy::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 1024,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            governance_bindings: vec![],
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            auto_review_override: None,
+        };
+        let (ws_a, _) = repo
+            .create_workspace(make_ws("WS-V222-A", "Alpha"), Some("v222-a"))
+            .await
+            .unwrap();
+        let (ws_b, _) = repo
+            .create_workspace(make_ws("WS-V222-B", "Beta"), Some("v222-b"))
+            .await
+            .unwrap();
+
+        let cfg0 = repo.get_draft_triage_settings().await.unwrap();
+        assert!(cfg0.auto_handoff_drafts_enabled);
+        let cfg1 = repo
+            .update_draft_triage_settings(taskflow_proto::UpdateDraftTriageSettingsRequest {
+                mode: cfg0.mode,
+                auto_handoff_drafts_enabled: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!cfg1.auto_handoff_drafts_enabled);
+        let cfg2 = repo
+            .update_draft_triage_settings(taskflow_proto::UpdateDraftTriageSettingsRequest {
+                mode: cfg0.mode,
+                auto_handoff_drafts_enabled: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(cfg2.auto_handoff_drafts_enabled);
+
+        let origin = taskflow_proto::DraftOriginMetadata {
+            origin_workspace_id: ws_a.workspace_id.clone(),
+            origin_workspace_name: Some(ws_a.name.clone()),
+            origin_task_id: Some("TSK-SRC".into()),
+            origin_item_id: Some("ITM-SRC".into()),
+            origin_session_key: Some("main".into()),
+            origin_turn_index: Some(4),
+            reason_outside_workspace: "Owned by Beta".into(),
+            target_workspace_hint: Some(ws_b.workspace_id.clone()),
+            handoff_depth: 1,
+            source_channel: Some("TURN_HARVEST".into()),
+        };
+        let handoff = repo
+            .create_draft(CreateDraftRecord {
+                draft_id: Some("DRF-V222-HANDOFF".into()),
+                raw_content: "handoff body".into(),
+                source: DraftSource::WorkspaceHandoff,
+                source_token_id: Some(format!("ws-handoff:{}", ws_a.workspace_id)),
+                external_ref: Some("ref-1".into()),
+                title: Some("Beta follow-up".into()),
+                domain: Some(DraftDomain::Work),
+                kind: Some(DraftKind::Issue),
+                tags: vec!["handoff".into()],
+                priority: Some(TaskPriority::P2),
+                origin: Some(origin.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let _normal = repo
+            .create_draft(CreateDraftRecord {
+                draft_id: Some("DRF-V222-NORMAL".into()),
+                raw_content: "normal draft".into(),
+                source: DraftSource::WebQuick,
+                title: Some("Normal".into()),
+                domain: Some(DraftDomain::Work),
+                kind: Some(DraftKind::Note),
+                priority: Some(TaskPriority::P2),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let fetched = repo.get_draft(&handoff.draft_id).await.unwrap();
+        assert_eq!(fetched.source, DraftSource::WorkspaceHandoff);
+        assert_eq!(fetched.origin, Some(origin));
+
+        let list_a = repo
+            .list_drafts(&DraftListQuery {
+                status: Some("ALL".into()),
+                origin_workspace_id: Some(ws_a.workspace_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(list_a.entries.len(), 1);
+        assert_eq!(list_a.entries[0].draft_id, handoff.draft_id);
+
+        let list_b = repo
+            .list_drafts(&DraftListQuery {
+                status: Some("ALL".into()),
+                origin_workspace_id: Some(ws_b.workspace_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(list_b.entries.is_empty());
+
+        let since_24h = (chrono::Utc::now() - chrono::Duration::hours(24))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        assert_eq!(
+            repo.count_workspace_handoff_drafts_since(&ws_a.workspace_id, &since_24h)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            repo.count_workspace_handoff_drafts_since(&ws_b.workspace_id, &since_24h)
+                .await
+                .unwrap(),
+            0
+        );
+
+        let ordinary_task = repo
+            .create_work_task(
+                &ws_b.workspace_id,
+                CreateWorkTaskRequest {
+                    task_id: None,
+                    seq_order: None,
+                    name: "Ordinary".into(),
+                    goal_description: "test".into(),
+                    priority: TaskPriority::P2,
+                    task_params: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.resolve_task_handoff_depth(
+                &ws_b.workspace_id,
+                Some(&ordinary_task.task_id),
+                None,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+
+        let dispatched_task = repo
+            .create_work_task(
+                &ws_b.workspace_id,
+                CreateWorkTaskRequest {
+                    task_id: None,
+                    seq_order: None,
+                    name: "Dispatched Handoff".into(),
+                    goal_description: "test".into(),
+                    priority: TaskPriority::P2,
+                    task_params: json!({ "source_draft_id": handoff.draft_id }),
+                },
+            )
+            .await
+            .unwrap();
+        repo.mark_draft_dispatched(DraftDispatchRecord {
+            draft_id: handoff.draft_id.clone(),
+            dispatched_mode: DraftDispatchMode::WorkTask,
+            workspace_id: ws_b.workspace_id.clone(),
+            task_id: Some(dispatched_task.task_id.clone()),
+            item_id: None,
+            session_key: None,
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            repo.resolve_task_handoff_depth(
+                &ws_b.workspace_id,
+                Some(&dispatched_task.task_id),
+                None,
+            )
+            .await
+            .unwrap(),
+            1
         );
     }
 }

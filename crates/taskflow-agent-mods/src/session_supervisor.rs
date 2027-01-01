@@ -12389,8 +12389,8 @@ fn infer_active_governance_profile_slugs(
 
 fn build_main_orchestration_prompt_hint(ws_id: &str) -> String {
     format!(
-        "[TaskFlow Controlled Subsession Orchestration]\n- Controlled isolated subsessions (`sub-*`) can ONLY be created, dispatched, and reviewed by you (`main`) via Control API (`$TASKFLOW_CONTROL_API_URL`, header `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN`):\n  * Create & execute: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions` with `{{\"title\":\"...\",\"goal\":\"...\",\"prompt\":\"...\",\"context_brief\":\"...\",\"context_files\":[...],\"agent_profile\":\"...\",\"model\":\"...\"}}` (writes `subsessions/<sub_id>/BRIEF.md` and dispatches serial item).\n  * List & status: `GET $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions`.\n  * Review outcome & accept/rework: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions/<sub_id>/review` with `{{\"decision\":\"ACCEPT\"|\"REWORK\",\"note\":\"...\",\"rework_instruction\":\"...\"}}` (`ACCEPT` immediately destroys the ephemeral `sub-*` session; `REWORK` schedules a follow-up item on the same `sub-*` session).\n- Register a cross-workspace soft todo when human confirmation or extra info is needed: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/todos` with `{{\"kind\":\"PLAN_CONFIRM\"|\"INFO_SUPPLEMENT\",\"title\":\"...\",\"summary\":\"...\",\"options\":[...],\"priority\":\"P1\"}}` (same `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN` header; never include secrets).\n- Keep all sub-session work scoped, review outputs in `subsessions/<sub_id>/`, and never leak runtime secrets.",
-        ws_id, ws_id, ws_id, ws_id
+        "[TaskFlow Controlled Subsession Orchestration]\n- Controlled isolated subsessions (`sub-*`) can ONLY be created, dispatched, and reviewed by you (`main`) via Control API (`$TASKFLOW_CONTROL_API_URL`, header `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN`):\n  * Create & execute: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions` with `{{\"title\":\"...\",\"goal\":\"...\",\"prompt\":\"...\",\"context_brief\":\"...\",\"context_files\":[...],\"agent_profile\":\"...\",\"model\":\"...\"}}` (writes `subsessions/<sub_id>/BRIEF.md` and dispatches serial item).\n  * List & status: `GET $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions`.\n  * Review outcome & accept/rework: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions/<sub_id>/review` with `{{\"decision\":\"ACCEPT\"|\"REWORK\",\"note\":\"...\",\"rework_instruction\":\"...\"}}` (`ACCEPT` immediately destroys the ephemeral `sub-*` session; `REWORK` schedules a follow-up item on the same `sub-*` session).\n- Register a cross-workspace soft todo when human confirmation or extra info is needed: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/todos` with `{{\"kind\":\"PLAN_CONFIRM\"|\"INFO_SUPPLEMENT\",\"title\":\"...\",\"summary\":\"...\",\"options\":[...],\"priority\":\"P1\"}}` (same `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN` header; never include secrets).\n- Create a cross-workspace handoff draft ONLY when confirmed a leftover item cannot be closed inside the current workspace and requires another workspace: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/handoff-drafts` with `{{\"title\":\"...\",\"summary\":\"...\",\"reason_outside_workspace\":\"...\",\"target_workspace_hint\":\"...\",\"action_items\":[...],\"priority\":\"P2\"}}` (same `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN` header; never self-target, never include secrets; omit from `open_items[]` unless current workspace delivery is blocked).\n- Keep all sub-session work scoped, review outputs in `subsessions/<sub_id>/`, and never leak runtime secrets.",
+        ws_id, ws_id, ws_id, ws_id, ws_id
     )
 }
 
@@ -12478,7 +12478,7 @@ fn compose_continuation_policy_micro_anchor(
         ""
     };
     lines.push(format!(
-        "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {task_id}, goal_alignment, change_kind, {deliverable_hint} clean hex/null, open_items[] technical P0/P1 gaps only, not user approval/plan-choice, needs_human_action?: {{kind: PLAN_CONFIRM|INFO_SUPPLEMENT, title, summary, options[], priority?}}{stop_hint})."
+        "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {task_id}, goal_alignment, change_kind, {deliverable_hint} clean hex/null, open_items[] technical P0/P1 gaps only, not user approval/plan-choice, needs_human_action?: {{kind: PLAN_CONFIRM|INFO_SUPPLEMENT, title, summary, options[], priority?}}, handoff_drafts?: [{{title,summary,reason_outside_workspace,target_workspace_hint?}}]{stop_hint})."
     ));
     lines.join("\n")
 }
@@ -15825,7 +15825,7 @@ fn looks_like_harvest_json_body(body: &str) -> bool {
             .count()
             >= 2;
     }
-    if map.len() > 10 {
+    if map.len() > 12 {
         return false;
     }
     let has_valid_summary = map
@@ -16844,6 +16844,80 @@ fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
             })
         });
 
+    let handoff_drafts =
+        map.get("handoff_drafts")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        let obj = v.as_object()?;
+                        let title = obj
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !is_empty_open_item_placeholder(s))?
+                            .to_string();
+                        let summary = obj
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !is_empty_open_item_placeholder(s))?
+                            .to_string();
+                        let reason_outside_workspace = obj
+                            .get("reason_outside_workspace")
+                            .or_else(|| obj.get("reason"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !is_empty_open_item_placeholder(s))?
+                            .to_string();
+                        let target_workspace_hint = obj
+                            .get("target_workspace_hint")
+                            .or_else(|| obj.get("target_workspace"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !is_empty_open_item_placeholder(s))
+                            .map(str::to_string);
+                        let action_items = obj
+                            .get("action_items")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .take(taskflow_proto::MAX_HANDOFF_ACTION_ITEMS)
+                                    .map(str::to_string)
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        let priority = obj.get("priority").and_then(Value::as_str).and_then(|s| {
+                            match s.trim().to_ascii_uppercase().as_str() {
+                                "P0" => Some(taskflow_proto::TaskPriority::P0),
+                                "P1" => Some(taskflow_proto::TaskPriority::P1),
+                                "P2" => Some(taskflow_proto::TaskPriority::P2),
+                                "P3" => Some(taskflow_proto::TaskPriority::P3),
+                                _ => None,
+                            }
+                        });
+                        let kind = obj
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .and_then(taskflow_proto::DraftKind::parse);
+                        Some(taskflow_proto::TurnHandoffDraftItem {
+                            title,
+                            summary,
+                            reason_outside_workspace,
+                            target_workspace_hint,
+                            action_items,
+                            priority,
+                            kind,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
     Some(TurnHarvestRecord {
         scope,
         goal_alignment,
@@ -16856,6 +16930,7 @@ fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
         severity_counts,
         change_kind,
         needs_human_action,
+        handoff_drafts,
     })
 }
 
@@ -16897,6 +16972,18 @@ fn redact_turn_harvest(rec: &mut TurnHarvestRecord, redactor: &SecretRedactor) {
             *opt = redactor.redact_str(opt);
         }
     }
+    for hd in &mut rec.handoff_drafts {
+        hd.title = redactor.redact_str(&hd.title);
+        hd.summary = redactor.redact_str(&hd.summary);
+        hd.reason_outside_workspace = redactor.redact_str(&hd.reason_outside_workspace);
+        hd.target_workspace_hint = hd
+            .target_workspace_hint
+            .as_deref()
+            .map(|s| redactor.redact_str(s));
+        for act in &mut hd.action_items {
+            *act = redactor.redact_str(act);
+        }
+    }
 }
 
 fn try_extract_structured_harvest_block(
@@ -16907,7 +16994,7 @@ fn try_extract_structured_harvest_block(
     allowed_draft_ids: &[String],
     session_key: &str,
 ) -> Option<TurnHarvestRecord> {
-    const MAX_HARVEST_BLOCK_BYTES: usize = 8192;
+    const MAX_HARVEST_BLOCK_BYTES: usize = 12288;
     if raw_block.len() > MAX_HARVEST_BLOCK_BYTES {
         return None;
     }
@@ -16970,6 +17057,45 @@ fn try_extract_structured_harvest_block(
             parsed.needs_human_action = None;
         }
     }
+    parsed
+        .handoff_drafts
+        .truncate(taskflow_proto::MAX_HANDOFF_DRAFTS_PER_TURN);
+    for hd in &mut parsed.handoff_drafts {
+        hd.title = taskflow_proto::truncate_utf8_bytes(
+            hd.title.trim(),
+            taskflow_proto::MAX_HANDOFF_TITLE_BYTES,
+        );
+        hd.summary = taskflow_proto::truncate_utf8_bytes(
+            hd.summary.trim(),
+            taskflow_proto::MAX_HANDOFF_SUMMARY_BYTES,
+        );
+        hd.reason_outside_workspace = taskflow_proto::truncate_utf8_bytes(
+            hd.reason_outside_workspace.trim(),
+            taskflow_proto::MAX_HANDOFF_REASON_BYTES,
+        );
+        hd.target_workspace_hint = hd
+            .target_workspace_hint
+            .as_deref()
+            .map(|s| {
+                taskflow_proto::truncate_utf8_bytes(
+                    s.trim(),
+                    taskflow_proto::MAX_HANDOFF_TARGET_HINT_BYTES,
+                )
+            })
+            .filter(|s| !s.is_empty());
+        hd.action_items
+            .truncate(taskflow_proto::MAX_HANDOFF_ACTION_ITEMS);
+        for act in &mut hd.action_items {
+            *act = taskflow_proto::truncate_utf8_bytes(
+                act.trim(),
+                taskflow_proto::MAX_HANDOFF_ACTION_ITEM_BYTES,
+            );
+        }
+        hd.action_items.retain(|s| !s.is_empty());
+    }
+    parsed.handoff_drafts.retain(|hd| {
+        !hd.title.is_empty() && !hd.summary.is_empty() && !hd.reason_outside_workspace.is_empty()
+    });
     parsed.source_kind = "STRUCTURED_BLOCK".to_string();
     Some(parsed)
 }
@@ -17032,6 +17158,7 @@ fn extract_turn_harvest(
         severity_counts: None,
         change_kind: None,
         needs_human_action: None,
+        handoff_drafts: Vec::new(),
     }
 }
 
@@ -33514,6 +33641,7 @@ while True:
             severity_counts: None,
             change_kind: None,
             needs_human_action: None,
+            handoff_drafts: vec![],
         };
         assert!(!super::is_substantive_t2_delivery(&qa_unchanged, None));
         assert!(!super::is_substantive_t2_delivery(
@@ -41374,6 +41502,7 @@ time.sleep(8)
                         }),
                         change_kind: None,
                         needs_human_action: None,
+                        handoff_drafts: vec![],
                     }
                 }))
             };
@@ -53358,5 +53487,90 @@ for raw in sys.stdin:
 
         let snap = super::sample_workspace_diagnostic_snapshot_blocking(&ws_dir, &tmp_dir, &[]);
         assert_eq!(snap.tmp_dir_bytes, Some(1234));
+    }
+
+    #[test]
+    fn v222_extract_turn_harvest_parses_redacts_filters_and_caps_handoff_drafts() {
+        let secret = "sk-handoff-topsecret-998877";
+        let redactor =
+            super::SecretRedactor::from_entries(&[taskflow_proto::ResolvedSecretEntry {
+                alias: "API_KEY".into(),
+                value: secret.into(),
+            }]);
+        let block = format!(
+            r#"{{
+              "scope": ["TSK-1"],
+              "goal_alignment": "PASS",
+              "change_kind": "BUGFIX",
+              "summary": "done",
+              "deliverables": {{"workspace_docs": [], "data_repo_commit": null, "release_tag": null}},
+              "verification": [],
+              "open_items": [],
+              "handoff_drafts": [
+                {{
+                  "title": "Fix backend auth ({secret})",
+                  "summary": "Need endpoint update",
+                  "reason": "Owned by ws-backend",
+                  "target_workspace": "ws-backend",
+                  "action_items": ["Add check", ""],
+                  "priority": "p1",
+                  "kind": "ISSUE"
+                }},
+                {{
+                  "title": "Missing reason skipped",
+                  "summary": "Should be ignored",
+                  "reason_outside_workspace": ""
+                }},
+                {{
+                  "title": "Item 2",
+                  "summary": "Summary 2",
+                  "reason_outside_workspace": "Other repo 2"
+                }},
+                {{
+                  "title": "Item 3",
+                  "summary": "Summary 3",
+                  "reason_outside_workspace": "Other repo 3"
+                }},
+                {{
+                  "title": "Item 4 capped",
+                  "summary": "Summary 4",
+                  "reason_outside_workspace": "Other repo 4"
+                }}
+              ]
+            }}"#
+        );
+        let parsed = super::try_extract_structured_harvest_block(
+            &block,
+            &redactor,
+            "TSK-1",
+            "ITM-1",
+            &[],
+            "main",
+        )
+        .expect("should parse harvest with handoff_drafts");
+        assert_eq!(
+            parsed.handoff_drafts.len(),
+            taskflow_proto::MAX_HANDOFF_DRAFTS_PER_TURN
+        );
+        assert!(!parsed.handoff_drafts[0].title.contains(secret));
+        assert_eq!(
+            parsed.handoff_drafts[0].reason_outside_workspace,
+            "Owned by ws-backend"
+        );
+        assert_eq!(
+            parsed.handoff_drafts[0].target_workspace_hint.as_deref(),
+            Some("ws-backend")
+        );
+        assert_eq!(parsed.handoff_drafts[0].action_items, vec!["Add check"]);
+        assert_eq!(
+            parsed.handoff_drafts[0].priority,
+            Some(taskflow_proto::TaskPriority::P1)
+        );
+        assert_eq!(
+            parsed.handoff_drafts[0].kind,
+            Some(taskflow_proto::DraftKind::Issue)
+        );
+        assert_eq!(parsed.handoff_drafts[1].title, "Item 2");
+        assert_eq!(parsed.handoff_drafts[2].title, "Item 3");
     }
 }

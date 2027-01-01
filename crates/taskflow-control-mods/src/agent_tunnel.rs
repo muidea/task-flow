@@ -944,6 +944,7 @@ impl TunnelSessionHandle {
 }
 
 pub type BusinessDispatchHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+pub type DraftTriageEnqueueHook = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
 type MetricLabelHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 struct AgentTunnelHubInner {
@@ -953,6 +954,7 @@ struct AgentTunnelHubInner {
     business_dispatch_hook: std::sync::RwLock<Option<BusinessDispatchHook>>,
     tunnel_timeout_hook: std::sync::RwLock<Option<MetricLabelHook>>,
     review_stall_hook: std::sync::RwLock<Option<MetricLabelHook>>,
+    draft_triage_enqueue_hook: std::sync::RwLock<Option<DraftTriageEnqueueHook>>,
     inbound_git_streams_total: Arc<AtomicU64>,
 }
 
@@ -977,6 +979,7 @@ impl AgentTunnelHub {
                 business_dispatch_hook: std::sync::RwLock::new(None),
                 tunnel_timeout_hook: std::sync::RwLock::new(None),
                 review_stall_hook: std::sync::RwLock::new(None),
+                draft_triage_enqueue_hook: std::sync::RwLock::new(None),
                 inbound_git_streams_total: Arc::new(AtomicU64::new(0)),
             }),
         }
@@ -1044,6 +1047,29 @@ impl AgentTunnelHub {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         *g = Some(hook);
+    }
+
+    pub fn set_draft_triage_enqueue_hook(&self, hook: DraftTriageEnqueueHook) {
+        let mut g = self
+            .inner
+            .draft_triage_enqueue_hook
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *g = Some(hook);
+    }
+
+    pub fn notify_draft_triage_enqueue(&self, draft_id: &str, workspace_hint: Option<&str>) {
+        let hook = {
+            let g = self
+                .inner
+                .draft_triage_enqueue_hook
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            g.clone()
+        };
+        if let Some(cb) = hook {
+            cb(draft_id.to_string(), workspace_hint.map(str::to_string));
+        }
     }
 
     pub fn notify_review_stall(&self, reason_class: &str) {

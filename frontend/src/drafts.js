@@ -147,7 +147,50 @@ const SOURCE_LABELS = {
   SHORTCUT: '快捷指令',
   MERGE: '多条合并',
   SELF_INSPECTION: '平台自检',
+  WORKSPACE_HANDOFF: '工作区交接',
 };
+
+function escapeDraftOriginHtml(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderDraftOriginBannerHtml(d, wsList, opts = {}) {
+  const origin = d?.origin;
+  if (!origin || !origin.origin_workspace_id) return '';
+  const escFn = typeof opts.esc === 'function' ? opts.esc : escapeDraftOriginHtml;
+  const wsMatch = Array.isArray(wsList)
+    ? wsList.find(w => w.workspace_id === origin.origin_workspace_id)
+    : null;
+  const originLabel = origin.origin_workspace_name || wsMatch?.name || origin.origin_workspace_id;
+  const refs = [];
+  if (origin.origin_task_id) refs.push(`任务 ${origin.origin_task_id}`);
+  if (origin.origin_item_id) refs.push(`执行项 ${origin.origin_item_id}`);
+  if (origin.origin_turn_index != null) refs.push(`轮次 #${origin.origin_turn_index}`);
+  if (Number(origin.handoff_depth) > 0) refs.push(`链深 ${origin.handoff_depth}`);
+  const targetHint = origin.target_workspace_hint
+    ? `<span class="text-cyan-800"> · 建议目标：<b>${escFn(origin.target_workspace_hint)}</b></span>`
+    : '';
+  const compact = Boolean(opts.compact);
+  return `
+    <div class="px-3 py-2 rounded-lg border border-cyan-200 bg-cyan-50/75 text-cyan-950 ${compact ? 'text-[11px]' : 'text-xs'} space-y-1">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="min-w-0">
+          <span class="font-semibold text-cyan-900">↗ 跨工作区交接来源：</span>
+          <button type="button" data-draft-act="open-origin-ws" data-ws-id="${escFn(origin.origin_workspace_id)}" data-session-key="${escFn(origin.origin_session_key || '')}" class="font-semibold text-indigo-700 hover:underline">${escFn(originLabel)}</button>
+          <span class="badge-mono text-[10px] text-cyan-800">(${escFn(origin.origin_workspace_id)})</span>
+          ${refs.length ? `<span class="text-[10.5px] text-cyan-800"> · ${escFn(refs.join(' / '))}</span>` : ''}
+          ${targetHint}
+        </div>
+      </div>
+      ${origin.reason_outside_workspace ? `<div class="text-cyan-900/90 leading-relaxed"><span class="font-semibold">需跨区收口原因：</span>${escFn(origin.reason_outside_workspace)}</div>` : ''}
+    </div>
+  `;
+}
 
 const DISPATCH_PREF_KEY = 'taskflow.draft.dispatch.prefs.v2';
 
@@ -478,6 +521,7 @@ export function initDraftsModule(ctx) {
       LLM_API: 'LLM API (共享资源)',
       ACP_AGENT: 'ACP Agent (只读沙箱)',
       SELF_INSPECTION: '平台自检 (SELF_INSPECTION)',
+      WORKSPACE_HANDOFF: '工作区交接 (WORKSPACE_HANDOFF)',
     };
     const pill = document.getElementById('draft-triage-mode-pill');
     if (pill) pill.textContent = `整理引擎：${modeLabelMap[mode] || mode}`;
@@ -1189,6 +1233,7 @@ export function initDraftsModule(ctx) {
               <span class="text-[11px] text-slate-400 shrink-0" title="创建时间 ${esc(d.created_at || '')}">${esc(fmtShortTime(d.updated_at || d.created_at))}</span>
             </div>
             ${triageErrBanner}
+            ${renderDraftOriginBannerHtml(d, wsList, { compact: true })}
             ${d.organized_summary ? `<div class="px-3 py-2 rounded-lg bg-slate-50 border-l-2 border-indigo-500 text-slate-700">${esc(d.organized_summary)}</div>` : ''}
             <div class="px-3 py-2 rounded-lg bg-slate-50/70 border border-slate-100 text-slate-600 line-clamp-2 whitespace-pre-wrap"><span class="font-semibold text-slate-400">原文：</span>${esc(d.raw_content)}</div>
             ${(d.tags || []).length ? `<div class="flex flex-wrap gap-1">${d.tags.map(t => `<span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px]">#${esc(t)}</span>`).join('')}</div>` : ''}
@@ -2595,6 +2640,7 @@ export function initDraftsModule(ctx) {
     bodyEl.innerHTML = `
       <div id="dd-stale-notice-slot"></div>
       ${detailTriageNotice}
+      ${renderDraftOriginBannerHtml(d, wsList)}
       ${renderDetailExecutionCard(d, wsList)}
       <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
         <button type="button" data-dd-tab="organized" class="seg-pill ${ds.detailTab === 'organized' ? 'active' : 'text-slate-600'} px-3 py-1 rounded-md font-semibold">整理结果</button>
@@ -3223,10 +3269,16 @@ export function initDraftsModule(ctx) {
       ds.dispatchTasksCache = {};
       const wsList = allWorkspaces();
       const prefs = readDispatchPrefs();
+      const originWsId = d.origin?.origin_workspace_id || '';
+      const nonOriginWorkspaces = originWsId
+        ? wsList.filter(w => w.workspace_id !== originWsId)
+        : wsList;
       const initialWsId =
-        d.matched_workspace_id && wsList.some(w => w.workspace_id === d.matched_workspace_id)
+        d.matched_workspace_id &&
+        d.matched_workspace_id !== originWsId &&
+        wsList.some(w => w.workspace_id === d.matched_workspace_id)
           ? d.matched_workspace_id
-          : wsList[0]?.workspace_id || '';
+          : nonOriginWorkspaces[0]?.workspace_id || wsList[0]?.workspace_id || '';
       const preferredMode =
         prefs.mode && ['WORK_TASK', 'ACP_TURN', 'NEW_WORKSPACE_PREFILL'].includes(prefs.mode)
           ? prefs.mode
@@ -3287,12 +3339,18 @@ export function initDraftsModule(ctx) {
       : ['DRAFT.md', ...(d.attachments || []).map(a => a.original_filename)];
     const body = document.getElementById('draft-dispatch-body');
     if (!body) return;
+    const originWsId = d.origin?.origin_workspace_id || '';
+    const isDispatchBackToOrigin = Boolean(originWsId && ws?.workspace_id === originWsId);
+    const originBackWarnHtml = isDispatchBackToOrigin
+      ? `<div class="px-3 py-2 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-[11px]">⚠ 当前选中目标为该交接草案的<b>来源工作区</b>，请确认是否确实需要回派原工作区（跨区交接通常应分派给其他目标工作区）。</div>`
+      : '';
     body.innerHTML = `
+      ${originBackWarnHtml}
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div class="${isPrefill ? 'opacity-55' : ''}">
           <label class="block font-semibold text-slate-700 mb-1">目标 Workspace</label>
           <select id="disp-ws-sel" ${isPrefill || !wsList.length ? 'disabled' : ''} class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white disabled:bg-slate-100">
-            ${wsList.length ? wsList.map(w => `<option value="${esc(w.workspace_id)}" ${w.workspace_id === ws?.workspace_id ? 'selected' : ''}>${esc(w.name)} [${esc(w.status)}]</option>`).join('') : '<option value="">（集群暂无工作区）</option>'}
+            ${wsList.length ? wsList.map(w => `<option value="${esc(w.workspace_id)}" ${w.workspace_id === ws?.workspace_id ? 'selected' : ''}>${esc(w.name)} [${esc(w.status)}]${originWsId && w.workspace_id === originWsId ? '（来源工作区·不建议回派）' : ''}</option>`).join('') : '<option value="">（集群暂无工作区）</option>'}
           </select>
         </div>
         <div>
@@ -3694,7 +3752,18 @@ export function initDraftsModule(ctx) {
             </select>
           </div>
         </div>
+        <div class="p-3 rounded-xl border border-cyan-200 bg-cyan-50/40 space-y-2">
+          <div class="font-bold text-slate-800">跨工作区遗留项自动转草案（v2.22）</div>
+          <label class="flex items-start gap-2 cursor-pointer">
+            <input id="ts-auto-handoff-drafts" type="checkbox" ${cfg.auto_handoff_drafts_enabled !== false ? 'checked' : ''} class="mt-0.5 rounded border-cyan-300" />
+            <span>
+              <b>启用遗留项跨工作区按需自动转草案</b><br/>
+              <span class="text-slate-500 text-[11px]">仅当任务显式声明「无法在当前工作区收口且需其他工作区处理」（必填原因）时按需生成草案，并自动排除来源工作区后进入收件箱分拣，绝不自动分派执行（护栏：单轮 ≤3、24h ≤10、链深 ≤2）。</span>
+            </span>
+          </label>
+        </div>
       `;
+      body.scrollTop = 0;
       openModal('draft-triage-settings-drawer');
     } catch (err) {
       toast(`加载整理设置失败: ${err.message}`, true);
@@ -3720,6 +3789,9 @@ export function initDraftsModule(ctx) {
       auto_review_max_followups: Math.min(
         3,
         Math.max(1, Number(document.getElementById('ts-auto-review-max')?.value || 1))
+      ),
+      auto_handoff_drafts_enabled: Boolean(
+        document.getElementById('ts-auto-handoff-drafts')?.checked
       ),
     };
   }
@@ -4665,7 +4737,7 @@ export function initDraftsModule(ctx) {
         closeModal('draft-detail-drawer');
         const filePath = actBtn.dataset.filePath || undefined;
         await openWorkspaceFiles(actBtn.dataset.wsId, filePath);
-      } else if (act === 'jump-console') {
+      } else if (act === 'jump-console' || act === 'open-origin-ws') {
         closeModal('draft-detail-drawer');
         const wsId = actBtn.dataset.wsId;
         const sk = actBtn.dataset.sessionKey || '';

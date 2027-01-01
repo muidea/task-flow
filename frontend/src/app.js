@@ -1137,6 +1137,7 @@ function setModalBusyUi(modalId, submitBtnId, busy) {
 function closeModal(id) {
   if (id === 'confirm-modal' && state._confirmBusy) return;
   if (id === 'manual-todo-modal' && state.manualTodoSubmitting) return;
+  if (id === 'handoff-draft-modal' && state.handoffDraftModal?.submitting) return;
   if (
     id === 'fe-file-share-modal' &&
     (state.feFileShare?.creating ||
@@ -1205,6 +1206,28 @@ function closeModal(id) {
     }
   } else if (id === 'credential-editor-modal') {
     resetSecretInputs('ce');
+  } else if (id === 'handoff-draft-modal') {
+    state.handoffDraftModal = null;
+    const bodyEl = document.getElementById('handoff-draft-body');
+    if (bodyEl) bodyEl.scrollTop = 0;
+    const errEl = document.getElementById('hd-error');
+    if (errEl) {
+      errEl.textContent = '';
+      errEl.classList.add('hidden');
+    }
+    ['hd-title-inp', 'hd-reason-inp', 'hd-summary-inp'].forEach(fid => {
+      const f = document.getElementById(fid);
+      if (f) f.value = '';
+    });
+    const sel = document.getElementById('hd-target-ws-sel');
+    if (sel) sel.value = '';
+    const prio = document.getElementById('hd-priority-sel');
+    if (prio) prio.value = 'P2';
+    const subBtn = document.getElementById('handoff-draft-submit-btn');
+    if (subBtn) {
+      subBtn.disabled = false;
+      subBtn.textContent = '创建交接草案';
+    }
   } else if (id === 'credential-rotate-modal') {
     resetSecretInputs('cr');
   } else if (id === 'ws-resource-bind-modal') {
@@ -3792,7 +3815,7 @@ function validateContextTierWeights(w) {
 const ANCHOR_HEADER = '[TaskFlow Goal & Contract Anchor]';
 function buildSimulatedHarvestFooter(taskId = 'ACTIVE_TASK', isMultiRepo = false) {
   const commitField = isMultiRepo ? 'data_repo_commits{}' : 'data_repo_commit';
-  return `[Harvest Contract] End with \`\`\`taskflow-harvest JSON (scope: include ${taskId}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {workspace_docs[], ${commitField}, release_tag}, verification[], open_items[], needs_human_action?: {kind: PLAN_CONFIRM|INFO_SUPPLEMENT, title, summary, options[], priority?} — technical gaps only, not user approval/deploy).`;
+  return `[Harvest Contract] End with \`\`\`taskflow-harvest JSON (scope: include ${taskId}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, deliverables: {workspace_docs[], ${commitField}, release_tag}, verification[], open_items[], needs_human_action?: {kind: PLAN_CONFIRM|INFO_SUPPLEMENT, title, summary, options[], priority?}, handoff_drafts?: [{title,summary,reason_outside_workspace,target_workspace_hint?}] — in-scope technical gaps only, not user approval; cross-ws leftovers -> handoff_drafts[]).`;
 }
 
 function clipUnicodeChars(raw, maxChars) {
@@ -11736,7 +11759,15 @@ function summarizeInjectedContextTags(sysCtx) {
   return tags.length ? tags : ['运行上下文'];
 }
 
-const HARVEST_KNOWN_KEYS_FE = ['scope', 'goal_alignment', 'summary', 'deliverables', 'verification', 'open_items'];
+const HARVEST_KNOWN_KEYS_FE = [
+  'scope',
+  'goal_alignment',
+  'summary',
+  'deliverables',
+  'verification',
+  'open_items',
+  'handoff_drafts',
+];
 
 function parseJsonObjectSafeFe(raw) {
   const trimmed = String(raw || '').trim();
@@ -12054,7 +12085,26 @@ function normalizeHarvestDisplayObjFe(rawText) {
     openItems.push(oi.trim());
   }
 
-  return { scope, goalAlignment, summary, deliverables, verification, openItems };
+  const handoffDrafts = [];
+  if (Array.isArray(obj.handoff_drafts)) {
+    for (const hd of obj.handoff_drafts.slice(0, 3)) {
+      if (!hd || typeof hd !== 'object' || Array.isArray(hd)) continue;
+      const title = typeof hd.title === 'string' ? hd.title.trim() : '';
+      const sum = typeof hd.summary === 'string' ? hd.summary.trim() : '';
+      const reason = String(hd.reason_outside_workspace ?? hd.reason ?? '').trim();
+      const targetHint = String(hd.target_workspace_hint ?? hd.target_workspace ?? '').trim();
+      if (!title || !sum || !reason) continue;
+      handoffDrafts.push({
+        title,
+        summary: sum,
+        reasonOutsideWorkspace: reason,
+        targetWorkspaceHint: targetHint,
+        priority: typeof hd.priority === 'string' ? hd.priority.trim().toUpperCase() : '',
+      });
+    }
+  }
+
+  return { scope, goalAlignment, summary, deliverables, verification, openItems, handoffDrafts };
 }
 
 function splitAcpAssistantHarvest(rawText, isCompleted = true) {
@@ -12162,8 +12212,9 @@ function splitAcpAssistantHarvest(rawText, isCompleted = true) {
   return { bodyText: bodyOut, harvestBlocks };
 }
 
-function renderAcpTurnHarvestBlockRowsFe(block, index, total) {
+function renderAcpTurnHarvestBlockRowsFe(block, index, total, opts = {}) {
   const parsed = block?.parsed;
+  const canHandoff = Boolean(opts?.wsId && opts?.turnIndex != null);
   const headerBadge =
     total > 1
       ? `<div class="text-[10px] font-semibold text-slate-500">#${index + 1}${block.unclosed ? ' · 未闭合' : ''}</div>`
@@ -12183,7 +12234,10 @@ function renderAcpTurnHarvestBlockRowsFe(block, index, total) {
           ? `<div><span class="font-semibold text-slate-700">验证：</span><ul class="list-disc pl-4 mt-0.5 space-y-0.5">${parsed.verification.map(v => `<li class="badge-mono">${esc(v)}</li>`).join('')}</ul></div>`
           : '',
         parsed.openItems?.length
-          ? `<div><span class="font-semibold text-amber-800">未完项：</span><ul class="list-disc pl-4 mt-0.5 space-y-0.5 text-amber-900">${parsed.openItems.map(o => `<li>${esc(o)}</li>`).join('')}</ul></div>`
+          ? `<div><span class="font-semibold text-amber-800">未完项：</span><ul class="list-disc pl-4 mt-0.5 space-y-1 text-amber-900">${parsed.openItems.map(o => `<li class="flex flex-wrap items-start justify-between gap-2"><span class="min-w-0 flex-1">${esc(o)}</span>${canHandoff ? `<button type="button" data-action="wc-handoff-open-item" data-ws-id="${esc(opts.wsId)}" data-turn="${esc(String(opts.turnIndex))}" data-open-item="${esc(o)}" class="shrink-0 px-1.5 py-0.5 rounded border border-cyan-300 bg-cyan-50 hover:bg-cyan-100 text-cyan-800 text-[10px] font-medium">↗ 转跨区草案</button>` : ''}</li>`).join('')}</ul></div>`
+          : '',
+        parsed.handoffDrafts?.length
+          ? `<div class="p-2 rounded-lg border border-cyan-200 bg-cyan-50/70 space-y-1"><div class="flex flex-wrap items-center justify-between gap-2"><span class="font-semibold text-cyan-900">跨区交接草案（${parsed.handoffDrafts.length}）</span><button type="button" data-action="wc-open-drafts-inbox" class="px-1.5 py-0.5 rounded border border-cyan-300 bg-white hover:bg-cyan-100 text-cyan-800 text-[10px] font-medium">查看草案收件箱</button></div><ul class="space-y-1 text-cyan-950">${parsed.handoffDrafts.map(hd => `<li><b>${esc(hd.title)}</b>${hd.targetWorkspaceHint ? ` <span class="badge-mono text-[10px] text-cyan-800">→ ${esc(hd.targetWorkspaceHint)}</span>` : ''}<div class="text-[10.5px] text-cyan-900/90">原因：${esc(hd.reasonOutsideWorkspace)}</div></li>`).join('')}</ul></div>`
           : '',
       ]
         .filter(Boolean)
@@ -12212,7 +12266,12 @@ function isQuietPassHarvestBlocks(harvestBlocks, isCompleted = true) {
     (acc, b) => acc + (Array.isArray(b.parsed?.openItems) ? b.parsed.openItems.length : 0),
     0
   );
-  return totalOpen === 0;
+  const totalHandoff = harvestBlocks.reduce(
+    (acc, b) =>
+      acc + (Array.isArray(b.parsed?.handoffDrafts) ? b.parsed.handoffDrafts.length : 0),
+    0
+  );
+  return totalOpen === 0 && totalHandoff === 0;
 }
 
 function renderAcpTurnHarvestDetails(harvestBlocks, turnIndex, isOpen, isCompleted = true, opts = {}) {
@@ -12244,13 +12303,27 @@ function renderAcpTurnHarvestDetails(harvestBlocks, turnIndex, isOpen, isComplet
     totalOpenCount > 0
       ? `<span class="px-1.5 py-0.5 rounded border bg-amber-50 border-amber-200 text-amber-800 font-medium">未完项 ${totalOpenCount}</span>`
       : '';
+  const totalHandoffCount = harvestBlocks.reduce(
+    (acc, b) =>
+      acc + (Array.isArray(b?.parsed?.handoffDrafts) ? b.parsed.handoffDrafts.length : 0),
+    0
+  );
+  const handoffCountChip =
+    totalHandoffCount > 0
+      ? `<span class="px-1.5 py-0.5 rounded border bg-cyan-50 border-cyan-200 text-cyan-800 font-medium">跨区交接 ${totalHandoffCount}</span>`
+      : '';
   const multiChip =
     harvestBlocks.length > 1
       ? `<span class="px-1.5 py-0.5 rounded border bg-white border-slate-200 text-slate-600 font-medium">共 ${harvestBlocks.length} 条</span>`
       : '';
 
   const blocksHtml = harvestBlocks
-    .map((b, i) => renderAcpTurnHarvestBlockRowsFe(b, i, harvestBlocks.length))
+    .map((b, i) =>
+      renderAcpTurnHarvestBlockRowsFe(b, i, harvestBlocks.length, {
+        turnIndex,
+        wsId: opts?.wsId || '',
+      })
+    )
     .join('');
 
   const quiet = opts?.quiet ?? isQuietPassHarvestBlocks(harvestBlocks, isCompleted);
@@ -12273,6 +12346,7 @@ function renderAcpTurnHarvestDetails(harvestBlocks, turnIndex, isOpen, isComplet
         <span class="font-medium">交付汇总</span>
         ${statusChip}
         ${openCountChip}
+        ${handoffCountChip}
         ${multiChip}
       </summary>
       <div class="mt-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600 space-y-2">
@@ -17364,7 +17438,7 @@ function renderAcpTurnCard(turn) {
     turn.turnIndex,
     isHarvestOpen,
     Boolean(turn.completed),
-    { quiet: isQuietHarvest }
+    { quiet: isQuietHarvest, wsId: lc.wsId || '' }
   );
   const isCancelledBadge =
     Boolean(turn.completed) &&
@@ -27762,6 +27836,16 @@ document.addEventListener('click', async e => {
       const turnNum = btn.dataset.turn;
       openManualTodoModal(turnNum);
       return;
+    } else if (action === 'wc-handoff-open-item') {
+      openHandoffDraftModal(
+        btn.dataset.wsId || state.liveConsole?.wsId || '',
+        btn.dataset.turn,
+        btn.dataset.openItem || ''
+      );
+      return;
+    } else if (action === 'wc-open-drafts-inbox') {
+      switchTab('drafts');
+      return;
     } else if (action === 'wc-toggle-turn-harvest') {
       const turnNum = btn.dataset.turn;
       const lc = state.liveConsole;
@@ -37958,6 +38042,7 @@ document.addEventListener('keydown', e => {
     { id: 'fed-member-modal', fn: () => closeModal('fed-member-modal') },
     { id: 'fe-file-share-modal', fn: () => closeModal('fe-file-share-modal') },
     { id: 'draft-cleanup-modal', fn: () => closeModal('draft-cleanup-modal') },
+    { id: 'handoff-draft-modal', fn: () => closeModal('handoff-draft-modal') },
     { id: 'draft-followup-modal', fn: () => closeModal('draft-followup-modal') },
     { id: 'draft-complete-modal', fn: () => closeModal('draft-complete-modal') },
     { id: 'draft-reroute-modal', fn: () => closeModal('draft-reroute-modal') },
@@ -41629,6 +41714,7 @@ draftsMod = initDraftsModule({
   'draft-complete-modal',
   'draft-followup-modal',
   'draft-cleanup-modal',
+  'handoff-draft-modal',
   'draft-att-preview-modal',
   'harvest-audit-modal',
   'draft-detail-drawer',
@@ -56403,5 +56489,145 @@ document.getElementById('gk-proposal-modal')?.addEventListener('click', e => {
   const action = btn.dataset.gkAction;
   if (action === 'apply' || action === 'reject' || action === 'rollback') {
     handleGkProposalAction(action, state.gkProposalModal.proposalId);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// v2.22 Cross-Workspace Leftover Handoff Draft Modal
+// ---------------------------------------------------------------------------
+
+function openHandoffDraftModal(wsId, turnIndex, openItemText) {
+  const originWsId = String(wsId || '').trim();
+  if (!originWsId) {
+    toast('未识别来源工作区，无法创建交接草案', true);
+    return;
+  }
+  const cleanOpen = String(openItemText || '').trim();
+  const parsedTurn =
+    turnIndex !== undefined && turnIndex !== null && String(turnIndex).trim() !== ''
+      ? Number(turnIndex)
+      : null;
+  const turnNum = parsedTurn !== null && Number.isFinite(parsedTurn) ? parsedTurn : null;
+  const wsList = Array.isArray(state.allWorkspaces) ? state.allWorkspaces : [];
+  const originWs = wsList.find(w => w.workspace_id === originWsId);
+  const originLabel = originWs?.name ? `${originWs.name} (${originWsId})` : originWsId;
+  const lc = state.liveConsole;
+  const activeTaskId =
+    lc?.wsId === originWsId ? String(lc.activeTaskId || '').trim() || null : null;
+  const activeItemId =
+    lc?.wsId === originWsId ? String(lc.activeItemId || '').trim() || null : null;
+  const sessionKey =
+    lc?.wsId === originWsId ? String(lc.sessionKey || 'main').trim() || 'main' : 'main';
+
+  state.handoffDraftModal = {
+    originWorkspaceId: originWsId,
+    taskId: activeTaskId,
+    itemId: activeItemId,
+    sessionKey,
+    turnIndex: turnNum,
+    sourceOpenItem: cleanOpen || null,
+    submitting: false,
+  };
+
+  const ctxEl = document.getElementById('hd-origin-ctx');
+  if (ctxEl) {
+    ctxEl.textContent = `来源：${originLabel}${turnNum != null ? ` · 轮次 #${turnNum}` : ''}${cleanOpen ? ` · 未完项：${cleanOpen.slice(0, 120)}` : ''}`;
+  }
+  const errEl = document.getElementById('hd-error');
+  if (errEl) {
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+  }
+  const titleEl = document.getElementById('hd-title-inp');
+  if (titleEl) {
+    titleEl.value = cleanOpen ? cleanOpen.replace(/\s+/g, ' ').slice(0, 80) : '';
+  }
+  const reasonEl = document.getElementById('hd-reason-inp');
+  if (reasonEl) reasonEl.value = '';
+  const summaryEl = document.getElementById('hd-summary-inp');
+  if (summaryEl) summaryEl.value = cleanOpen;
+  const prioEl = document.getElementById('hd-priority-sel');
+  if (prioEl) prioEl.value = 'P2';
+  const targetSel = document.getElementById('hd-target-ws-sel');
+  if (targetSel) {
+    const others = wsList.filter(w => w.workspace_id !== originWsId);
+    targetSel.innerHTML = [
+      '<option value="">由整理引擎自动匹配</option>',
+      ...others.map(
+        w => `<option value="${esc(w.workspace_id)}">${esc(w.name)} (${esc(w.workspace_id)})</option>`
+      ),
+    ].join('');
+    targetSel.value = '';
+  }
+  const bodyEl = document.getElementById('handoff-draft-body');
+  if (bodyEl) bodyEl.scrollTop = 0;
+  const subBtn = document.getElementById('handoff-draft-submit-btn');
+  if (subBtn) {
+    subBtn.disabled = false;
+    subBtn.textContent = '创建交接草案';
+  }
+  openModal('handoff-draft-modal');
+}
+
+document.getElementById('handoff-draft-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const ctx = state.handoffDraftModal;
+  if (!ctx || ctx.submitting) return;
+  const title = document.getElementById('hd-title-inp')?.value?.trim() || '';
+  const reason = document.getElementById('hd-reason-inp')?.value?.trim() || '';
+  const summary = document.getElementById('hd-summary-inp')?.value?.trim() || '';
+  const targetHint = document.getElementById('hd-target-ws-sel')?.value?.trim() || null;
+  const priority = document.getElementById('hd-priority-sel')?.value || 'P2';
+  const errEl = document.getElementById('hd-error');
+  const showErr = msg => {
+    if (errEl) {
+      errEl.textContent = msg;
+      errEl.classList.remove('hidden');
+    }
+  };
+  if (!title || !reason || !summary) {
+    showErr('请完整填写草案标题、需跨区收口原因与遗留上下文说明。');
+    return;
+  }
+  const subBtn = document.getElementById('handoff-draft-submit-btn');
+  ctx.submitting = true;
+  if (subBtn) {
+    subBtn.disabled = true;
+    subBtn.textContent = '创建中...';
+  }
+  setModalBusyUi('handoff-draft-modal', 'handoff-draft-submit-btn', true);
+  try {
+    const resp = await api.createWorkspaceHandoffDraft(ctx.originWorkspaceId, {
+      title,
+      reason_outside_workspace: reason,
+      summary,
+      target_workspace_hint: targetHint,
+      priority,
+      task_id: ctx.taskId,
+      item_id: ctx.itemId,
+      session_key: ctx.sessionKey,
+      turn_index: ctx.turnIndex,
+      source_open_item: ctx.sourceOpenItem,
+    });
+    ctx.submitting = false;
+    setModalBusyUi('handoff-draft-modal', 'handoff-draft-submit-btn', false);
+    closeModal('handoff-draft-modal');
+    if (typeof draftsMod?.refreshDraftsBadge === 'function') {
+      Promise.resolve(draftsMod.refreshDraftsBadge()).catch(() => {});
+    }
+    const did = resp?.draft?.draft_id || '';
+    toast(
+      resp?.created
+        ? `已创建跨区交接草案 ${did}（已入队分拣，不自动分派）`
+        : `已存在相同交接草案 ${did}`
+    );
+  } catch (err) {
+    ctx.submitting = false;
+    setModalBusyUi('handoff-draft-modal', 'handoff-draft-submit-btn', false);
+    if (subBtn) {
+      subBtn.disabled = false;
+      subBtn.textContent = '创建交接草案';
+    }
+    showErr(err?.message || '创建交接草案失败');
   }
 });

@@ -119,6 +119,7 @@ pub enum DraftSource {
     Shortcut,
     Merge,
     SelfInspection,
+    WorkspaceHandoff,
 }
 
 impl DraftSource {
@@ -130,6 +131,7 @@ impl DraftSource {
             Self::Shortcut => "SHORTCUT",
             Self::Merge => "MERGE",
             Self::SelfInspection => "SELF_INSPECTION",
+            Self::WorkspaceHandoff => "WORKSPACE_HANDOFF",
         }
     }
 
@@ -141,9 +143,45 @@ impl DraftSource {
             "SHORTCUT" => Some(Self::Shortcut),
             "MERGE" => Some(Self::Merge),
             "SELF_INSPECTION" => Some(Self::SelfInspection),
+            "WORKSPACE_HANDOFF" => Some(Self::WorkspaceHandoff),
             _ => None,
         }
     }
+}
+
+pub const MAX_HANDOFF_DRAFTS_PER_TURN: usize = 3;
+pub const MAX_HANDOFF_DRAFTS_PER_WORKSPACE_24H: u64 = 10;
+pub const MAX_HANDOFF_CHAIN_DEPTH: u32 = 2;
+pub const MAX_HANDOFF_TITLE_BYTES: usize = 200;
+pub const MAX_HANDOFF_SUMMARY_BYTES: usize = 4000;
+pub const MAX_HANDOFF_REASON_BYTES: usize = 1000;
+pub const MAX_HANDOFF_ACTION_ITEMS: usize = 10;
+pub const MAX_HANDOFF_ACTION_ITEM_BYTES: usize = 300;
+pub const MAX_HANDOFF_TARGET_HINT_BYTES: usize = 120;
+
+/// Origin provenance recorded when a draft is handed off from another workspace's leftover item.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DraftOriginMetadata {
+    #[serde(default)]
+    pub origin_workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_workspace_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_turn_index: Option<u32>,
+    #[serde(default)]
+    pub reason_outside_workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_workspace_hint: Option<String>,
+    #[serde(default)]
+    pub handoff_depth: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_channel: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -517,6 +555,8 @@ pub struct DraftEntry {
     pub execution: Option<DraftExecutionSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submit_notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<DraftOriginMetadata>,
 
     #[serde(default)]
     pub attachments: Vec<DraftAttachment>,
@@ -568,6 +608,8 @@ pub struct DraftListQuery {
     #[serde(default)]
     pub matched_workspace_id: Option<String>,
     #[serde(default)]
+    pub origin_workspace_id: Option<String>,
+    #[serde(default)]
     pub has_attachments: Option<bool>,
     #[serde(default)]
     pub sort_by: Option<String>,
@@ -581,6 +623,10 @@ pub struct DraftListQuery {
 
 fn default_auto_review_max_followups() -> u32 {
     1
+}
+
+fn default_auto_handoff_drafts_enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -601,6 +647,8 @@ pub struct DraftTriageSettings {
     pub auto_review_enabled: bool,
     #[serde(default = "default_auto_review_max_followups")]
     pub auto_review_max_followups: u32,
+    #[serde(default = "default_auto_handoff_drafts_enabled")]
+    pub auto_handoff_drafts_enabled: bool,
     pub updated_at: String,
 }
 
@@ -623,6 +671,48 @@ pub struct UpdateDraftTriageSettingsRequest {
     pub auto_review_enabled: Option<bool>,
     #[serde(default)]
     pub auto_review_max_followups: Option<u32>,
+    #[serde(default)]
+    pub auto_handoff_drafts_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateWorkspaceHandoffDraftRequest {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub reason_outside_workspace: String,
+    #[serde(default)]
+    pub target_workspace_hint: Option<String>,
+    #[serde(default)]
+    pub action_items: Vec<String>,
+    #[serde(default)]
+    pub priority: Option<TaskPriority>,
+    #[serde(default)]
+    pub kind: Option<DraftKind>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub item_id: Option<String>,
+    #[serde(default)]
+    pub session_key: Option<String>,
+    #[serde(default)]
+    pub turn_index: Option<u32>,
+    #[serde(default)]
+    pub source_open_item: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateWorkspaceHandoffDraftResponse {
+    pub draft: DraftEntry,
+    pub created: bool,
+    #[serde(default)]
+    pub triage_enqueued: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1470,5 +1560,54 @@ mod tests {
             !dbg.contains("raw-secret-prompt"),
             "raw content leaked: {dbg}"
         );
+    }
+
+    #[test]
+    fn v222_handoff_draft_proto_defaults_and_roundtrip() {
+        assert_eq!(DraftSource::WorkspaceHandoff.as_str(), "WORKSPACE_HANDOFF");
+        assert_eq!(
+            DraftSource::parse("workspace_handoff"),
+            Some(DraftSource::WorkspaceHandoff)
+        );
+        // Rolling-upgrade default on DraftTriageSettings
+        let legacy_cfg: DraftTriageSettings = serde_json::from_str(
+            r#"{"mode":"RULES_ONLY","llm_timeout_secs":25,"updated_at":"2026-12-31T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(legacy_cfg.auto_handoff_drafts_enabled);
+
+        let origin = DraftOriginMetadata {
+            origin_workspace_id: "WS-SRC".into(),
+            origin_workspace_name: Some("Source WS".into()),
+            origin_task_id: Some("TSK-1".into()),
+            origin_item_id: Some("ITM-1".into()),
+            origin_session_key: Some("main".into()),
+            origin_turn_index: Some(4),
+            reason_outside_workspace: "requires backend repo in WS-DST".into(),
+            target_workspace_hint: Some("WS-DST".into()),
+            handoff_depth: 1,
+            source_channel: Some("TURN_HARVEST".into()),
+        };
+        let rt: DraftOriginMetadata =
+            serde_json::from_str(&serde_json::to_string(&origin).unwrap()).unwrap();
+        assert_eq!(rt, origin);
+
+        let harvest = crate::model::TurnHarvestRecord {
+            summary: "ok".into(),
+            handoff_drafts: vec![crate::model::TurnHandoffDraftItem {
+                title: "Fix API".into(),
+                summary: "Update endpoint".into(),
+                reason_outside_workspace: "Owned by WS-DST".into(),
+                target_workspace_hint: Some("WS-DST".into()),
+                action_items: vec!["Add route".into()],
+                priority: Some(TaskPriority::P1),
+                kind: Some(DraftKind::Issue),
+            }],
+            ..Default::default()
+        };
+        let rt_h: crate::model::TurnHarvestRecord =
+            serde_json::from_str(&serde_json::to_string(&harvest).unwrap()).unwrap();
+        assert_eq!(rt_h.handoff_drafts.len(), 1);
+        assert_eq!(rt_h.handoff_drafts[0].title, "Fix API");
     }
 }

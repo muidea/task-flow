@@ -477,6 +477,6 @@ pub fn format_harvest_contract_line(
         "deliverables: {workspace_docs[], data_repo_commit, release_tag}"
     };
     format!(
-        "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {task_id}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, {deliverables}, verification[], open_items[], needs_human_action?: {{kind: PLAN_CONFIRM|INFO_SUPPLEMENT, title, summary, options[], priority?}}{stop_hint} — in-scope technical gaps only, not user approval/plan-choice/deploy/pre-existing out-of-scope notes)."
+        "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {task_id}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, change_kind: FEATURE|BUGFIX|REFACTOR_OPS|RESEARCH_QA, summary, {deliverables}, verification[], open_items[], needs_human_action?: {{kind: PLAN_CONFIRM|INFO_SUPPLEMENT, title, summary, options[], priority?}}, handoff_drafts?: [{{title,summary,reason_outside_workspace,target_workspace_hint?}}]{stop_hint} — in-scope technical gaps only, not user approval; cross-ws leftovers -> handoff_drafts[])."
     )
 }

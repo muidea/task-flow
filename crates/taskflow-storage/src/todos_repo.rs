@@ -1635,6 +1635,7 @@ mod tests {
                 match_candidates: vec![],
                 matched_catalog_rev: None,
                 initial_locked_fields: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -2073,6 +2074,7 @@ mod tests {
                 match_candidates: vec![],
                 matched_catalog_rev: None,
                 initial_locked_fields: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -2094,6 +2096,7 @@ mod tests {
                 match_candidates: vec![],
                 matched_catalog_rev: None,
                 initial_locked_fields: None,
+                origin: None,
             })
             .await
             .unwrap();

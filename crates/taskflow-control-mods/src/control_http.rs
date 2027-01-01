@@ -559,6 +559,10 @@ impl Module for ControlHttpModule {
                     });
                 }
             }));
+            let triage_for_hook = triage_coord.clone();
+            hub.set_draft_triage_enqueue_hook(Arc::new(move |draft_id, workspace_hint| {
+                triage_for_hook.enqueue(draft_id, workspace_hint, false);
+            }));
         }
         let cleanup_dir = draft_attachments_dir.clone();
         let repo_cleanup = repo_handle.clone();
@@ -1082,6 +1086,10 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/workspaces/{ws_id}/todos",
             post(crate::todos_http::create_workspace_todo),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/handoff-drafts",
+            post(crate::draft_http::post_workspace_handoff_draft),
         )
         .route(
             "/api/v1/workspaces/{ws_id}/todos/{todo_id}/resolve",
@@ -20604,6 +20612,7 @@ mod tests {
             delivery_sync_note: None,
             execution: None,
             submit_notice: None,
+            origin: None,
             attachments: vec![],
             created_at: "2026-12-12T00:00:00Z".into(),
             updated_at: "2026-12-12T00:00:00Z".into(),

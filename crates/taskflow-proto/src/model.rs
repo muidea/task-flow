@@ -2038,6 +2038,25 @@ pub struct TurnHarvestDeliverables {
     pub release_tag: Option<String>,
 }
 
+/// Structured cross-workspace leftover handoff draft emitted optionally in `taskflow-harvest`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnHandoffDraftItem {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub reason_outside_workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_workspace_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<TaskPriority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::drafts::DraftKind>,
+}
+
 /// Structured end-of-turn harvest extracted by Agent from `taskflow-harvest` block or `FINAL_SEGMENT`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct TurnHarvestRecord {
@@ -2069,6 +2088,8 @@ pub struct TurnHarvestRecord {
     pub change_kind: Option<TurnChangeKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_human_action: Option<crate::todos::TurnHumanActionNotice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoff_drafts: Vec<TurnHandoffDraftItem>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

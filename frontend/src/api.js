@@ -922,6 +922,13 @@ export class TaskFlowApiClient {
     });
   }
 
+  createWorkspaceHandoffDraft(workspaceId, payload) {
+    return this._request(`/workspaces/${encodeURIComponent(workspaceId)}/handoff-drafts`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
   createDraftMultipart(formData) {
     return this._requestRawForm('/drafts', formData, 'POST');
   }

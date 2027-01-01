@@ -775,6 +775,22 @@ pub fn run_l1_rules_triage(
     workspaces: &[Workspace],
     workspace_hint: Option<&str>,
 ) -> DraftTriageUpdate {
+    let origin_ws_id = draft
+        .origin
+        .as_ref()
+        .map(|o| o.origin_workspace_id.trim())
+        .filter(|s| !s.is_empty());
+    let filtered_ws_buf: Vec<Workspace>;
+    let workspaces: &[Workspace] = if let Some(orig) = origin_ws_id {
+        filtered_ws_buf = workspaces
+            .iter()
+            .filter(|w| w.workspace_id != orig)
+            .cloned()
+            .collect();
+        &filtered_ws_buf
+    } else {
+        workspaces
+    };
     let raw = draft.raw_content.as_str();
     let lower = raw.to_lowercase();
 
@@ -4096,7 +4112,16 @@ pub(crate) async fn execute_draft_triage_with_context(
     repo.set_draft_triage_running(draft_id).await?;
 
     let run = async {
-        let workspaces = repo.list_workspaces(&WorkspaceListQuery::default()).await?;
+        let all_workspaces = repo.list_workspaces(&WorkspaceListQuery::default()).await?;
+        let mut workspaces = all_workspaces.clone();
+        if let Some(orig) = draft
+            .origin
+            .as_ref()
+            .map(|o| o.origin_workspace_id.trim())
+            .filter(|s| !s.is_empty())
+        {
+            workspaces.retain(|w| w.workspace_id != orig);
+        }
         let settings = repo.get_draft_triage_settings().await?;
         let catalog_rev = repo.get_workspace_catalog_rev().await.unwrap_or(1);
 
@@ -4126,7 +4151,7 @@ pub(crate) async fn execute_draft_triage_with_context(
         let mut final_update = match settings.mode {
             DraftTriageMode::RulesOnly | DraftTriageMode::SelfInspection => l1,
             DraftTriageMode::LlmApi => {
-                let extra_secrets = collect_catalog_redaction_secrets(repo, &workspaces).await;
+                let extra_secrets = collect_catalog_redaction_secrets(repo, &all_workspaces).await;
                 let shared_links =
                     collect_workspace_shared_links(repo, &workspaces, &extra_secrets).await;
                 let target_brief = build_target_workspace_brief(
@@ -4190,7 +4215,7 @@ pub(crate) async fn execute_draft_triage_with_context(
                 }
             }
             DraftTriageMode::AcpAgent => {
-                let extra_secrets = collect_catalog_redaction_secrets(repo, &workspaces).await;
+                let extra_secrets = collect_catalog_redaction_secrets(repo, &all_workspaces).await;
                 let shared_links =
                     collect_workspace_shared_links(repo, &workspaces, &extra_secrets).await;
                 let target_brief = build_target_workspace_brief(
@@ -4544,6 +4569,9 @@ pub async fn test_triage_settings(
                 .auto_review_max_followups
                 .unwrap_or(saved.auto_review_max_followups)
                 .clamp(1, 3),
+            auto_handoff_drafts_enabled: c
+                .auto_handoff_drafts_enabled
+                .unwrap_or(saved.auto_handoff_drafts_enabled),
             updated_at: saved.updated_at,
         },
         None => saved,
@@ -5921,6 +5949,7 @@ mod tests {
             delivery_sync_note: None,
             execution: None,
             submit_notice: None,
+            origin: None,
             attachments: vec![],
             created_at: String::new(),
             updated_at: String::new(),
@@ -6296,6 +6325,7 @@ mod tests {
             delivery_sync_note: None,
             execution: None,
             submit_notice: None,
+            origin: None,
             attachments: vec![],
             created_at: "2026-12-08T00:00:00Z".into(),
             updated_at: "2026-12-08T00:00:00Z".into(),
@@ -7125,6 +7155,7 @@ mod tests {
                 severity_counts: None,
                 change_kind: None,
                 needs_human_action: None,
+                handoff_drafts: vec![],
             }),
             last_error: None,
             started_at: None,
@@ -7453,6 +7484,7 @@ mod tests {
             severity_counts: None,
             change_kind: None,
             needs_human_action: None,
+            handoff_drafts: vec![],
         };
         let item = TaskItem {
             item_id: "ITM-FB".into(),
@@ -7588,6 +7620,7 @@ mod tests {
             severity_counts: None,
             change_kind: None,
             needs_human_action: None,
+            handoff_drafts: vec![],
         };
         let item = TaskItem {
             item_id: "ITM-CJK".into(),
@@ -7655,6 +7688,7 @@ mod tests {
             severity_counts: None,
             change_kind: None,
             needs_human_action: None,
+            handoff_drafts: vec![],
         };
 
         // 1. passed=true with optimistic filler in missing_points must drop LLM filler
@@ -7784,6 +7818,7 @@ mod tests {
             severity_counts: None,
             change_kind: None,
             needs_human_action: None,
+            handoff_drafts: vec![],
         };
         let mut item = TaskItem {
             item_id: "ITM-C".into(),
@@ -8389,6 +8424,7 @@ mod tests {
             delivery_sync_note: None,
             execution: None,
             submit_notice: None,
+            origin: None,
             attachments: vec![],
             created_at: "2026-12-22T00:00:00Z".into(),
             updated_at: "2026-12-22T00:00:00Z".into(),
@@ -9630,6 +9666,7 @@ mod tests {
                 options: vec!["A".into()],
                 priority: None,
             }),
+            handoff_drafts: vec![],
         };
         let req_pass = GuardRunEvidence {
             rule_id: "r1".into(),
@@ -9808,6 +9845,7 @@ mod tests {
             acp_preferred_node_id: None,
             auto_review_enabled: false,
             auto_review_max_followups: 1,
+            auto_handoff_drafts_enabled: true,
             updated_at: "2026-12-28T00:00:00Z".into(),
         };
         let empty_env = BTreeMap::new();
@@ -9829,5 +9867,105 @@ mod tests {
             resolve_acp_triage_model_override(&settings, Some(&bundle), &empty_env),
             Some("gpt-4.1".into())
         );
+    }
+
+    #[test]
+    fn v222_l1_triage_excludes_origin_workspace_even_on_exact_keyword_and_hint() {
+        let ws_origin = mk_ws(
+            "WS-ORIGIN",
+            "OriginAlpha",
+            vec!["alpha-core"],
+            vec!["origin"],
+        );
+        let ws_target = mk_ws(
+            "WS-TARGET",
+            "TargetBeta",
+            vec!["beta-schema"],
+            vec!["target"],
+        );
+        let draft = DraftEntry {
+            draft_id: "DRF-V222-EXCL".into(),
+            raw_content: "OriginAlpha alpha-core leftover that needs beta-schema migration".into(),
+            source: DraftSource::WorkspaceHandoff,
+            source_token_id: Some("ws-handoff:WS-ORIGIN".into()),
+            external_ref: Some("ref-excl".into()),
+            status: DraftStatus::Captured,
+            title: Some("Migrate beta-schema".into()),
+            organized_summary: None,
+            action_items: vec![],
+            action_items_done: vec![],
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Issue),
+            tags: vec!["handoff".into()],
+            priority: Some(TaskPriority::P2),
+            user_locked_fields: vec![],
+            triage_status: DraftTriageStatus::Pending,
+            triage_provider: None,
+            triage_error: None,
+            triaged_at: None,
+            matched_workspace_id: None,
+            match_confidence: None,
+            match_reason: None,
+            match_candidates: vec![],
+            suggested_dispatch_mode: None,
+            matched_catalog_rev: 0,
+            match_stale: false,
+            merged_from_ids: vec![],
+            merged_into_draft_id: None,
+            dispatched_mode: None,
+            dispatched_workspace_id: None,
+            dispatched_task_id: None,
+            dispatched_item_id: None,
+            dispatched_session_key: None,
+            dispatched_commit_sha: None,
+            dispatched_data_repo_head_sha: None,
+            dispatched_data_repo_heads: Default::default(),
+            dispatched_at: None,
+            dispatch_history: vec![],
+            completed_at: None,
+            completed_by: None,
+            resolution_summary: None,
+            reopen_count: 0,
+            followup_count: 0,
+            last_review_status: None,
+            last_review_note: None,
+            last_reviewed_at: None,
+            subsession_reclaim_status: None,
+            subsession_reclaimed_at: None,
+            subsession_destroyed_at: None,
+            main_review_item_id: None,
+            main_review_turn_id: None,
+            main_review_summary: None,
+            delivered_commit_sha: None,
+            delivered_commits: Default::default(),
+            delivered_release_tag: None,
+            delivery_md_pending: false,
+            delivery_sync_note: None,
+            execution: None,
+            submit_notice: None,
+            origin: Some(taskflow_proto::DraftOriginMetadata {
+                origin_workspace_id: "WS-ORIGIN".into(),
+                origin_workspace_name: Some("OriginAlpha".into()),
+                reason_outside_workspace: "Schema belongs to TargetBeta".into(),
+                handoff_depth: 1,
+                ..Default::default()
+            }),
+            attachments: vec![],
+            created_at: "2027-01-01T00:00:00Z".into(),
+            updated_at: "2027-01-01T00:00:00Z".into(),
+        };
+
+        let upd = run_l1_rules_triage(&draft, &[ws_origin.clone(), ws_target], Some("WS-ORIGIN"));
+        assert_ne!(upd.matched_workspace_id.as_deref(), Some("WS-ORIGIN"));
+        assert_eq!(upd.matched_workspace_id.as_deref(), Some("WS-TARGET"));
+        assert!(
+            upd.match_candidates
+                .iter()
+                .all(|c| c.workspace_id != "WS-ORIGIN")
+        );
+
+        let only_origin = run_l1_rules_triage(&draft, &[ws_origin], Some("WS-ORIGIN"));
+        assert!(only_origin.matched_workspace_id.is_none());
+        assert!(only_origin.match_candidates.is_empty());
     }
 }

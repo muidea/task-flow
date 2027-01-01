@@ -3900,6 +3900,7 @@ async fn draft_dispatch_handover_triage_settings_and_ingest_tokens() {
             acp_preferred_node_id: None,
             auto_review_enabled: Some(true),
             auto_review_max_followups: Some(2),
+            auto_handoff_drafts_enabled: None,
         })
         .await
         .unwrap();
@@ -20598,6 +20599,7 @@ async fn prepare_and_revert_guard_autofix_restores_all_evidence_and_enforces_sta
         open_items: vec!["fix clippy".into()],
         source_kind: "STRUCTURED_BLOCK".into(),
         needs_human_action: None,
+        handoff_drafts: vec![],
     };
     let guard_ev = GuardRunEvidence {
         rule_id: "rust-clippy".into(),
@@ -29169,6 +29171,7 @@ async fn draft_triage_llm_endpoint_reference_blocks_shared_resource_deletion() {
         acp_preferred_node_id: None,
         auto_review_enabled: None,
         auto_review_max_followups: None,
+        auto_handoff_drafts_enabled: None,
     })
     .await
     .unwrap();
@@ -29215,6 +29218,7 @@ async fn draft_triage_llm_endpoint_reference_blocks_shared_resource_deletion() {
         acp_preferred_node_id: None,
         auto_review_enabled: None,
         auto_review_max_followups: None,
+        auto_handoff_drafts_enabled: None,
     })
     .await
     .unwrap();
@@ -29823,6 +29827,7 @@ async fn v216_acknowledge_task_item_outcome_validation_and_audit_invalidation() 
             p2: 0,
         }),
         needs_human_action: None,
+        handoff_drafts: vec![],
     };
     let partial_harvest = TurnHarvestRecord {
         goal_alignment: Some("PARTIAL".into()),
@@ -29950,6 +29955,7 @@ async fn v216_acknowledge_task_item_outcome_validation_and_audit_invalidation() 
             p2: 0,
         }),
         needs_human_action: None,
+        handoff_drafts: vec![],
     };
     let fail_req_guard = GuardRunEvidence {
         rule_id: "req-fail".into(),

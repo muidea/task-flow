@@ -300,6 +300,16 @@ impl AgentTransport {
         hub.is_connected(node_id).await
     }
 
+    pub(crate) async fn notify_draft_triage_enqueue(
+        &self,
+        draft_id: &str,
+        workspace_hint: Option<&str>,
+    ) {
+        if let Some(hub) = self.acquire_hub_cloned().await {
+            hub.notify_draft_triage_enqueue(draft_id, workspace_hint);
+        }
+    }
+
     pub async fn resolve_control_base_for_node(
         &self,
         configured_advertise_url: Option<&str>,

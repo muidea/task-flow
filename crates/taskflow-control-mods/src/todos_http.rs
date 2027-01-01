@@ -32,7 +32,7 @@ pub(crate) struct ListControlTodosQuery {
     pub limit: Option<usize>,
 }
 
-async fn load_workspace_todo_redaction_secrets(
+pub(crate) async fn load_workspace_todo_redaction_secrets(
     repo: &TaskFlowRepo,
     workspace_id: &str,
 ) -> Vec<String> {
@@ -83,7 +83,7 @@ fn redact_todo_fields_with_secrets(
     (clean_title, clean_summary, clean_options)
 }
 
-fn check_admin_or_scoped_orchestrator_auth(
+pub(crate) fn check_admin_or_scoped_orchestrator_auth(
     s: &HttpState,
     headers: &HeaderMap,
     workspace_id: &str,

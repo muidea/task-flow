@@ -2152,6 +2152,22 @@ impl StateLedgerHandler {
                     req_turn_harvest.as_ref(),
                 ))
                 .await;
+                Box::pin(persist_state_commit_handoff_drafts_if_eligible(
+                    &lease,
+                    &self.transport,
+                    &ws_id,
+                    was_explicitly_destroyed,
+                    is_synthetic_session_close,
+                    req_commit_reason,
+                    item_done,
+                    item_session_idle,
+                    req_item_status,
+                    req_trigger_item_id.as_deref(),
+                    req_context_revision,
+                    req_structured_outcome.as_ref(),
+                    req_turn_harvest.as_ref(),
+                ))
+                .await;
             }
             let _ = self.tasks.spawn(move |_cancel| {
                 Box::pin(async move {
@@ -2217,6 +2233,22 @@ impl StateLedgerHandler {
                     {
                         Box::pin(persist_state_commit_harvest_todo_if_eligible(
                             &todo_lease,
+                            &ws_id,
+                            was_explicitly_destroyed,
+                            is_synthetic_session_close,
+                            req_commit_reason,
+                            item_done,
+                            item_session_idle,
+                            req_item_status,
+                            req_trigger_item_id.as_deref(),
+                            req_context_revision,
+                            req_structured_outcome.as_ref(),
+                            req_turn_harvest.as_ref(),
+                        ))
+                        .await;
+                        Box::pin(persist_state_commit_handoff_drafts_if_eligible(
+                            &todo_lease,
+                            &transport,
                             &ws_id,
                             was_explicitly_destroyed,
                             is_synthetic_session_close,
@@ -4372,6 +4404,143 @@ async fn persist_state_commit_harvest_todo_if_eligible(
             error = %err,
             "failed to persist harvest needs_human_action todo"
         );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_state_commit_handoff_drafts_if_eligible(
+    lease: &TaskFlowRepo,
+    transport: &AgentTransport,
+    ws_id: &str,
+    was_explicitly_destroyed: bool,
+    is_synthetic_session_close: bool,
+    commit_reason: taskflow_proto::CommitReason,
+    item_done: bool,
+    item_session_idle: bool,
+    item_status: Option<TaskItemStatus>,
+    trigger_item_id: Option<&str>,
+    context_revision: i64,
+    structured_outcome: Option<&serde_json::Value>,
+    turn_harvest: Option<&taskflow_proto::TurnHarvestRecord>,
+) {
+    use sha2::{Digest, Sha256};
+
+    if was_explicitly_destroyed || is_synthetic_session_close {
+        return;
+    }
+    let aborted_stop_reason = structured_outcome
+        .and_then(|v| v.get("stop_reason"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("cancelled") || s.eq_ignore_ascii_case("error"));
+    if aborted_stop_reason {
+        return;
+    }
+    if !((commit_reason == taskflow_proto::CommitReason::TaskOutcome && item_done)
+        || (commit_reason == taskflow_proto::CommitReason::IdleSuspend && item_session_idle))
+    {
+        return;
+    }
+    if matches!(
+        item_status,
+        Some(TaskItemStatus::Failed | TaskItemStatus::Skipped)
+    ) {
+        return;
+    }
+    let Some(items) = turn_harvest
+        .map(|h| h.handoff_drafts.as_slice())
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let Some(trigger_item_id) = trigger_item_id else {
+        return;
+    };
+    let Ok(item_rec) = lease.get_task_item(trigger_item_id).await else {
+        return;
+    };
+    let acp_cfg = item_rec.acp_driver_config();
+    let session_key = taskflow_proto::sanitize_session_key(
+        acp_cfg
+            .as_ref()
+            .and_then(|c| c.session_key.as_deref())
+            .unwrap_or("main"),
+    );
+    let skip_handoff = taskflow_proto::is_review_subsession_key(&session_key)
+        || acp_cfg
+            .as_ref()
+            .is_some_and(|c| c.guard_auto_fix.is_some() || c.review_auto_fix.is_some());
+    if skip_handoff {
+        return;
+    }
+    let turn_index = structured_outcome
+        .and_then(|v| v.get("turn_index").or_else(|| v.get("turn_count")))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let turn_key = if let Some(tidx) = turn_index {
+        format!("t{tidx}")
+    } else if let Some(tid) = structured_outcome
+        .and_then(|v| v.get("turn_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        tid.to_string()
+    } else {
+        format!("rev-{context_revision}")
+    };
+
+    for item in items
+        .iter()
+        .take(taskflow_proto::MAX_HANDOFF_DRAFTS_PER_TURN)
+    {
+        let mut hasher = Sha256::new();
+        hasher.update(item.title.trim().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(item.reason_outside_workspace.trim().as_bytes());
+        let digest: String = hasher
+            .finalize()
+            .iter()
+            .take(6)
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let external_ref = format!("handoff:{trigger_item_id}:{turn_key}:{digest}");
+        let params = crate::draft_http::HandoffDraftCreateParams {
+            origin_workspace_id: ws_id.to_string(),
+            source_channel: "TURN_HARVEST",
+            external_ref,
+            title: item.title.clone(),
+            summary: item.summary.clone(),
+            reason_outside_workspace: item.reason_outside_workspace.clone(),
+            target_workspace_hint: item.target_workspace_hint.clone(),
+            action_items: item.action_items.clone(),
+            priority: item.priority,
+            kind: item.kind,
+            tags: vec![],
+            task_id: Some(item_rec.task_id.clone()),
+            item_id: Some(item_rec.item_id.clone()),
+            session_key: Some(session_key.clone()),
+            turn_index,
+            source_open_item: None,
+        };
+        match crate::draft_http::create_workspace_handoff_draft_core(lease, params).await {
+            Ok((draft, created, triage_hint)) => {
+                if created {
+                    transport
+                        .notify_draft_triage_enqueue(&draft.draft_id, triage_hint.as_deref())
+                        .await;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    item_id = %trigger_item_id,
+                    title = %item.title,
+                    error = %err,
+                    "skipped harvest cross-workspace handoff draft"
+                );
+            }
+        }
     }
 }
 

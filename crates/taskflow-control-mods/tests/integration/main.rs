@@ -15,6 +15,7 @@ mod v217_workorch_acp_e2e;
 mod v218_context_refresh_acp_audit_e2e;
 mod v220_self_inspection_e2e;
 mod v221_proposals_e2e;
+mod v222_handoff_drafts_e2e;
 mod v27_governance_e2e;
 mod v28_reverse_tunnel_e2e;
 mod workspace_git_status_e2e;

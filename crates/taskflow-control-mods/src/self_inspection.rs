@@ -5665,6 +5665,7 @@ impl SelfInspectionCoordinator {
             acp_preferred_node_id: None,
             auto_review_enabled: false,
             auto_review_max_followups: 0,
+            auto_handoff_drafts_enabled: false,
             updated_at: String::new(),
         };
         let s2_started = Instant::now();
