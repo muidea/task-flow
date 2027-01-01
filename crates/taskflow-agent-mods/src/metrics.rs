@@ -1134,6 +1134,94 @@ fn collect_windows_disks_sync(workspace_root: &Path) -> ((i64, i64), Vec<DiskPar
     (ws_pair, disks)
 }
 
+const DISK_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn await_disk_probe_with_timeout<T, Fut>(
+    timeout: Duration,
+    label: &'static str,
+    fut: Fut,
+    fallback: T,
+) -> T
+where
+    Fut: std::future::Future<Output = Result<T, tokio::task::JoinError>>,
+{
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(val)) => val,
+        Ok(Err(join_err)) => {
+            tracing::warn!(
+                probe = label,
+                error = %join_err,
+                "disk probe blocking task failed; degrading to fallback"
+            );
+            fallback
+        }
+        Err(_) => {
+            tracing::warn!(
+                probe = label,
+                timeout_ms = timeout.as_millis() as u64,
+                "disk probe timed out; degrading to fallback"
+            );
+            fallback
+        }
+    }
+}
+
+async fn collect_mem_and_disks(workspace_root: &Path) -> (f64, i64, i64, Vec<DiskPartitionInfo>) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = tokio::fs::create_dir_all(workspace_root).await;
+        let ws_root = workspace_root.to_path_buf();
+        let (mem_usage_pct, (disk_total_mb, disk_used_mb), disks) = await_disk_probe_with_timeout(
+            DISK_PROBE_TIMEOUT,
+            "windows_metrics_and_disks",
+            tokio::task::spawn_blocking(move || {
+                let mem_pct = read_windows_memory_stats()
+                    .map(|(pct, _)| pct)
+                    .unwrap_or(0.0);
+                let (ws_pair, disks) = collect_windows_disks_sync(&ws_root);
+                (mem_pct, ws_pair, disks)
+            }),
+            (0.0, (102400, 1024), Vec::new()),
+        )
+        .await;
+        (mem_usage_pct, disk_total_mb, disk_used_mb, disks)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mem_usage_pct = read_mem_usage_pct().await.unwrap_or(0.0);
+        let (ws_pair, disks) = read_disk_info(workspace_root).await;
+        let (disk_total_mb, disk_used_mb) = ws_pair.unwrap_or((102400, 1024));
+        (mem_usage_pct, disk_total_mb, disk_used_mb, disks)
+    }
+}
+
+pub async fn sample_cpu_usage_pct_shared(prev_cpu: &tokio::sync::Mutex<Option<CpuSample>>) -> f64 {
+    let Some(curr) = sample_cpu().await else {
+        return 0.0;
+    };
+    let mut guard = prev_cpu.lock().await;
+    let pct = compute_cpu_usage_pct(*guard, curr);
+    *guard = Some(curr);
+    pct
+}
+
+pub async fn collect_host_metrics_with_shared_cpu(
+    workspace_root: &Path,
+    prev_cpu: &tokio::sync::Mutex<Option<CpuSample>>,
+) -> HostMetrics {
+    let cpu_usage_pct = sample_cpu_usage_pct_shared(prev_cpu).await;
+    let (mem_usage_pct, disk_total_mb, disk_used_mb, disks) =
+        collect_mem_and_disks(workspace_root).await;
+    HostMetrics {
+        cpu_usage_pct,
+        mem_usage_pct,
+        disk_total_mb,
+        disk_used_mb,
+        disks,
+    }
+}
+
 pub async fn collect_host_metrics(
     workspace_root: &Path,
     prev_cpu: &mut Option<CpuSample>,
@@ -1145,44 +1233,14 @@ pub async fn collect_host_metrics(
     } else {
         0.0
     };
-
-    #[cfg(target_os = "windows")]
-    {
-        let _ = tokio::fs::create_dir_all(workspace_root).await;
-        let ws_root = workspace_root.to_path_buf();
-        let (mem_usage_pct, (disk_total_mb, disk_used_mb), disks) =
-            tokio::task::spawn_blocking(move || {
-                let mem_pct = read_windows_memory_stats()
-                    .map(|(pct, _)| pct)
-                    .unwrap_or(0.0);
-                let (ws_pair, disks) = collect_windows_disks_sync(&ws_root);
-                (mem_pct, ws_pair, disks)
-            })
-            .await
-            .unwrap_or((0.0, (102400, 1024), Vec::new()));
-
-        HostMetrics {
-            cpu_usage_pct,
-            mem_usage_pct,
-            disk_total_mb,
-            disk_used_mb,
-            disks,
-        }
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let mem_usage_pct = read_mem_usage_pct().await.unwrap_or(0.0);
-        let (ws_pair, disks) = read_disk_info(workspace_root).await;
-        let (disk_total_mb, disk_used_mb) = ws_pair.unwrap_or((102400, 1024));
-
-        HostMetrics {
-            cpu_usage_pct,
-            mem_usage_pct,
-            disk_total_mb,
-            disk_used_mb,
-            disks,
-        }
+    let (mem_usage_pct, disk_total_mb, disk_used_mb, disks) =
+        collect_mem_and_disks(workspace_root).await;
+    HostMetrics {
+        cpu_usage_pct,
+        mem_usage_pct,
+        disk_total_mb,
+        disk_used_mb,
+        disks,
     }
 }
 
@@ -1225,6 +1283,9 @@ struct LinuxMountEntry {
 
 #[cfg(any(target_os = "linux", test))]
 fn is_virtual_or_remote_fs(fs_type: &str) -> bool {
+    if fs_type == "fuse" || fs_type.starts_with("fuse.") {
+        return true;
+    }
     matches!(
         fs_type,
         "tmpfs"
@@ -1237,7 +1298,6 @@ fn is_virtual_or_remote_fs(fs_type: &str) -> bool {
             | "cgroup2"
             | "udev"
             | "efivarfs"
-            | "fuse.lxcfs"
             | "nsfs"
             | "autofs"
             | "mqueue"
@@ -1248,32 +1308,47 @@ fn is_virtual_or_remote_fs(fs_type: &str) -> bool {
             | "pstore"
             | "bpf"
             | "securityfs"
+            | "selinuxfs"
             | "configfs"
             | "fusectl"
             | "devpts"
             | "iso9660"
+            | "erofs"
+            | "resctrl"
             | "rootfs"
             | "9p"
+            | "drvfs"
+            | "virtiofs"
+            | "vboxsf"
+            | "vmhgfs"
+            | "prl_fs"
+            | "gpfs"
+            | "ocfs2"
+            | "beegfs"
+            | "panfs"
             | "nfs"
+            | "nfs3"
             | "nfs4"
+            | "nfsd"
             | "cifs"
             | "smb3"
             | "smbfs"
             | "sshfs"
-            | "fuse.sshfs"
             | "glusterfs"
             | "ceph"
             | "afs"
             | "ncpfs"
             | "lustre"
             | "davfs"
-            | "fuse.rclone"
-            | "fuse.s3fs"
-            | "fuse.gvfsd-fuse"
-            | "fuse.portal"
             | "binfmt_misc"
             | "rpc_pipefs"
     )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_remote_mount_source(source: &str) -> bool {
+    let s = source.trim();
+    s.starts_with("//") || (!s.starts_with('/') && s.contains(':'))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1382,7 +1457,7 @@ fn select_linux_local_mounts(
 
     let mut by_source: BTreeMap<String, (bool, LinuxMountEntry)> = BTreeMap::new();
     for entry in mounts {
-        if is_virtual_or_remote_fs(&entry.fs_type) {
+        if is_virtual_or_remote_fs(&entry.fs_type) || is_remote_mount_source(&entry.source) {
             continue;
         }
         if entry.mount_point.starts_with("/usr/lib/wsl/")
@@ -1416,44 +1491,50 @@ async fn read_disk_info(workspace_root: &Path) -> (Option<(i64, i64)>, Vec<DiskP
     #[cfg(unix)]
     {
         let ws_root = workspace_root.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            let ws_pair = statvfs_path_mb(&ws_root).map(|(t, u, _)| (t, u));
-            #[cfg(target_os = "linux")]
-            let partitions = {
-                use std::os::unix::fs::MetadataExt;
-                let dev_mm = std::fs::metadata(&ws_root)
-                    .ok()
-                    .map(|m| linux_dev_major_minor(m.dev()));
-                let canonical_ws =
-                    std::fs::canonicalize(&ws_root).unwrap_or_else(|_| ws_root.clone());
-                let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-                let mounts = parse_proc_mountinfo_entries(&mountinfo);
-                let ws_mount = resolve_mount_point_for_path(&canonical_ws, dev_mm, &mounts);
-                let selected = select_linux_local_mounts(&mounts, ws_mount.as_deref());
-                let mut parts = Vec::with_capacity(selected.len());
-                for m in selected {
-                    if let Some((total_mb, used_mb, _)) = statvfs_path_mb(Path::new(&m.mount_point))
-                        && total_mb > 0
-                    {
-                        let is_workspace = ws_mount.as_deref() == Some(m.mount_point.as_str());
-                        parts.push(DiskPartitionInfo {
-                            name: m.mount_point.clone(),
-                            mount_point: m.mount_point,
-                            fs_type: m.fs_type,
-                            total_mb,
-                            used_mb: used_mb.max(0),
-                            is_workspace,
-                        });
+        await_disk_probe_with_timeout(
+            DISK_PROBE_TIMEOUT,
+            "linux_read_disk_info",
+            tokio::task::spawn_blocking(move || {
+                let ws_pair = statvfs_path_mb(&ws_root).map(|(t, u, _)| (t, u));
+                #[cfg(target_os = "linux")]
+                let partitions = {
+                    use std::os::unix::fs::MetadataExt;
+                    let dev_mm = std::fs::metadata(&ws_root)
+                        .ok()
+                        .map(|m| linux_dev_major_minor(m.dev()));
+                    let canonical_ws =
+                        std::fs::canonicalize(&ws_root).unwrap_or_else(|_| ws_root.clone());
+                    let mountinfo =
+                        std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+                    let mounts = parse_proc_mountinfo_entries(&mountinfo);
+                    let ws_mount = resolve_mount_point_for_path(&canonical_ws, dev_mm, &mounts);
+                    let selected = select_linux_local_mounts(&mounts, ws_mount.as_deref());
+                    let mut parts = Vec::with_capacity(selected.len());
+                    for m in selected {
+                        if let Some((total_mb, used_mb, _)) =
+                            statvfs_path_mb(Path::new(&m.mount_point))
+                            && total_mb > 0
+                        {
+                            let is_workspace = ws_mount.as_deref() == Some(m.mount_point.as_str());
+                            parts.push(DiskPartitionInfo {
+                                name: m.mount_point.clone(),
+                                mount_point: m.mount_point,
+                                fs_type: m.fs_type,
+                                total_mb,
+                                used_mb: used_mb.max(0),
+                                is_workspace,
+                            });
+                        }
                     }
-                }
-                parts
-            };
-            #[cfg(not(target_os = "linux"))]
-            let partitions = Vec::new();
-            (ws_pair, partitions)
-        })
+                    parts
+                };
+                #[cfg(not(target_os = "linux"))]
+                let partitions = Vec::new();
+                (ws_pair, partitions)
+            }),
+            (None, Vec::new()),
+        )
         .await
-        .unwrap_or((None, Vec::new()))
     }
     #[cfg(not(unix))]
     {
@@ -1479,74 +1560,81 @@ pub async fn probe_path_disk_mb(path: &Path) -> Option<(i64, i64, String)> {
 
     #[cfg(unix)]
     {
-        tokio::task::spawn_blocking(move || {
-            let (total_mb, _used_mb, available_mb) = statvfs_path_mb(&probe_target)?;
-            #[cfg(target_os = "linux")]
-            let mount_point = {
-                use std::os::unix::fs::MetadataExt;
-                let dev_mm = std::fs::metadata(&probe_target)
-                    .ok()
-                    .map(|m| linux_dev_major_minor(m.dev()));
-                let canonical =
-                    std::fs::canonicalize(&probe_target).unwrap_or_else(|_| probe_target.clone());
-                let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-                let mounts = parse_proc_mountinfo_entries(&mountinfo);
-                resolve_mount_point_for_path(&canonical, dev_mm, &mounts)
-                    .unwrap_or_else(|| canonical.to_string_lossy().to_string())
-            };
-            #[cfg(not(target_os = "linux"))]
-            let mount_point = probe_target.to_string_lossy().to_string();
-            Some((total_mb.max(0), available_mb.max(0), mount_point))
-        })
+        await_disk_probe_with_timeout(
+            DISK_PROBE_TIMEOUT,
+            "unix_probe_path_disk_mb",
+            tokio::task::spawn_blocking(move || {
+                let (total_mb, _used_mb, available_mb) = statvfs_path_mb(&probe_target)?;
+                #[cfg(target_os = "linux")]
+                let mount_point = {
+                    use std::os::unix::fs::MetadataExt;
+                    let dev_mm = std::fs::metadata(&probe_target)
+                        .ok()
+                        .map(|m| linux_dev_major_minor(m.dev()));
+                    let canonical = std::fs::canonicalize(&probe_target)
+                        .unwrap_or_else(|_| probe_target.clone());
+                    let mountinfo =
+                        std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+                    let mounts = parse_proc_mountinfo_entries(&mountinfo);
+                    resolve_mount_point_for_path(&canonical, dev_mm, &mounts)
+                        .unwrap_or_else(|| canonical.to_string_lossy().to_string())
+                };
+                #[cfg(not(target_os = "linux"))]
+                let mount_point = probe_target.to_string_lossy().to_string();
+                Some((total_mb.max(0), available_mb.max(0), mount_point))
+            }),
+            None,
+        )
         .await
-        .ok()
-        .flatten()
     }
 
     #[cfg(target_os = "windows")]
     {
-        tokio::task::spawn_blocking(move || {
-            use std::os::windows::ffi::OsStrExt;
-            use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        await_disk_probe_with_timeout(
+            DISK_PROBE_TIMEOUT,
+            "windows_probe_path_disk_mb",
+            tokio::task::spawn_blocking(move || {
+                use std::os::windows::ffi::OsStrExt;
+                use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
-            let wide: Vec<u16> = probe_target
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let mut free_avail: u64 = 0;
-            let mut total_bytes: u64 = 0;
-            let mut total_free: u64 = 0;
-            let ok = unsafe {
-                GetDiskFreeSpaceExW(
-                    wide.as_ptr(),
-                    &mut free_avail,
-                    &mut total_bytes,
-                    &mut total_free,
-                )
-            };
-            if ok == 0 {
-                return None;
-            }
-            const MIB: u64 = 1024 * 1024;
-            let total_mb = (total_bytes / MIB).min(i64::MAX as u64) as i64;
-            let available_mb = (free_avail / MIB).min(i64::MAX as u64) as i64;
-            let mount_point = normalize_windows_drive_root(&probe_target)
-                .or_else(|| {
-                    std::fs::canonicalize(&probe_target)
-                        .ok()
-                        .and_then(|p| normalize_windows_drive_root(&p))
-                })
-                .map(|d| format!(r"{d}\"))
-                .unwrap_or_else(|| {
-                    let s = probe_target.to_string_lossy();
-                    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
-                });
-            Some((total_mb, available_mb, mount_point))
-        })
+                let wide: Vec<u16> = probe_target
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let mut free_avail: u64 = 0;
+                let mut total_bytes: u64 = 0;
+                let mut total_free: u64 = 0;
+                let ok = unsafe {
+                    GetDiskFreeSpaceExW(
+                        wide.as_ptr(),
+                        &mut free_avail,
+                        &mut total_bytes,
+                        &mut total_free,
+                    )
+                };
+                if ok == 0 {
+                    return None;
+                }
+                const MIB: u64 = 1024 * 1024;
+                let total_mb = (total_bytes / MIB).min(i64::MAX as u64) as i64;
+                let available_mb = (free_avail / MIB).min(i64::MAX as u64) as i64;
+                let mount_point = normalize_windows_drive_root(&probe_target)
+                    .or_else(|| {
+                        std::fs::canonicalize(&probe_target)
+                            .ok()
+                            .and_then(|p| normalize_windows_drive_root(&p))
+                    })
+                    .map(|d| format!(r"{d}\"))
+                    .unwrap_or_else(|| {
+                        let s = probe_target.to_string_lossy();
+                        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+                    });
+                Some((total_mb, available_mb, mount_point))
+            }),
+            None,
+        )
         .await
-        .ok()
-        .flatten()
     }
 
     #[cfg(not(any(unix, target_os = "windows")))]
@@ -1744,6 +1832,31 @@ mod tests {
 91 85 0:45 / /mnt/nfs rw,relatime - nfs4 server:/export rw
 92 85 0:46 / /mnt/smb rw,relatime - cifs //srv/share rw
 93 85 0:47 / /var/lib/docker/overlay2/abc rw - overlay overlay rw
+94 85 0:48 / /mnt/unc rw - ext4 //filesrv/share rw
+95 85 0:49 / /mnt/colons rw - ext4 10.0.0.5:/vol rw
+96 85 0:50 / /mnt/win rw - ext4 C:\\ rw
+97 85 0:51 / /mnt/fuse_plain rw - fuse custom rw
+98 85 0:52 / /mnt/ossfs rw - fuse.ossfs oss://bucket rw
+99 85 0:53 / /mnt/juicefs rw - fuse.juicefs JuiceFS:vol rw
+100 85 0:54 / /mnt/gcs rw - fuse.gcsfuse bucket rw
+101 85 0:55 / /mnt/cephf rw - fuse.ceph-fuse ceph rw
+102 85 0:56 / /mnt/appimg rw - fuse.AppImage App.AppImage rw
+103 85 8:80 / /mnt/ntfs rw - fuseblk /dev/sdb1 rw
+104 85 8:96 / /mnt/bypath rw - ext4 /dev/disk/by-path/pci-0000:00:1f.2-ata-1-part1 rw
+105 85 0:57 / /mnt/drvfs rw - drvfs D:\\ rw
+106 85 0:58 / /mnt/virtiofs rw - virtiofs share rw
+107 85 0:59 / /mnt/vboxsf rw - vboxsf share rw
+108 85 0:60 / /mnt/vmhgfs rw - vmhgfs .host:/ rw
+109 85 0:61 / /mnt/prlfs rw - prl_fs Home rw
+110 85 0:62 / /mnt/gpfs rw - gpfs /dev/gpfs0 rw
+111 85 0:63 / /mnt/ocfs2 rw - ocfs2 /dev/ocfs0 rw
+112 85 0:64 / /mnt/beegfs rw - beegfs beegfs_nodev rw
+113 85 0:65 / /mnt/panfs rw - panfs panfs://cluster rw
+114 85 0:66 / /mnt/nfs3 rw - nfs3 /dev/null rw
+115 85 0:67 / /proc/fs/nfsd rw - nfsd nfsd rw
+116 85 0:68 / /sys/fs/selinux rw - selinuxfs selinuxfs rw
+117 85 0:69 / /mnt/erofs rw - erofs /dev/loop0 rw
+118 85 0:70 / /sys/fs/resctrl rw - resctrl resctrl rw
 ";
         let mounts = parse_proc_mountinfo_entries(sample);
         assert_eq!(
@@ -1757,14 +1870,64 @@ mod tests {
         );
 
         let selected = select_linux_local_mounts(&mounts, Some("/mnt/wslg/distro"));
-        assert_eq!(selected.len(), 2);
-        assert_eq!(selected[0].mount_point, "/data store");
-        assert_eq!(selected[1].mount_point, "/mnt/wslg/distro");
+        let selected_mps: Vec<&str> = selected.iter().map(|m| m.mount_point.as_str()).collect();
+        assert_eq!(
+            selected_mps,
+            vec![
+                "/data store",
+                "/mnt/bypath",
+                "/mnt/ntfs",
+                "/mnt/wslg/distro"
+            ]
+        );
 
         let selected_root = select_linux_local_mounts(&mounts, Some("/"));
-        assert_eq!(selected_root.len(), 2);
-        assert_eq!(selected_root[0].mount_point, "/");
-        assert_eq!(selected_root[1].mount_point, "/data store");
+        let selected_root_mps: Vec<&str> = selected_root
+            .iter()
+            .map(|m| m.mount_point.as_str())
+            .collect();
+        assert_eq!(
+            selected_root_mps,
+            vec!["/", "/data store", "/mnt/bypath", "/mnt/ntfs"]
+        );
+    }
+
+    #[tokio::test]
+    async fn await_disk_probe_with_timeout_degrades_on_timeout_and_join_error() {
+        let timed_out = await_disk_probe_with_timeout(
+            Duration::from_millis(30),
+            "test_timeout",
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                42u32
+            }),
+            7u32,
+        )
+        .await;
+        assert_eq!(timed_out, 7u32);
+
+        let joined_err = await_disk_probe_with_timeout(
+            Duration::from_millis(500),
+            "test_join_err",
+            tokio::spawn(async {
+                panic!("boom");
+                #[allow(unreachable_code)]
+                0u32
+            }),
+            9u32,
+        )
+        .await;
+        assert_eq!(joined_err, 9u32);
+    }
+
+    #[tokio::test]
+    async fn collect_host_metrics_with_shared_cpu_updates_sample_without_holding_lock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let prev_cpu = tokio::sync::Mutex::new(None);
+        let _m1 = collect_host_metrics_with_shared_cpu(tmp.path(), &prev_cpu).await;
+        assert!(prev_cpu.try_lock().is_ok());
+        #[cfg(target_os = "linux")]
+        assert!(prev_cpu.lock().await.is_some());
     }
 
     #[tokio::test]

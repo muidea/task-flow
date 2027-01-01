@@ -1,7 +1,7 @@
 use crate::{
     git_workspace::GitWorkspaceService,
     messages::{AGENT_PROFILES_SNAPSHOT_LANE, HeartbeatTriggerMsg, WorkspaceFencedEvent},
-    metrics::{CpuSample, HostInfoCollector, collect_host_metrics},
+    metrics::{CpuSample, HostInfoCollector, collect_host_metrics_with_shared_cpu},
 };
 use modorch::{prelude::*, *};
 use serde::Deserialize;
@@ -446,10 +446,7 @@ async fn register_self(
         .and_then(|h| h.acquire().ok())
         .map(|l| l.workspace_root().to_path_buf())
         .unwrap_or_else(|| PathBuf::from(&cfg.workspace_root));
-    let metrics = {
-        let mut guard = prev_cpu.lock().await;
-        collect_host_metrics(&root, &mut guard).await
-    };
+    let metrics = collect_host_metrics_with_shared_cpu(&root, prev_cpu).await;
     let mut host_info = {
         let mut guard = host_info_collector.lock().await;
         guard.collect().await
@@ -556,10 +553,7 @@ async fn send_heartbeat_once(
         .map(|l| l.workspace_root().to_path_buf())
         .unwrap_or_else(|| PathBuf::from(&cfg.workspace_root));
 
-    let metrics = {
-        let mut guard = prev_cpu.lock().await;
-        collect_host_metrics(&root, &mut guard).await
-    };
+    let metrics = collect_host_metrics_with_shared_cpu(&root, prev_cpu).await;
     let mut host_info = {
         let mut guard = host_info_collector.lock().await;
         guard.collect().await

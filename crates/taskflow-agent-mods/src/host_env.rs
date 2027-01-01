@@ -749,7 +749,9 @@ pub fn merge_windows_registry_env_with_profiles(
 
     for profile in sorted_profiles {
         let mut p_lookup = machine_non_path.clone();
-        let trimmed_root = profile.profile_path.trim().trim_end_matches(['\\', '/']);
+        let expanded_profile_path =
+            expand_windows_profile_path(&profile.profile_path, &machine_non_path);
+        let trimmed_root = expanded_profile_path.trim().trim_end_matches(['\\', '/']);
         if !trimmed_root.is_empty() {
             let local_app = format!(r"{trimmed_root}\AppData\Local");
             let roaming_app = format!(r"{trimmed_root}\AppData\Roaming");
@@ -2854,6 +2856,35 @@ fn is_windows_system_account() -> bool {
         || trimmed.ends_with('$')
 }
 
+fn expand_windows_profile_path(raw: &str, lookup: &BTreeMap<String, String>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let once = expand_windows_percent_vars(trimmed, lookup);
+    let twice = expand_windows_percent_vars(&once, lookup);
+    twice.trim().to_string()
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_profile_roots(
+    user_profiles: &[WindowsUserProfileEnv],
+    machine_vars: &BTreeMap<String, String>,
+) -> Vec<PathBuf> {
+    let mut machine_non_path = BTreeMap::new();
+    for (k, v) in machine_vars {
+        if !k.eq_ignore_ascii_case("Path") {
+            insert_case_insensitive_env(&mut machine_non_path, k.clone(), v.clone());
+        }
+    }
+    user_profiles
+        .iter()
+        .map(|p| expand_windows_profile_path(&p.profile_path, &machine_non_path))
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
 #[cfg(windows)]
 async fn detect_windows_host_working_env() -> HostEnvSnapshot {
     let fallback_path = std::env::var("PATH").ok();
@@ -2877,11 +2908,7 @@ async fn detect_windows_host_working_env() -> HostEnvSnapshot {
         }
     };
 
-    let profile_roots: Vec<PathBuf> = user_profiles
-        .iter()
-        .filter(|p| !p.profile_path.trim().is_empty())
-        .map(|p| PathBuf::from(p.profile_path.trim()))
-        .collect();
+    let profile_roots = resolve_windows_profile_roots(&user_profiles, &machine_vars);
     let (final_path, inherited_vars) = merge_windows_registry_env_with_profiles(
         &machine_vars,
         &user_vars,
@@ -2951,13 +2978,17 @@ async fn probe_windows_registry_native(
                 }
                 let subkey =
                     format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}");
-                let Some(prof_path) = win_reg::open_read(HKEY_LOCAL_MACHINE, &subkey)
+                let Some(raw_prof_path) = win_reg::open_read(HKEY_LOCAL_MACHINE, &subkey)
                     .and_then(|k| win_reg::query_string(k.raw(), "ProfileImagePath"))
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                 else {
                     continue;
                 };
+                let prof_path = expand_windows_profile_path(&raw_prof_path, &machine);
+                if prof_path.is_empty() {
+                    continue;
+                }
                 let env_subkey = format!(r"{sid}\Environment");
                 let env = win_reg::open_read(HKEY_USERS, &env_subkey)
                     .map(|k| win_reg::enum_string_values(k.raw()))
@@ -3706,6 +3737,71 @@ eval "$cmd"
         assert!(!is_interactive_windows_profile_sid("S-1-5-18"));
         assert!(!is_interactive_windows_profile_sid("S-1-5-19"));
         assert!(!is_interactive_windows_profile_sid("S-1-5-20"));
+    }
+
+    #[test]
+    fn windows_profile_image_path_expands_percent_vars_and_merges_profile_env() {
+        let mut machine = BTreeMap::new();
+        machine.insert("SystemDrive".to_string(), "C:".to_string());
+        machine.insert(
+            "PROFILES_DIR".to_string(),
+            r"%SystemDrive%\Users".to_string(),
+        );
+        machine.insert("Path".to_string(), r"C:\Windows\System32".to_string());
+
+        assert_eq!(
+            expand_windows_profile_path(r"%SystemDrive%\Users\dev", &machine),
+            r"C:\Users\dev"
+        );
+        assert_eq!(
+            expand_windows_profile_path(r"%systemdrive%\Users\dev", &machine),
+            r"C:\Users\dev"
+        );
+        assert_eq!(
+            expand_windows_profile_path(r"%PROFILES_DIR%\dev", &machine),
+            r"C:\Users\dev"
+        );
+
+        let mut prof_env = BTreeMap::new();
+        prof_env.insert(
+            "Path".to_string(),
+            r"%LOCALAPPDATA%\Programs\workorch".to_string(),
+        );
+        prof_env.insert(
+            "CARGO_HOME".to_string(),
+            r"%USERPROFILE%\.cargo".to_string(),
+        );
+        let profiles = vec![WindowsUserProfileEnv {
+            sid: "S-1-5-21-1001".to_string(),
+            profile_path: r"%SystemDrive%\Users\dev".to_string(),
+            env: prof_env,
+        }];
+
+        let roots = resolve_windows_profile_roots(&profiles, &machine);
+        assert_eq!(roots, vec![PathBuf::from(r"C:\Users\dev")]);
+
+        let (merged_path, safe_vars) =
+            merge_windows_registry_env_with_profiles(&machine, &BTreeMap::new(), &profiles, None);
+        // On Unix, std::env::split_paths splits on ':', separating Windows drive letters like "C:".
+        // Verify exact drive-letter path on Windows and drive-agnostic path segment on Unix.
+        #[cfg(windows)]
+        assert!(
+            merged_path.contains(r"C:\Users\dev\AppData\Local\Programs\workorch"),
+            "merged PATH must contain expanded profile dir, got: {merged_path}"
+        );
+        #[cfg(not(windows))]
+        assert!(
+            merged_path.contains(r"\Users\dev\AppData\Local\Programs\workorch"),
+            "merged PATH must contain expanded profile dir, got: {merged_path}"
+        );
+        assert!(
+            !merged_path.contains("%SystemDrive%") && !merged_path.contains("%LOCALAPPDATA%"),
+            "merged PATH must not retain unexpanded percent vars, got: {merged_path}"
+        );
+        assert_eq!(
+            safe_vars.get("CARGO_HOME").map(String::as_str),
+            Some(r"C:\Users\dev\.cargo")
+        );
     }
 
     #[test]
