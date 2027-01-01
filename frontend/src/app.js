@@ -4909,16 +4909,18 @@ function syncHash() {
 
 function safeDecodeHashSegment(seg) {
   try {
-    return decodeURIComponent(String(seg || ''));
+    return decodeURIComponent(String(seg ?? ''));
   } catch (_) {
-    return '';
+    return null;
   }
 }
 
 function normalizeWorkspaceRouteId(rawId) {
-  const id = String(rawId || '').trim();
-  if (!id) return '';
-  if (/[\/\\]|\.\.|[\x00-\x1f\x7f]/.test(id)) return '';
+  if (rawId === null || rawId === undefined) return '';
+  const id = String(rawId).trim();
+  if (!id || id.length > 128) return '';
+  if (id === '.' || id === '..' || id.includes('..')) return '';
+  if (/[\/\\:]|[\x00-\x1f\x7f]/.test(id)) return '';
   return id;
 }
 
@@ -4952,8 +4954,9 @@ async function applyHashRoute() {
   const [pathPart, queryPart] = raw.split('?');
   const rawSegs = pathPart.split('/').filter(Boolean);
   const segs = rawSegs.map(safeDecodeHashSegment);
-  if (!segs.length) return;
+  if (!rawSegs.length || segs[0] === null) return;
 
+  const routeSeq = (state._hashRouteSeq = (state._hashRouteSeq || 0) + 1);
   let shouldSyncCanonicalHash = false;
   state._applyingRoute = true;
   try {
@@ -5006,7 +5009,29 @@ async function applyHashRoute() {
           shouldSyncCanonicalHash = true;
           return;
         }
-        if (segs[2] === 'files') {
+        if (rawSegs.length === 2) {
+          const res = await openLiveConsole(targetWsId, {
+            updateHash: false,
+            _syncHashAfterConfirm: true,
+            ...parseConsoleRouteOptsFromQuery(queryPart),
+          });
+          if (res === 'ok' || res === 'fallback') {
+            shouldSyncCanonicalHash = true;
+          }
+          return;
+        }
+        if (rawSegs.length === 3 && segs[2] === 'console') {
+          const res = await openLiveConsole(targetWsId, {
+            updateHash: false,
+            _syncHashAfterConfirm: true,
+            ...parseConsoleRouteOptsFromQuery(queryPart),
+          });
+          if (res === 'fallback') {
+            shouldSyncCanonicalHash = true;
+          }
+          return;
+        }
+        if (rawSegs.length === 3 && segs[2] === 'files') {
           const params = queryPart ? new URLSearchParams(queryPart) : null;
           const rawScope = params?.get('scope') || undefined;
           const rawRepo = params?.get('repo') || params?.get('repo_id') || undefined;
@@ -5016,16 +5041,6 @@ async function applyHashRoute() {
             ...(rawScope === 'data' && rawRepo ? { repoId: rawRepo } : {}),
             path: params?.get('path') || undefined,
           });
-          return;
-        }
-        if (!segs[2] || segs[2] === 'console') {
-          const ok = await openLiveConsole(targetWsId, {
-            updateHash: false,
-            ...parseConsoleRouteOptsFromQuery(queryPart),
-          });
-          if (!segs[2] || ok === false) {
-            shouldSyncCanonicalHash = true;
-          }
           return;
         }
         toast('未识别的工作区子路径，已返回工作区列表', true);
@@ -5054,9 +5069,11 @@ async function applyHashRoute() {
       renderWorkspaces();
     }
   } finally {
-    state._applyingRoute = false;
-    if (shouldSyncCanonicalHash) {
-      syncHash();
+    if (state._hashRouteSeq === routeSeq) {
+      state._applyingRoute = false;
+      if (shouldSyncCanonicalHash) {
+        syncHash();
+      }
     }
   }
 }
@@ -21501,10 +21518,12 @@ async function openLiveConsole(wsId, opts = {}) {
   const cleanWsId = normalizeWorkspaceRouteId(wsId);
   if (!cleanWsId) {
     toast('未指定有效工作区，已返回工作区列表', true);
-    closeLiveConsole();
+    if (state.liveConsole?.open || state.activeTab === 'workspace-console') {
+      closeLiveConsole({ switchToWorkspaces: false });
+    }
     switchTab('workspaces', { updateHash: opts.updateHash !== false });
-    renderWorkspaces();
-    return false;
+    if (state.activeTab === 'workspaces') renderWorkspaces();
+    return 'fallback';
   }
   wsId = cleanWsId;
   if (
@@ -21512,11 +21531,20 @@ async function openLiveConsole(wsId, opts = {}) {
     state.activeTab === 'workspace-files' &&
     typeof feConfirmDiscardIfDirty === 'function'
   ) {
+    let syncCalled = false;
     let nestedPromise = null;
     feConfirmDiscardIfDirty(() => {
-      nestedPromise = openLiveConsole(wsId, { ...opts, _confirmedDiscard: true });
+      syncCalled = true;
+      nestedPromise = openLiveConsole(wsId, {
+        ...opts,
+        _confirmedDiscard: true,
+        updateHash: opts._syncHashAfterConfirm ? true : opts.updateHash,
+      });
     });
-    return nestedPromise;
+    if (syncCalled && nestedPromise) {
+      return nestedPromise;
+    }
+    return 'pending_discard';
   }
   if (state.liveConsole?._jumpBottomFallbackTimer) {
     clearTimeout(state.liveConsole._jumpBottomFallbackTimer);
@@ -21703,33 +21731,33 @@ async function openLiveConsole(wsId, opts = {}) {
       api.getWorkspaceSessionHistory(wsId, prefetchSessionKey),
       ...(needsNodes ? [api.getNodes()] : []),
     ]);
-    if (state.liveConsole !== lc || lc.wsId !== wsId || !lc.open) return false;
+    if (state.liveConsole !== lc || lc.wsId !== wsId || !lc.open) return 'stale';
 
     if (detailRes.status === 'rejected') {
       const errStatus = Number(detailRes.reason?.status || 0);
       const errCode = String(detailRes.reason?.body?.code || '').trim().toUpperCase();
       const errMsg = String(detailRes.reason?.message || '');
       if (errStatus === 403) {
-        closeLiveConsole();
+        closeLiveConsole({ switchToWorkspaces: false });
         toast(errMsg || `无权限访问工作区 ${wsId}`, true);
         switchTab('workspaces', { updateHash: opts.updateHash !== false });
-        renderWorkspaces();
-        return false;
+        if (state.activeTab === 'workspaces') renderWorkspaces();
+        return 'fallback';
       }
       if (errStatus === 401) {
-        closeLiveConsole();
-        return false;
+        closeLiveConsole({ switchToWorkspaces: true, updateHash: false });
+        return 'auth_required';
       }
       if (
         errStatus === 404 ||
         errCode === 'ERR_NOT_FOUND' ||
         (errStatus === 400 && /invalid|not found|workspace/i.test(errMsg))
       ) {
-        closeLiveConsole();
+        closeLiveConsole({ switchToWorkspaces: false });
         toast(`工作区 ${wsId} 不存在或已删除，已返回工作区列表`, true);
         switchTab('workspaces', { updateHash: opts.updateHash !== false });
-        renderWorkspaces();
-        return false;
+        if (state.activeTab === 'workspaces') renderWorkspaces();
+        return 'fallback';
       }
     }
 
@@ -21856,7 +21884,7 @@ async function openLiveConsole(wsId, opts = {}) {
     } else {
       hist = await loadSessionHistoryIntoConsole(wsId, lc.sessionKey);
     }
-    if (state.liveConsole !== lc || lc.wsId !== wsId || !lc.open) return;
+    if (state.liveConsole !== lc || lc.wsId !== wsId || !lc.open) return 'stale';
 
     reconcileActiveAcpRuntimeState();
 
@@ -21904,7 +21932,7 @@ async function openLiveConsole(wsId, opts = {}) {
     if (lc.interactive && !lc.sse && !lc._sseConnecting) {
       await connectConsoleSse();
     }
-    return true;
+    return 'ok';
   } finally {
     if (state.liveConsole === lc) {
       lc._opening = false;
@@ -21912,7 +21940,11 @@ async function openLiveConsole(wsId, opts = {}) {
   }
 }
 
-function closeLiveConsole() {
+function closeLiveConsole(opts = {}) {
+  const isPlainOpts =
+    opts && typeof opts === 'object' && typeof opts.preventDefault !== 'function';
+  const shouldSwitchToWorkspaces = isPlainOpts ? opts.switchToWorkspaces !== false : true;
+  const shouldUpdateHash = isPlainOpts ? opts.updateHash !== false : true;
   cancelPendingAcpSubmit({ restore: false, silent: true });
   clearConsolePostTurnTransition(state.liveConsole);
   clearConsolePendingAttachments();
@@ -21960,7 +21992,9 @@ function closeLiveConsole() {
   state.liveConsole.detail = null;
   state.liveConsole.wsId = null;
   renderConsoleReviewBarrierBar();
-  switchTab('workspaces');
+  if (shouldSwitchToWorkspaces) {
+    switchTab('workspaces', { updateHash: shouldUpdateHash });
+  }
 }
 
 async function sendConsoleCommand(payload) {

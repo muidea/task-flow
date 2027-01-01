@@ -64,7 +64,7 @@ function makeEl(id, extra = {}) {
   };
 }
 
-function createRouteHarness({ initialHash = '', detailImpl = null } = {}) {
+function createRouteHarness({ initialHash = '', detailImpl = null, discardConfirmImpl = null } = {}) {
   const calls = [];
   const toasts = [];
   const els = new Map();
@@ -99,7 +99,12 @@ function createRouteHarness({ initialHash = '', detailImpl = null } = {}) {
   const openConsoleSrc = extractRange(
     appSrc,
     'async function openLiveConsole(wsId, opts = {}) {',
-    'function closeLiveConsole() {'
+    'function closeLiveConsole('
+  );
+  const closeConsoleSrc = extractRange(
+    appSrc,
+    'function closeLiveConsole(',
+    'async function sendConsoleCommand('
   );
 
   const state = {
@@ -210,7 +215,7 @@ function createRouteHarness({ initialHash = '', detailImpl = null } = {}) {
     renderWorkspaces: () => calls.push(['renderWorkspaces']),
     openWorkspaceFilesView: async (wsId, opts) => calls.push(['openWorkspaceFilesView', wsId, opts]),
     feEffectiveRepoId: () => '',
-    feConfirmDiscardIfDirty: fn => fn(),
+    feConfirmDiscardIfDirty: discardConfirmImpl ? discardConfirmImpl : fn => fn(),
     closeAllWorkspaceSwitchers() {},
     setWorkspaceConsoleGitPopoverOpen() {},
     teardownWorkspaceFilesView() {},
@@ -221,12 +226,8 @@ function createRouteHarness({ initialHash = '', detailImpl = null } = {}) {
     closeContextDrawer() {},
     closeHostDrawer() {},
     disconnectConsoleSse() {},
+    stopAcpStatusTicker() {},
     clearConsolePostTurnTransition() {},
-    closeLiveConsole: () => {
-      calls.push(['closeLiveConsole']);
-      state.liveConsole.open = false;
-      state.liveConsole.wsId = null;
-    },
     getDefaultClusterAcpProfileId: () => 'agy',
     getMergedQueuedPromptsForWs: () => [],
     computeWorkspaceSyncStateSig: () => '',
@@ -262,8 +263,8 @@ function createRouteHarness({ initialHash = '', detailImpl = null } = {}) {
     connectConsoleSse: async () => {},
   };
 
-  vm.runInNewContext(`${syncHashSrc}\n${openConsoleSrc}`, sandbox);
-  return { sandbox, state, win, els, calls, toasts };
+  vm.runInNewContext(`${syncHashSrc}\n${openConsoleSrc}\n${closeConsoleSrc}`, sandbox);
+  return { sandbox, state, feState, win, els, calls, toasts };
 }
 
 test('default workspace links in list/search/kanban, overview, topology, migrations, refs, SI, and import route to console while preserving explicit actions', () => {
@@ -371,8 +372,19 @@ test('applyHashRoute defaults #/workspaces/{wsId} to console, preserves explicit
     assert.equal(h.els.get('filter-status').value, 'ACTIVE');
   }
 
-  // 6. Malformed / blank / unknown sub-route fall back cleanly to #/workspaces with warning toast
-  for (const badHash of ['#/workspaces/%20%20', '#/workspaces/%E0%A4%A', '#/workspaces/WS-1/unknown']) {
+  // 6. Malformed / blank / dot / colon / oversize / extra-segment sub-routes fall back cleanly to #/workspaces
+  for (const badHash of [
+    '#/workspaces/%20%20',
+    '#/workspaces/%E0%A4%A',
+    '#/workspaces/.',
+    '#/workspaces/..',
+    '#/workspaces/bad:id',
+    `#/workspaces/${'x'.repeat(129)}`,
+    '#/workspaces/WS-1/%E0%A4%A',
+    '#/workspaces/WS-1/console/extra',
+    '#/workspaces/WS-1/files/extra',
+    '#/workspaces/WS-1/unknown',
+  ]) {
     const h = createRouteHarness({ initialHash: badHash });
     await h.sandbox.applyHashRoute();
     assert.equal(h.state.activeTab, 'workspaces', badHash);
@@ -381,19 +393,20 @@ test('applyHashRoute defaults #/workspaces/{wsId} to console, preserves explicit
   }
 });
 
-test('openLiveConsole handles invalid ids, 404, 403, 401, and transient 500 without violating auth semantics', async () => {
-  // Invalid / traversal / blank IDs make zero API calls and fall back to workspaces list.
-  for (const badId of ['', '   ', '../bad', 'a/b']) {
-    const h = createRouteHarness();
-    const ok = await h.sandbox.openLiveConsole(badId);
-    assert.equal(ok, false);
+test('openLiveConsole handles invalid ids, 404, 403, 401, and transient 500 with real closeLiveConsole and preserves deep-link/auth semantics', async () => {
+  // Invalid / traversal / blank IDs make zero API calls, respect updateHash:false, and fall back to workspaces once.
+  for (const badId of ['', '   ', '.', '../bad', 'a/b', 'bad:id', 'x'.repeat(129)]) {
+    const h = createRouteHarness({ initialHash: '#/workspaces/orig' });
+    const res = await h.sandbox.openLiveConsole(badId, { updateHash: false });
+    assert.equal(res, 'fallback');
     assert.equal(h.state.activeTab, 'workspaces');
-    assert.equal(h.win.location.hash, '#/workspaces');
+    assert.equal(h.win.location.hash, '#/workspaces/orig');
+    assert.equal(h.calls.filter(c => c[0] === 'switchTab' && c[1] === 'workspaces').length, 1);
     assert.equal(h.calls.filter(c => c[0] === 'api:detail').length, 0);
     assert.ok(h.toasts.some(t => t.isErr));
   }
 
-  // 404 ERR_NOT_FOUND -> closes console, falls back to #/workspaces with missing-workspace toast.
+  // 404 ERR_NOT_FOUND via applyHashRoute -> closes console, falls back to #/workspaces with missing-workspace toast.
   {
     const h = createRouteHarness({
       initialHash: '#/workspaces/WS-MISSING',
@@ -408,39 +421,57 @@ test('openLiveConsole handles invalid ids, 404, 403, 401, and transient 500 with
     assert.equal(h.state.liveConsole.open, false);
     assert.equal(h.state.activeTab, 'workspaces');
     assert.equal(h.win.location.hash, '#/workspaces');
+    assert.equal(h.calls.filter(c => c[0] === 'switchTab' && c[1] === 'workspaces').length, 1);
     assert.ok(h.toasts.some(t => t.isErr && t.msg.includes('不存在或已删除')));
   }
 
-  // 403 Forbidden -> preserves permission error message (does not say "not found").
+  // 403 Forbidden with updateHash:false -> single switchTab, preserves original hash & permission error.
   {
     const h = createRouteHarness({
+      initialHash: '#/workspaces/WS-FORBIDDEN/console',
       detailImpl: async () => {
         const err = new Error('forbidden workspace access');
         err.status = 403;
         throw err;
       },
     });
-    const ok = await h.sandbox.openLiveConsole('WS-FORBIDDEN');
-    assert.equal(ok, false);
+    const res = await h.sandbox.openLiveConsole('WS-FORBIDDEN', { updateHash: false });
+    assert.equal(res, 'fallback');
     assert.equal(h.state.liveConsole.open, false);
     assert.equal(h.state.activeTab, 'workspaces');
+    assert.equal(h.win.location.hash, '#/workspaces/WS-FORBIDDEN/console');
+    assert.equal(h.calls.filter(c => c[0] === 'switchTab' && c[1] === 'workspaces').length, 1);
     assert.ok(h.toasts.some(t => t.isErr && t.msg.includes('forbidden')));
     assert.ok(!h.toasts.some(t => t.msg.includes('不存在或已删除')));
   }
 
-  // 401 Unauthorized -> closes console without overriding auth flow or claiming "not found".
-  {
+  // [F-01] 401 Unauthorized via applyHashRoute -> closes console to workspaces tab WITHOUT overwriting deep-link hash.
+  for (const deepHash of ['#/workspaces/WS-UNAUTH', '#/workspaces/WS-UNAUTH/console']) {
     const h = createRouteHarness({
+      initialHash: deepHash,
       detailImpl: async () => {
         const err = new Error('unauthorized');
         err.status = 401;
         throw err;
       },
     });
-    const ok = await h.sandbox.openLiveConsole('WS-UNAUTH');
-    assert.equal(ok, false);
+    await h.sandbox.applyHashRoute();
     assert.equal(h.state.liveConsole.open, false);
+    assert.equal(h.state.activeTab, 'workspaces');
+    assert.equal(h.win.location.hash, deepHash);
     assert.ok(!h.toasts.some(t => t.msg.includes('不存在或已删除')));
+  }
+
+  // [F-01] DOM click event passed to closeLiveConsole (wc-back-btn) still switches to workspaces and updates hash.
+  {
+    const h = createRouteHarness({ initialHash: '#/workspaces/WS-1/console' });
+    h.state.liveConsole.open = true;
+    h.state.liveConsole.wsId = 'WS-1';
+    h.state.activeTab = 'workspace-console';
+    h.sandbox.closeLiveConsole({ preventDefault() {} });
+    assert.equal(h.state.liveConsole.open, false);
+    assert.equal(h.state.activeTab, 'workspaces');
+    assert.equal(h.win.location.hash, '#/workspaces');
   }
 
   // 500 transient error -> stays on workspace-console (degraded behavior preserved).
@@ -452,11 +483,93 @@ test('openLiveConsole handles invalid ids, 404, 403, 401, and transient 500 with
         throw err;
       },
     });
-    const ok = await h.sandbox.openLiveConsole('WS-500');
-    assert.equal(ok, true);
+    const res = await h.sandbox.openLiveConsole('WS-500');
+    assert.equal(res, 'ok');
     assert.equal(h.state.activeTab, 'workspace-console');
     assert.equal(h.state.liveConsole.open, true);
     assert.ok(!h.toasts.some(t => t.msg.includes('不存在或已删除')));
+  }
+});
+
+test('[F-02] applyHashRoute guards concurrent hashchange races and async workspace-files dirty discard confirm', async () => {
+  // 1. Concurrent route race: slow first request must not clear _applyingRoute or overwrite newer route hash.
+  {
+    let resolveSlow;
+    const h = createRouteHarness({
+      initialHash: '#/workspaces/WS-SLOW',
+      detailImpl: wsId => {
+        if (wsId === 'WS-SLOW') {
+          return new Promise(resolve => {
+            resolveSlow = resolve;
+          });
+        }
+        return Promise.resolve({
+          workspace: {
+            workspace_id: wsId,
+            name: 'Fast',
+            status: 'ACTIVE',
+            current_epoch: 1,
+            context_revision: 1,
+            version: 1,
+          },
+          items: [],
+          queued_turns: [],
+        });
+      },
+    });
+    const p1 = h.sandbox.applyHashRoute();
+    assert.equal(h.state._applyingRoute, true);
+
+    h.win.location.hash = '#/workspaces/WS-FAST';
+    const p2 = h.sandbox.applyHashRoute();
+    await p2;
+    assert.equal(h.state.activeTab, 'workspace-console');
+    assert.equal(h.state.liveConsole.wsId, 'WS-FAST');
+    assert.equal(h.win.location.hash, '#/workspaces/WS-FAST/console');
+    assert.equal(h.state._applyingRoute, false);
+
+    resolveSlow({
+      workspace: {
+        workspace_id: 'WS-SLOW',
+        name: 'Slow',
+        status: 'ACTIVE',
+        current_epoch: 1,
+        context_revision: 1,
+        version: 1,
+      },
+      items: [],
+      queued_turns: [],
+    });
+    await p1;
+    assert.equal(h.state.liveConsole.wsId, 'WS-FAST');
+    assert.equal(h.win.location.hash, '#/workspaces/WS-FAST/console');
+    assert.equal(h.state._applyingRoute, false);
+  }
+
+  // 2. Dirty workspace-files async confirm: keep current tab/hash until confirmed, then navigate and sync hash.
+  {
+    let pendingProceed = null;
+    const h = createRouteHarness({
+      initialHash: '#/workspaces/WS-2',
+      discardConfirmImpl: onProceed => {
+        pendingProceed = onProceed;
+      },
+    });
+    h.state.activeTab = 'workspace-files';
+    h.feState.wsId = 'WS-1';
+    h.win.location.hash = '#/workspaces/WS-2';
+
+    await h.sandbox.applyHashRoute();
+    assert.ok(typeof pendingProceed === 'function');
+    assert.equal(h.state.activeTab, 'workspace-files');
+    assert.equal(h.win.location.hash, '#/workspaces/WS-2');
+
+    pendingProceed();
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.state.activeTab, 'workspace-console');
+    assert.equal(h.state.liveConsole.wsId, 'WS-2');
+    assert.equal(h.win.location.hash, '#/workspaces/WS-2/console');
   }
 });
 
