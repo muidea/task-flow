@@ -263,6 +263,7 @@ impl Module for HeartbeatReporterModule {
                 &http,
                 &hub,
                 &cfg,
+                &prev_cpu,
                 &registered,
                 &host_info_collector,
                 git_handle.as_ref(),
@@ -431,10 +432,12 @@ async fn collect_staged_artifacts_for_host_info(
     .unwrap_or_default()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn register_self(
     http: &reqwest::Client,
     hub: &EventHub,
     cfg: &HeartbeatReporterConfig,
+    prev_cpu: &Arc<Mutex<Option<CpuSample>>>,
     registered: &Arc<AtomicBool>,
     host_info_collector: &Arc<Mutex<HostInfoCollector>>,
     git_handle: Option<&ServiceHandle<GitWorkspaceService>>,
@@ -443,8 +446,10 @@ async fn register_self(
         .and_then(|h| h.acquire().ok())
         .map(|l| l.workspace_root().to_path_buf())
         .unwrap_or_else(|| PathBuf::from(&cfg.workspace_root));
-    let mut cpu = None;
-    let metrics = collect_host_metrics(&root, &mut cpu).await;
+    let metrics = {
+        let mut guard = prev_cpu.lock().await;
+        collect_host_metrics(&root, &mut guard).await
+    };
     let mut host_info = {
         let mut guard = host_info_collector.lock().await;
         guard.collect().await
@@ -530,8 +535,16 @@ async fn send_heartbeat_once(
     git_handle: Option<&ServiceHandle<GitWorkspaceService>>,
 ) -> Result<(), String> {
     if cfg.auto_register && !registered.load(Ordering::SeqCst) {
-        if let Err(err) =
-            register_self(http, hub, cfg, registered, host_info_collector, git_handle).await
+        if let Err(err) = register_self(
+            http,
+            hub,
+            cfg,
+            prev_cpu,
+            registered,
+            host_info_collector,
+            git_handle,
+        )
+        .await
         {
             tracing::warn!(node_id = %cfg.node_id, error = %err, "auto_register before heartbeat failed");
             return Err(err);
@@ -635,7 +648,16 @@ async fn send_heartbeat_once(
     if resp.status().as_u16() == 404 && cfg.auto_register {
         registered.store(false, Ordering::SeqCst);
         tracing::warn!(node_id = %cfg.node_id, "heartbeat returned 404; attempting self-healing re-registration");
-        register_self(http, hub, cfg, registered, host_info_collector, git_handle).await?;
+        register_self(
+            http,
+            hub,
+            cfg,
+            prev_cpu,
+            registered,
+            host_info_collector,
+            git_handle,
+        )
+        .await?;
         let mut retry_builder = http.post(&url).json(&payload);
         if !cfg.cluster_token.is_empty() {
             retry_builder = retry_builder.header("X-TaskFlow-Cluster-Token", &cfg.cluster_token);

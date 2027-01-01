@@ -2359,6 +2359,7 @@ dependencies = [
  "futures-util",
  "globset",
  "http-body-util",
+ "libc",
  "modorch",
  "portable-pty",
  "reqwest",
@@ -2377,6 +2378,7 @@ dependencies = [
  "tracing",
  "uuid",
  "webpki-roots",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

@@ -25,8 +25,6 @@ const UNIX_SHELL_END_MARKER: &str = "__TF_HOST_ENV_END__";
 const UNIX_INTERACTIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(unix)]
 const UNIX_LOGIN_FALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
-#[cfg(windows)]
-const WINDOWS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(unix)]
 const PROBE_STREAM_LIMIT_BYTES: usize = 512 * 1024;
 #[cfg(unix)]
@@ -70,16 +68,6 @@ const SAFE_INHERITED_ENV_KEYS: &[&str] = &[
     "REQUESTS_CA_BUNDLE",
     "PATHEXT",
 ];
-
-#[cfg(windows)]
-fn scrub_sensitive_env_from_std_cmd(cmd: &mut std::process::Command) {
-    for (k, _) in std::env::vars_os() {
-        let key_str = k.to_string_lossy();
-        if is_disallowed_env_key(&key_str) {
-            cmd.env_remove(&k);
-        }
-    }
-}
 
 #[cfg(unix)]
 fn scrub_sensitive_env_from_tokio_cmd(cmd: &mut tokio::process::Command) {
@@ -2870,8 +2858,8 @@ fn is_windows_system_account() -> bool {
 async fn detect_windows_host_working_env() -> HostEnvSnapshot {
     let fallback_path = std::env::var("PATH").ok();
     let is_system_acct = is_windows_system_account();
-    let ps_result = probe_windows_registry_powershell(WINDOWS_PROBE_TIMEOUT, is_system_acct).await;
-    let (machine_vars, user_vars, user_profiles, method_note, err_note) = match ps_result {
+    let probe_result = probe_windows_registry_native(is_system_acct).await;
+    let (machine_vars, user_vars, user_profiles, method_note, err_note) = match probe_result {
         Ok(data) => {
             let source = if is_system_acct && !data.user_profiles.is_empty() {
                 "windows_registry:HKLM+HKCU+UserProfiles"
@@ -2880,22 +2868,13 @@ async fn detect_windows_host_working_env() -> HostEnvSnapshot {
             };
             (data.machine, data.user, data.user_profiles, source, None)
         }
-        Err(ps_err) => match probe_windows_registry_reg_exe(WINDOWS_PROBE_TIMEOUT).await {
-            Ok((m, u)) => (
-                m,
-                u,
-                Vec::new(),
-                "windows_registry:reg_query",
-                Some(format!("PowerShell 注册表读取降级为 reg.exe（{ps_err}）")),
-            ),
-            Err(reg_err) => {
-                let mut snap = HostEnvSnapshot::from_process_inherited(Some(format!(
-                    "Windows 注册表环境派生失败（powershell: {ps_err}; reg: {reg_err}），已退回进程继承 PATH"
-                )));
-                snap.path = append_default_acp_bin_dirs(&snap.path, None, &[]);
-                return snap;
-            }
-        },
+        Err(reg_err) => {
+            let mut snap = HostEnvSnapshot::from_process_inherited(Some(format!(
+                "Windows 注册表环境派生失败（{reg_err}），已退回进程继承 PATH"
+            )));
+            snap.path = append_default_acp_bin_dirs(&snap.path, None, &[]);
+            return snap;
+        }
     };
 
     let profile_roots: Vec<PathBuf> = user_profiles
@@ -2934,155 +2913,71 @@ async fn detect_windows_host_working_env() -> HostEnvSnapshot {
 }
 
 #[cfg(any(windows, test))]
-const WINDOWS_REGISTRY_PROBE_PS_SCRIPT: &str = r#"[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-$readReg = {
-  param($hive, $subKey)
-  $out = @{}
-  $rk = $null
-  try {
-    $rk = $hive.OpenSubKey($subKey, $false)
-    if ($null -ne $rk) {
-      foreach ($name in $rk.GetValueNames()) {
-        if ([string]::IsNullOrWhiteSpace($name)) { continue }
-        $raw = $rk.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-        if ($null -ne $raw) {
-          $s = [string]$raw
-          if (-not [string]::IsNullOrWhiteSpace($s)) { $out[$name] = $s }
-        }
-      }
-    }
-  } catch {
-  } finally {
-    if ($null -ne $rk) { $rk.Close() }
-  }
-  return $out
+fn is_interactive_windows_profile_sid(sid: &str) -> bool {
+    sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-")
 }
-$profiles = @()
-if ($env:TF_PROBE_USER_PROFILES -eq '1') {
-  $pl = $null
-  try {
-    $pl = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList', $false)
-    if ($null -ne $pl) {
-      foreach ($sid in $pl.GetSubKeyNames()) {
-        if (-not ($sid.StartsWith('S-1-5-21-') -or $sid.StartsWith('S-1-12-1-'))) { continue }
-        $sk = $null
-        try {
-          $sk = $pl.OpenSubKey($sid, $false)
-          if ($null -eq $sk) { continue }
-          $profPath = [string]$sk.GetValue('ProfileImagePath', '')
-          if ([string]::IsNullOrWhiteSpace($profPath)) { continue }
-          $envMap = (& $readReg ([Microsoft.Win32.Registry]::Users) "$sid\Environment")
-          $profiles += @{ sid = $sid; profile_path = $profPath; env = $envMap }
-        } catch {
-        } finally {
-          if ($null -ne $sk) { $sk.Close() }
-        }
-      }
-    }
-  } catch {
-  } finally {
-    if ($null -ne $pl) { $pl.Close() }
-  }
-}
-@{
-  machine = (& $readReg ([Microsoft.Win32.Registry]::LocalMachine) 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment')
-  user = (& $readReg ([Microsoft.Win32.Registry]::CurrentUser) 'Environment')
-  profiles = @($profiles)
-} | ConvertTo-Json -Depth 4 -Compress"#;
 
 #[cfg(windows)]
-async fn probe_windows_registry_powershell(
-    timeout: Duration,
+async fn probe_windows_registry_native(
     include_user_profiles: bool,
 ) -> Result<WindowsRegistryProbeData, String> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Stdio;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    tokio::task::spawn_blocking(move || {
+        use crate::metrics::win_reg;
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS,
+        };
 
-    let mut std_cmd = std::process::Command::new("powershell.exe");
-    std_cmd
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            WINDOWS_REGISTRY_PROBE_PS_SCRIPT,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
-    scrub_sensitive_env_from_std_cmd(&mut std_cmd);
-    if include_user_profiles {
-        std_cmd.env("TF_PROBE_USER_PROFILES", "1");
-    }
-    let mut cmd = tokio::process::Command::from(std_cmd);
-    cmd.kill_on_drop(true);
+        let machine_key = win_reg::open_read(
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        )
+        .ok_or_else(|| "open HKLM Environment registry key failed".to_string())?;
+        let machine = win_reg::enum_string_values(machine_key.raw());
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn powershell failed: {e}"))?;
-    let out = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| format!("powershell timed out after {}ms", timeout.as_millis()))?
-        .map_err(|e| format!("powershell wait failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "powershell exited {:?}: {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
+        let user = win_reg::open_read(HKEY_CURRENT_USER, "Environment")
+            .map(|k| win_reg::enum_string_values(k.raw()))
+            .unwrap_or_default();
 
-    parse_windows_registry_json_full(&out.stdout)
-}
-
-#[cfg(windows)]
-async fn probe_windows_registry_reg_exe(
-    timeout: Duration,
-) -> Result<WindowsRegistryScopes, String> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Stdio;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    async fn query_key(
-        key_path: &str,
-        timeout: Duration,
-    ) -> Result<BTreeMap<String, String>, String> {
-        let mut std_cmd = std::process::Command::new("reg");
-        std_cmd
-            .args(["query", key_path])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW);
-        scrub_sensitive_env_from_std_cmd(&mut std_cmd);
-        let mut cmd = tokio::process::Command::from(std_cmd);
-        cmd.kill_on_drop(true);
-        let child = cmd.spawn().map_err(|e| format!("spawn reg failed: {e}"))?;
-        let out = tokio::time::timeout(timeout, child.wait_with_output())
-            .await
-            .map_err(|_| format!("reg query timed out after {}ms", timeout.as_millis()))?
-            .map_err(|e| format!("reg query wait failed: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "reg query {key_path} exited {:?}",
-                out.status.code()
-            ));
+        let mut user_profiles = Vec::new();
+        if include_user_profiles
+            && let Some(profile_list) = win_reg::open_read(
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList",
+            )
+        {
+            for sid in win_reg::enum_subkeys(profile_list.raw()) {
+                if !is_interactive_windows_profile_sid(&sid) {
+                    continue;
+                }
+                let subkey =
+                    format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}");
+                let Some(prof_path) = win_reg::open_read(HKEY_LOCAL_MACHINE, &subkey)
+                    .and_then(|k| win_reg::query_string(k.raw(), "ProfileImagePath"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let env_subkey = format!(r"{sid}\Environment");
+                let env = win_reg::open_read(HKEY_USERS, &env_subkey)
+                    .map(|k| win_reg::enum_string_values(k.raw()))
+                    .unwrap_or_default();
+                user_profiles.push(WindowsUserProfileEnv {
+                    sid,
+                    profile_path: prof_path,
+                    env,
+                });
+            }
         }
-        Ok(parse_reg_query_output(&String::from_utf8_lossy(
-            &out.stdout,
-        )))
-    }
 
-    let machine = query_key(
-        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-        timeout,
-    )
-    .await?;
-    let user = query_key(r"HKCU\Environment", timeout)
-        .await
-        .unwrap_or_default();
-    Ok((machine, user))
+        Ok(WindowsRegistryProbeData {
+            machine,
+            user,
+            user_profiles,
+        })
+    })
+    .await
+    .map_err(|e| format!("native registry probe join failed: {e}"))?
 }
 
 #[cfg(test)]
@@ -3801,20 +3696,16 @@ eval "$cmd"
     }
 
     #[test]
-    fn windows_registry_probe_ps_script_isolates_errors_with_catch_blocks() {
-        assert_eq!(WINDOWS_REGISTRY_PROBE_PS_SCRIPT.matches("try {").count(), 3);
-        assert_eq!(
-            WINDOWS_REGISTRY_PROBE_PS_SCRIPT
-                .matches("} catch {")
-                .count(),
-            3
-        );
-        assert_eq!(
-            WINDOWS_REGISTRY_PROBE_PS_SCRIPT
-                .matches("} finally {")
-                .count(),
-            3
-        );
+    fn interactive_windows_profile_sid_filters_service_and_builtin_accounts() {
+        assert!(is_interactive_windows_profile_sid(
+            "S-1-5-21-1234567890-1234567890-1234567890-1001"
+        ));
+        assert!(is_interactive_windows_profile_sid(
+            "S-1-12-1-1234567890-1234567890-1234567890-1001"
+        ));
+        assert!(!is_interactive_windows_profile_sid("S-1-5-18"));
+        assert!(!is_interactive_windows_profile_sid("S-1-5-19"));
+        assert!(!is_interactive_windows_profile_sid("S-1-5-20"));
     }
 
     #[test]

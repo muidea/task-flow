@@ -140,23 +140,7 @@ pub fn sanitize_node_id(raw: &str) -> String {
 }
 
 pub fn detect_hostname() -> String {
-    for key in ["HOSTNAME", "COMPUTERNAME"] {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    if let Ok(out) = std::process::Command::new("hostname").output() {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                return s;
-            }
-        }
-    }
-    "node-01".to_string()
+    crate::metrics::read_hostname_native_sync().unwrap_or_else(|| "node-01".to_string())
 }
 
 pub fn detect_wsl_distro() -> Option<String> {
@@ -199,32 +183,11 @@ fn read_machine_fingerprint() -> String {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if let Ok(out) = std::process::Command::new("reg")
-            .args([
-                "query",
-                r"HKLM\SOFTWARE\Microsoft\Cryptography",
-                "/v",
-                "MachineGuid",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            && out.status.success()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                if line.contains("MachineGuid")
-                    && let Some(guid) = line.split_whitespace().last()
-                {
-                    let trimmed = guid.trim();
-                    if !trimmed.is_empty() {
-                        return trimmed.to_string();
-                    }
-                }
-            }
-        }
-        String::new()
+        use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+        crate::metrics::win_reg::open_read(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography")
+            .and_then(|key| crate::metrics::win_reg::query_string(key.raw(), "MachineGuid"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
