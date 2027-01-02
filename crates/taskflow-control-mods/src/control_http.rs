@@ -13841,6 +13841,7 @@ async fn create_managed_subsession(
         std::slice::from_ref(&item),
         None,
     );
+    lease.emit_workspace_subsessions_updated(&ws_id).await;
 
     let dispatch_state = if !trigger_now {
         "QUEUED_MANUAL".to_string()
@@ -14130,6 +14131,7 @@ async fn review_managed_subsession(
                     let updated = lease
                         .mark_managed_subsession_destroyed(&ws_id, &sub_id)
                         .await?;
+                    lease.emit_workspace_subsessions_updated(&ws_id).await;
                     if let Ok(h) = crate::messages::request_external_wait::<_, Value>(
                         &s.external,
                         CONTROL_WORKSPACES_DISPATCH_NEXT,
@@ -14163,6 +14165,7 @@ async fn review_managed_subsession(
                         error = %err,
                         "physical purge of accepted controlled subsession failed; keeping status ACCEPTED for retry/sweep"
                     );
+                    lease.emit_workspace_subsessions_updated(&ws_id).await;
                     Ok(Json(ReviewManagedSubsessionResponse {
                         subsession: accepted_sub,
                         next_item_id: None,
@@ -14285,6 +14288,7 @@ async fn review_managed_subsession(
                     let updated = lease
                         .mark_managed_subsession_destroyed(&ws_id, &sub_id)
                         .await?;
+                    lease.emit_workspace_subsessions_updated(&ws_id).await;
                     if let Ok(h) = crate::messages::request_external_wait::<_, Value>(
                         &s.external,
                         CONTROL_WORKSPACES_DISPATCH_NEXT,
@@ -14318,6 +14322,7 @@ async fn review_managed_subsession(
                         error = %err,
                         "physical purge of cancelled controlled subsession failed; keeping status CANCELLED for retry/sweep"
                     );
+                    lease.emit_workspace_subsessions_updated(&ws_id).await;
                     Ok(Json(ReviewManagedSubsessionResponse {
                         subsession: cancelled_sub,
                         next_item_id: None,
@@ -14544,6 +14549,8 @@ async fn review_managed_subsession(
                     let _ = h.wait(DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT).await;
                 });
             }
+
+            lease.emit_workspace_subsessions_updated(&ws_id).await;
 
             Ok(Json(ReviewManagedSubsessionResponse {
                 subsession: updated,

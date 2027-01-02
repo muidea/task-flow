@@ -5867,6 +5867,9 @@ impl TaskFlowRepo {
         &self,
     ) -> TaskFlowResult<Vec<String>> {
         let mut tx = self.begin_read().await?;
+        let failed_cutoff = (Utc::now() - chrono::Duration::seconds(10))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
         let rows: Vec<(String,)> = sqlx::query_as(
             r#"
             SELECT workspace_id FROM (
@@ -5888,11 +5891,21 @@ impl TaskFlowRepo {
                 UNION
                 SELECT workspace_id
                 FROM workspace_managed_subsessions
-                WHERE status IN ('PENDING_MAIN_REVIEW', 'REVIEWING')
+                WHERE status IN ('PENDING_MAIN_REVIEW', 'REVIEWING', 'ACCEPTED', 'CANCELLED')
+                UNION
+                SELECT m.workspace_id
+                FROM workspace_managed_subsessions m
+                JOIN task_items ti ON ti.item_id = m.item_id
+                WHERE m.status IN ('PENDING', 'RUNNING', 'REWORK_REQUESTED')
+                  AND (
+                        ti.status IN ('COMPLETED', 'SKIPPED')
+                        OR (ti.status = 'FAILED' AND m.updated_at <= ?)
+                      )
             )
             ORDER BY workspace_id ASC
             "#,
         )
+        .bind(&failed_cutoff)
         .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;

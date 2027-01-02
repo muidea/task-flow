@@ -2896,6 +2896,8 @@ pub enum ConsoleStreamEvent {
         head_commit_sha: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         state_committed: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        subsessions_updated: bool,
         timestamp: String,
     },
     AwaitingInput {
@@ -4049,6 +4051,7 @@ mod tests {
                 context_revision: None,
                 head_commit_sha: None,
                 state_committed: false,
+                subsessions_updated: false,
                 ..
             }
         ));
@@ -4066,6 +4069,7 @@ mod tests {
             context_revision: Some(9),
             head_commit_sha: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
             state_committed: true,
+            subsessions_updated: false,
             timestamp: "2026-12-22T00:00:00Z".to_string(),
         };
         let committed_json = serde_json::to_string(&committed_ev).unwrap();
@@ -4081,8 +4085,39 @@ mod tests {
                 context_revision: Some(9),
                 head_commit_sha: Some(ref sha),
                 state_committed: true,
+                subsessions_updated: false,
                 ..
             } if sha == "0123456789abcdef0123456789abcdef01234567"
+        ));
+
+        let subs_ev = ConsoleStreamEvent::StateChanged {
+            workspace_id: "WS-1".to_string(),
+            epoch: 2,
+            workspace_status: WorkspaceStatus::Idle,
+            active_task_id: None,
+            active_item_id: None,
+            item_status: None,
+            progress_pct: 0,
+            active_review_cycle: None,
+            pending_transition: None,
+            transition_updated: false,
+            context_revision: None,
+            head_commit_sha: None,
+            state_committed: false,
+            subsessions_updated: true,
+            timestamp: "2027-01-02T00:00:00Z".to_string(),
+        };
+        let subs_json = serde_json::to_string(&subs_ev).unwrap();
+        assert!(subs_json.contains("\"subsessions_updated\":true"));
+        assert!(!subs_json.contains("\"transition_updated\":true"));
+        let subs_rt: ConsoleStreamEvent = serde_json::from_str(&subs_json).unwrap();
+        assert!(matches!(
+            subs_rt,
+            ConsoleStreamEvent::StateChanged {
+                transition_updated: false,
+                subsessions_updated: true,
+                ..
+            }
         ));
 
         for (variant, expected_json) in [

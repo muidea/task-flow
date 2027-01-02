@@ -7200,3 +7200,486 @@ async fn queued_turns_e2e_main_single_turn_work_task_allows_mid_turn_append_and_
     guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+#[tokio::test]
+async fn e2e_managed_subsession_review_barrier_auto_reclaim_and_sweep() {
+    use taskflow_proto::{
+        CreateManagedSubsessionRequest, CreateManagedSubsessionResponse, ManagedSubsessionStatus,
+        ReclaimWorkspaceSubsessionsRequest, ReclaimWorkspaceSubsessionsResponse,
+        ReviewCycleActionResponse, ReviewFinding, ReviewFindingSeverity, ReviewVerdict,
+        WorkspaceReviewCycle, WorkspaceReviewCycleStatus, WorkspaceReviewSourceKind,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let (handle, ctrl_url) = start_control(dir.path()).await;
+    let db_url = format!("sqlite://{}", dir.path().join("control.db").display());
+    let repo = taskflow_storage::TaskFlowRepo::connect(&db_url)
+        .await
+        .unwrap();
+    let client = no_proxy_client();
+    let (rec, guard) = spawn_mock_acp_agent_tunnel(&client, &ctrl_url, "node-sub-reclaim").await;
+
+    let ws: taskflow_proto::Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&CreateWorkspaceRequest {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: None,
+            name: "Subsession Auto Reclaim E2E".into(),
+            owner_group: "qa".into(),
+            common_goal:
+                "verify subsession review barrier promotion, self-heal, and unpurged sweep".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "master".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["Process".into()],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: Some(taskflow_proto::WorkspaceAutoReviewOverride {
+                auto_review_mode: Some(taskflow_proto::AutoReviewMode::Off),
+                ..Default::default()
+            }),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    bind_workspace_idle_on_node(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        "node-sub-reclaim",
+        "bind for subsession reclaim e2e",
+    )
+    .await;
+
+    // 1) Create SUB-1 (unstarted) and simulate a blocking review cycle referencing SUB-1's item.
+    let sub1: CreateManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .json(&CreateManagedSubsessionRequest {
+            title: "Slice Barrier".into(),
+            goal: "finish slice while review barrier holds".into(),
+            context_brief: None,
+            context_files: vec![],
+            focus_repos: vec![],
+            agent_profile: Some("agy".into()),
+            model: None,
+            thought_level: None,
+            permission_mode: None,
+            prompt: "run slice 1".into(),
+            trigger_immediately: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sub1_id = sub1.subsession.subsession_id.clone();
+    let sub1_item_id = sub1.subsession.item_id.clone();
+    let sub1_task_id = sub1.subsession.task_id.clone();
+    let sub1_sk = sub1.subsession.session_key.clone();
+
+    let det = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    let tok = det.instance_token.clone().unwrap();
+    let rev_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &sub1_task_id,
+            taskflow_proto::CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(90),
+                depends_on: vec![],
+                name: "Mock Blocking Review".into(),
+                exec_type: "ACP_REVIEW".into(),
+                driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "review-RCY-SUB-BARRIER",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": "review",
+                    "auto_dispatch": false,
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let rev_cycle = WorkspaceReviewCycle {
+        cycle_id: "RCY-SUB-BARRIER".into(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::WorkTask,
+        source_task_id: sub1_task_id.clone(),
+        source_item_id: sub1_item_id.clone(),
+        source_session_key: sub1_sk.clone(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::AwaitingHuman,
+        trigger_tier: taskflow_proto::ReviewTriggerTier::Tier1,
+        trigger_reasons: vec!["test barrier".into()],
+        review_base_commits: Default::default(),
+        review_target_commits: Default::default(),
+        dirty_fingerprint_before: None,
+        current_review_item_id: Some(rev_item.item_id.clone()),
+        current_review_session_key: Some("review-RCY-SUB-BARRIER".into()),
+        current_remediate_item_id: None,
+        remediate_round: 0,
+        max_remediate_rounds: 0,
+        total_auto_rounds_used: 0,
+        max_total_auto_rounds: 0,
+        last_verdict: Some(ReviewVerdict::NeedsFix),
+        last_p0_count: 0,
+        last_p1_count: 1,
+        last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 1,
+        initial_p2_count: 0,
+        round_metrics: vec![],
+        findings: vec![ReviewFinding {
+            id: "F-1".into(),
+            severity: ReviewFindingSeverity::P1,
+            category: "CORRECTNESS".into(),
+            file: "lib.rs".into(),
+            line_start: Some(1),
+            line_end: Some(1),
+            title: "barrier test".into(),
+            evidence: "ev".into(),
+            fix_hint: "fix".into(),
+            needs_human_decision: false,
+            blocks_auto_remediate_reason: None,
+        }],
+        escalation_reason: Some("hold barrier".into()),
+        last_summary: Some("holding".into()),
+        supplemental_notes: vec![],
+        finding_decisions: vec![],
+        barrier_released: false,
+        expected_epoch: det.current_epoch,
+        context_revision: det.context_revision,
+        created_at: "2027-01-02T00:00:00Z".into(),
+        updated_at: "2027-01-02T00:00:00Z".into(),
+        finished_at: None,
+    };
+    repo.create_review_cycle_if_clear(&rev_cycle).await.unwrap();
+    repo.mark_managed_subsession_running(&ws.workspace_id, &sub1_id)
+        .await
+        .unwrap();
+
+    // Commit SUB-1 completion while review barrier holds (`review_holding == true`).
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/states",
+            ws.workspace_id
+        ))
+        .json(&CommitWorkspaceStateRequest {
+            epoch: det.current_epoch,
+            context_revision: det.context_revision + 1,
+            instance_token: tok.clone(),
+            git_branch: "master".into(),
+            git_commit_sha: det
+                .head_commit_sha
+                .clone()
+                .unwrap_or_else(|| "c".repeat(40)),
+            context_digest_sha256: "d".repeat(64),
+            trigger_task_id: Some(sub1_task_id.clone()),
+            trigger_item_id: Some(sub1_item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: Some("node-sub-reclaim".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({ "response_preview": "slice 1 done" })),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: det.runtime_seq + 1,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: vec![],
+            turn_telemetry: None,
+            diagnostic_snapshot: None,
+            data_repo_export_snapshots: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // SUB-1 must promote to PENDING_MAIN_REVIEW even while review barrier holds, without waking main.
+    let promoted_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let cur = repo
+            .get_managed_subsession(&ws.workspace_id, &sub1_id)
+            .await
+            .unwrap();
+        if cur.status == ManagedSubsessionStatus::PendingMainReview {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < promoted_deadline,
+            "SUB-1 should transition to PENDING_MAIN_REVIEW during review barrier, got {:?}",
+            cur.status
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !rec.prompts().iter().any(|p| p.contains(&sub1_id)),
+        "main must NOT be woken while blocking review cycle holds"
+    );
+
+    // Skipping the review cycle clears barrier and automatically wakes main to review SUB-1.
+    let _: ReviewCycleActionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/skip",
+            ws.workspace_id, rev_cycle.cycle_id
+        ))
+        .json(&json!({ "reason": "clear barrier" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let wake_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if rec.prompts().iter().any(|p| p.contains(&sub1_id)) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wake_deadline,
+            "timed out waiting for main wake prompt containing {sub1_id:?}; got {:?}",
+            rec.prompts()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Settle main's review turn to IDLE and ACCEPT sub1 before Part 2 so BuiltinGit commits succeed.
+    let sub1_cur = repo
+        .get_managed_subsession(&ws.workspace_id, &sub1_id)
+        .await
+        .unwrap();
+    let ws_after_wake = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    if let Some(rev_iid) = sub1_cur.review_item_id.clone() {
+        let rev_item_row = repo.get_task_item(&rev_iid).await.unwrap();
+        repo.report_workspace_status(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws_after_wake.current_epoch,
+                instance_token: ws_after_wake.instance_token.unwrap_or_default(),
+                status: Some(WorkspaceStatus::Idle),
+                active_task_id: Some(rev_item_row.task_id),
+                active_item_id: Some(rev_iid),
+                item_status: Some(TaskItemStatus::SessionIdle),
+                item_progress_pct: Some(100),
+                pending_interaction: None,
+                clear_pending_interaction: true,
+                disk_quota_exceeded: false,
+                last_error: None,
+                runtime_seq: 0,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let accept_sub1: taskflow_proto::ReviewManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/{sub1_id}/review",
+            ws.workspace_id
+        ))
+        .json(&taskflow_proto::ReviewManagedSubsessionRequest {
+            decision: taskflow_proto::ManagedSubsessionReviewDecision::Accept,
+            note: Some("accepted in e2e".into()),
+            rework_instruction: None,
+            context_brief_patch: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        accept_sub1.subsession.status,
+        ManagedSubsessionStatus::Destroyed
+    );
+    assert!(accept_sub1.destroyed);
+
+    // 2) Create SUB-2 (stuck RUNNING + COMPLETED item) and SUB-3 (unpurged CANCELLED);
+    //    /subsessions/reclaim must sweep SUB-3 -> DESTROYED and self-heal SUB-2 -> PENDING_MAIN_REVIEW.
+    let sub2: CreateManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .json(&CreateManagedSubsessionRequest {
+            title: "Slice Stuck Running".into(),
+            goal: "self heal".into(),
+            context_brief: None,
+            context_files: vec![],
+            focus_repos: vec![],
+            agent_profile: Some("agy".into()),
+            model: None,
+            thought_level: None,
+            permission_mode: None,
+            prompt: "run slice 2".into(),
+            trigger_immediately: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    repo.mark_managed_subsession_running(&ws.workspace_id, &sub2.subsession.subsession_id)
+        .await
+        .unwrap();
+    let ws_now = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_now.current_epoch,
+            instance_token: ws_now.instance_token.unwrap_or_default(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(sub2.subsession.task_id.clone()),
+            active_item_id: Some(sub2.subsession.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            disk_quota_exceeded: false,
+            last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let sub3: CreateManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .json(&CreateManagedSubsessionRequest {
+            title: "Slice Unpurged Cancelled".into(),
+            goal: "sweep cancelled".into(),
+            context_brief: None,
+            context_files: vec![],
+            focus_repos: vec![],
+            agent_profile: Some("agy".into()),
+            model: None,
+            thought_level: None,
+            permission_mode: None,
+            prompt: "run slice 3".into(),
+            trigger_immediately: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    repo.mark_managed_subsession_cancelled(
+        &ws.workspace_id,
+        &sub3.subsession.subsession_id,
+        Some("simulate transient purge failure"),
+    )
+    .await
+    .unwrap();
+
+    let pending_ws = repo
+        .list_workspaces_with_pending_subsession_work()
+        .await
+        .unwrap();
+    assert!(pending_ws.contains(&ws.workspace_id));
+
+    let sweep_resp: ReclaimWorkspaceSubsessionsResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/reclaim",
+            ws.workspace_id
+        ))
+        .json(&ReclaimWorkspaceSubsessionsRequest {
+            draft_ids: None,
+            include_idle_acp_sessions: Some(false),
+            sweep_legacy_closed: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        sweep_resp
+            .swept_destroyed_session_keys
+            .contains(&sub3.subsession.session_key),
+        "expected unpurged CANCELLED SUB-3 to be swept to DESTROYED, got: {sweep_resp:?}"
+    );
+    assert_eq!(
+        repo.get_managed_subsession(&ws.workspace_id, &sub3.subsession.subsession_id)
+            .await
+            .unwrap()
+            .status,
+        ManagedSubsessionStatus::Destroyed
+    );
+    let sub2_after = repo
+        .get_managed_subsession(&ws.workspace_id, &sub2.subsession.subsession_id)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            sub2_after.status,
+            ManagedSubsessionStatus::PendingMainReview | ManagedSubsessionStatus::Reviewing
+        ),
+        "expected SUB-2 to self-heal from RUNNING to PENDING_MAIN_REVIEW or REVIEWING, got {:?} (sweep_resp={sweep_resp:?})",
+        sub2_after.status
+    );
+
+    guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}

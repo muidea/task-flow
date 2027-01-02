@@ -5091,6 +5091,7 @@ async fn spawn_item_into_runtime(
             context_revision: None,
             head_commit_sha: None,
             state_committed: false,
+            subsessions_updated: false,
             timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         });
     }
@@ -5633,6 +5634,7 @@ async fn spawn_item_into_runtime(
                     context_revision: None,
                     head_commit_sha: None,
                     state_committed: false,
+                    subsessions_updated: false,
                     timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                 });
             }
@@ -6190,6 +6192,7 @@ async fn handle_ipc_inbound(
                     context_revision: None,
                     head_commit_sha: None,
                     state_committed: false,
+                    subsessions_updated: false,
                     timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                 });
         }
@@ -7937,6 +7940,7 @@ async fn stop_active_item_keep_hosted(
                 context_revision: None,
                 head_commit_sha: None,
                 state_committed: false,
+                subsessions_updated: false,
                 timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             });
         }
@@ -8170,6 +8174,7 @@ async fn handle_workspace_action(
                         context_revision: None,
                         head_commit_sha: None,
                         state_committed: false,
+                        subsessions_updated: false,
                         timestamp: ts,
                     });
                 (
@@ -9952,6 +9957,7 @@ async fn broadcast_workspace_state_committed(
             context_revision: Some(rev),
             head_commit_sha: sha,
             state_committed: true,
+            subsessions_updated: false,
             timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         });
 }
@@ -18180,6 +18186,7 @@ async fn launch_acp_turn(
                 context_revision: None,
                 head_commit_sha: None,
                 state_committed: false,
+                subsessions_updated: false,
                 timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             });
         }
@@ -18523,6 +18530,7 @@ async fn launch_acp_turn(
                                 context_revision: None,
                                 head_commit_sha: None,
                                 state_committed: false,
+                                subsessions_updated: false,
                                 timestamp: activity_now,
                             },
                         );
@@ -21858,6 +21866,7 @@ async fn commit_acp_turn_outcome(
             context_revision: None,
             head_commit_sha: None,
             state_committed: false,
+            subsessions_updated: false,
             timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         });
         g.checkpoint_commit_lock.clone()

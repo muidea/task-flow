@@ -894,6 +894,7 @@ pub(crate) fn format_review_cycle_sse_frame(
         context_revision: None,
         head_commit_sha: None,
         state_committed: false,
+        subsessions_updated: false,
         timestamp: notice.timestamp,
     };
     let json_data = serde_json::to_string(&ev).ok()?;
@@ -915,10 +916,11 @@ pub(crate) fn format_workspace_transition_sse_frame(
         progress_pct: 0,
         active_review_cycle: None,
         pending_transition: notice.pending_transition,
-        transition_updated: true,
+        transition_updated: notice.transition_updated,
         context_revision: None,
         head_commit_sha: None,
         state_committed: false,
+        subsessions_updated: notice.subsessions_updated,
         timestamp: notice.timestamp,
     };
     let json_data = serde_json::to_string(&ev).ok()?;

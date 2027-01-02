@@ -3482,6 +3482,29 @@ async fn finish_state_commit_post_review(args: StateCommitPostReviewArgs) {
             },
         );
     }
+    if review_holding
+        && !was_explicitly_destroyed
+        && let (Some(st), Some(trigger_item_id)) = (req_item_status, req_trigger_item_id.as_ref())
+        && matches!(
+            st,
+            TaskItemStatus::Completed | TaskItemStatus::Failed | TaskItemStatus::Skipped
+        )
+        && let Ok(lease) = repo_handle.acquire()
+        && let Ok(Some(sub)) = lease
+            .find_managed_subsession_by_item_id(&ws_id, trigger_item_id)
+            .await
+        && lease
+            .mark_managed_subsession_pending_review(
+                &ws_id,
+                &sub.subsession_id,
+                trigger_item_id,
+                req_item_error.as_deref(),
+            )
+            .await
+            .unwrap_or(false)
+    {
+        lease.emit_workspace_subsessions_updated(&ws_id).await;
+    }
     if !triggered_followup
         && !review_holding
         && let (Some(st), Some(trigger_item_id)) = (req_item_status, req_trigger_item_id.as_ref())
@@ -4286,10 +4309,12 @@ async fn dispatch_next_runnable_item_unlocked_with_freshness(
                 && let Ok(Some(sub)) = lease
                     .find_managed_subsession_by_item_id(workspace_id, &req.item.item_id)
                     .await
-            {
-                let _ = lease
+                && lease
                     .mark_managed_subsession_running(workspace_id, &sub.subsession_id)
-                    .await;
+                    .await
+                    .unwrap_or(false)
+            {
+                lease.emit_workspace_subsessions_updated(workspace_id).await;
             }
             Ok(DispatchAttempt::Dispatched)
         }
@@ -4372,15 +4397,17 @@ async fn dispatch_next_runnable_item_unlocked_with_freshness(
                     && let Ok(Some(sub)) = lease
                         .find_managed_subsession_by_item_id(workspace_id, &req.item.item_id)
                         .await
-                {
-                    let _ = lease
+                    && lease
                         .mark_managed_subsession_pending_review(
                             workspace_id,
                             &sub.subsession_id,
                             &req.item.item_id,
                             Some(&stored_err),
                         )
-                        .await;
+                        .await
+                        .unwrap_or(false)
+                {
+                    lease.emit_workspace_subsessions_updated(workspace_id).await;
                 }
             }
             tracing::warn!(
@@ -5780,7 +5807,8 @@ pub(crate) async fn replay_deferred_draft_handover_on_review_pass(
             c.status,
             taskflow_proto::WorkspaceReviewCycleStatus::Passed
                 | taskflow_proto::WorkspaceReviewCycleStatus::Failed
-        ) && c.current_review_item_id.as_deref() == Some(rev_item_id)
+        ) && (c.current_review_item_id.as_deref() == Some(rev_item_id)
+            || c.current_remediate_item_id.as_deref() == Some(rev_item_id))
     }) else {
         return;
     };

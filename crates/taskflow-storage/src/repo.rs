@@ -108,6 +108,8 @@ pub struct WorkspaceTransitionNotice {
     pub epoch: i64,
     pub workspace_status: WorkspaceStatus,
     pub pending_transition: Option<taskflow_proto::WorkspacePendingTransition>,
+    pub transition_updated: bool,
+    pub subsessions_updated: bool,
     pub timestamp: String,
 }
 
@@ -2582,6 +2584,24 @@ impl TaskFlowRepo {
                     epoch: ws.current_epoch,
                     workspace_status: ws.status,
                     pending_transition: ws.pending_transition,
+                    transition_updated: true,
+                    subsessions_updated: false,
+                    timestamp: now_utc_str(),
+                });
+        }
+    }
+
+    pub async fn emit_workspace_subsessions_updated(&self, workspace_id: &str) {
+        if let Ok(ws) = self.get_workspace(workspace_id).await {
+            let _ = self
+                .workspace_transition_events
+                .send(WorkspaceTransitionNotice {
+                    workspace_id: ws.workspace_id,
+                    epoch: ws.current_epoch,
+                    workspace_status: ws.status,
+                    pending_transition: ws.pending_transition,
+                    transition_updated: false,
+                    subsessions_updated: true,
                     timestamp: now_utc_str(),
                 });
         }

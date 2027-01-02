@@ -444,6 +444,10 @@ pub(crate) async fn destroy_ephemeral_draft_subsession(
             .await?;
     }
 
+    lease
+        .emit_workspace_subsessions_updated(&ws.workspace_id)
+        .await;
+
     Ok(true)
 }
 
@@ -848,6 +852,42 @@ pub(crate) async fn rollback_reviewing_managed_subsessions_for_review_item(
     rolled_back
 }
 
+async fn reconcile_terminal_managed_subsessions(lease: &TaskFlowRepo, workspace_id: &str) -> bool {
+    let Ok(subs) = lease.list_workspace_managed_subsessions(workspace_id).await else {
+        return false;
+    };
+    let mut promoted = false;
+    for sub in subs {
+        if !matches!(
+            sub.status,
+            ManagedSubsessionStatus::Pending
+                | ManagedSubsessionStatus::Running
+                | ManagedSubsessionStatus::ReworkRequested
+        ) {
+            continue;
+        }
+        let Ok(it) = lease.get_task_item(&sub.item_id).await else {
+            continue;
+        };
+        if matches!(
+            it.status,
+            TaskItemStatus::Completed | TaskItemStatus::Failed | TaskItemStatus::Skipped
+        ) && lease
+            .mark_managed_subsession_pending_review(
+                workspace_id,
+                &sub.subsession_id,
+                &sub.item_id,
+                it.last_error.as_deref(),
+            )
+            .await
+            .unwrap_or(false)
+        {
+            promoted = true;
+        }
+    }
+    promoted
+}
+
 async fn collect_orphan_git_subsession_keys(
     lease: &TaskFlowRepo,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
@@ -1005,6 +1045,8 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
 
     reconcile_main_reclaiming_drafts(&lease, &msg.workspace_id).await;
     reconcile_reviewing_managed_subsessions(&lease, &msg.workspace_id).await;
+    let promoted_terminal_subs =
+        reconcile_terminal_managed_subsessions(&lease, &msg.workspace_id).await;
 
     let mut swept_keys_set = BTreeSet::new();
     let active_drafts = lease
@@ -1202,6 +1244,11 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
     }
 
     let swept_destroyed_session_keys: Vec<String> = swept_keys_set.into_iter().collect();
+    if promoted_terminal_subs || !swept_destroyed_session_keys.is_empty() {
+        lease
+            .emit_workspace_subsessions_updated(&msg.workspace_id)
+            .await;
+    }
     if msg.destroy_only {
         let status = if swept_destroyed_session_keys.is_empty() {
             "NOOP"
@@ -1532,6 +1579,9 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
 
     match wake_res {
         Ok(MainWakeOutcome::Dispatched(review_item_id)) => {
+            lease
+                .emit_workspace_subsessions_updated(&msg.workspace_id)
+                .await;
             Ok(ReclaimWorkspaceSubsessionsResponse {
                 workspace_id: msg.workspace_id,
                 triggered_main_reclaim_draft_ids: claimed_ids,
@@ -3323,7 +3373,10 @@ async fn trigger_main_review_for_managed_subsessions_locked(
     .await;
 
     match wake_res {
-        Ok(MainWakeOutcome::Dispatched(review_item_id)) => Some(review_item_id),
+        Ok(MainWakeOutcome::Dispatched(review_item_id)) => {
+            lease.emit_workspace_subsessions_updated(workspace_id).await;
+            Some(review_item_id)
+        }
         Ok(MainWakeOutcome::Deferred(_)) | Err(_) => {
             if created_new_item {
                 let _ = lease.delete_task_item(&item.item_id).await;
@@ -3385,14 +3438,18 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
             TaskItemStatus::Completed | TaskItemStatus::Failed | TaskItemStatus::Skipped
         )
     {
-        let _ = lease
+        let promoted = lease
             .mark_managed_subsession_pending_review(
                 workspace_id,
                 &sub.subsession_id,
                 trigger_item_id,
                 item_error,
             )
-            .await;
+            .await
+            .unwrap_or(false);
+        if promoted {
+            lease.emit_workspace_subsessions_updated(workspace_id).await;
+        }
         Box::pin(trigger_main_review_for_managed_subsessions(
             repo_handle,
             git_handle,
@@ -3514,6 +3571,22 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
         should_reclaim = true;
     }
 
+    if !should_reclaim
+        && lease
+            .list_workspace_managed_subsessions(workspace_id)
+            .await
+            .is_ok_and(|list| {
+                list.iter().any(|s| {
+                    matches!(
+                        s.status,
+                        ManagedSubsessionStatus::Accepted | ManagedSubsessionStatus::Cancelled
+                    )
+                })
+            })
+    {
+        should_reclaim = true;
+    }
+
     if should_reclaim {
         let _ = Box::pin(reclaim_workspace_subsessions_inner(
             repo_handle,
@@ -3562,14 +3635,18 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
             .find_managed_subsession_by_item_id(workspace_id, active_item_id)
             .await
         {
-            let _ = lease
+            let promoted = lease
                 .mark_managed_subsession_pending_review(
                     workspace_id,
                     &sub.subsession_id,
                     active_item_id,
                     last_error,
                 )
-                .await;
+                .await
+                .unwrap_or(false);
+            if promoted {
+                lease.emit_workspace_subsessions_updated(workspace_id).await;
+            }
             Box::pin(trigger_main_review_for_managed_subsessions(
                 repo_handle,
                 git_handle,
@@ -3639,6 +3716,22 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
                         Some(SubsessionReclaimStatus::Reclaimed)
                             | Some(SubsessionReclaimStatus::PendingMainReclaim)
                             | Some(SubsessionReclaimStatus::MainReclaiming)
+                    )
+                })
+            })
+    {
+        should_reclaim = true;
+    }
+
+    if !should_reclaim
+        && lease
+            .list_workspace_managed_subsessions(workspace_id)
+            .await
+            .is_ok_and(|list| {
+                list.iter().any(|s| {
+                    matches!(
+                        s.status,
+                        ManagedSubsessionStatus::Accepted | ManagedSubsessionStatus::Cancelled
                     )
                 })
             })

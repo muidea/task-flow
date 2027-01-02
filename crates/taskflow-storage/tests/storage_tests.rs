@@ -33561,3 +33561,229 @@ async fn commit_authoritative_state_upgrades_control_reconcile_placeholder_witho
     assert_eq!(ws_final.head_commit_sha.as_deref(), Some(sha4.as_str()));
     assert_eq!(ws_final.context_revision, 4);
 }
+
+#[tokio::test]
+async fn list_workspaces_with_pending_subsession_work_covers_unpurged_and_terminal_managed_subs() {
+    use std::time::Duration;
+    use taskflow_proto::ManagedSubsessionStatus;
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    let mut sub_rx = repo.subscribe_workspace_transition_changes();
+
+    let make_ws_with_sub = |name: &str, sub_id: &str, sk: &str| {
+        let name = name.to_string();
+        let sub_id = sub_id.to_string();
+        let sk = sk.to_string();
+        let repo = repo.clone();
+        async move {
+            let (ws, _) = repo
+                .create_workspace(
+                    CreateWorkspaceRequest {
+                        workspace_id: None,
+                        name,
+                        owner_group: "qa".into(),
+                        common_goal: "test pending subsession work scan".into(),
+                        retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                        git_source: GitRepoSource::BuiltinManaged {
+                            base_ref: "main".into(),
+                        },
+                        default_input_timeout: Default::default(),
+                        allow_auto_plan_mutation: false,
+                        priority: TaskPriority::P2,
+                        required_slots: 1,
+                        disk_quota_mb: 128,
+                        affinity_tags: vec![],
+                        routing_keywords: vec![],
+                        assigned_node_id: None,
+                        work_dir: None,
+                        seed_files: vec![],
+                        process_data_store: None,
+                        resource_bindings: vec![],
+                        governance_bindings: vec![],
+                        default_acp_profile: None,
+                        default_acp_model: None,
+                        default_acp_thought_level: None,
+                        acp_llm_endpoint_resource_id: None,
+                        acp_llm_extra_endpoint_resource_ids: vec![],
+                        context_manifest: None,
+                        auto_review_override: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let task = repo
+                .create_work_task(
+                    &ws.workspace_id,
+                    CreateWorkTaskRequest {
+                        task_id: None,
+                        seq_order: Some(1),
+                        name: "Sub Task".into(),
+                        goal_description: "sub".into(),
+                        priority: TaskPriority::P2,
+                        task_params: json!({}),
+                    },
+                )
+                .await
+                .unwrap();
+            let item = repo
+                .create_task_item(
+                    &ws.workspace_id,
+                    &task.task_id,
+                    CreateTaskItemRequest {
+                        item_id: None,
+                        step_index: Some(1),
+                        depends_on: vec![],
+                        name: "Sub Item".into(),
+                        exec_type: "PROCESS".into(),
+                        driver_mode: ExecutionDriverMode::AcpAgent,
+                        driver_config: Some(json!({
+                            "agent_profile": "agy",
+                            "session_key": sk,
+                            "session_mode": "SINGLE_TURN",
+                            "prompt": "sub work",
+                        })),
+                        exec_command: String::new(),
+                        quiesce_hook_cmd: None,
+                        env_overrides: Default::default(),
+                        resumable: true,
+                        cross_platform: true,
+                    },
+                )
+                .await
+                .unwrap();
+            let sub = repo
+                .create_managed_subsession(taskflow_storage::CreateManagedSubsessionRecord {
+                    subsession_id: sub_id,
+                    workspace_id: ws.workspace_id.clone(),
+                    session_key: sk,
+                    parent_session_key: "main".into(),
+                    title: "Sub".into(),
+                    goal: "goal".into(),
+                    context_brief: String::new(),
+                    context_files: vec![],
+                    focus_repos: vec![],
+                    task_id: task.task_id,
+                    item_id: item.item_id.clone(),
+                })
+                .await
+                .unwrap();
+            (ws, item, sub)
+        }
+    };
+
+    let (ws_acc, _it_acc, sub_acc) = make_ws_with_sub("WS-ACC", "SUB-ACC", "sub-acc").await;
+    let (ws_can, _it_can, sub_can) = make_ws_with_sub("WS-CAN", "SUB-CAN", "sub-can").await;
+    let (ws_done, it_done, sub_done) = make_ws_with_sub("WS-DONE", "SUB-DONE", "sub-done").await;
+    let (ws_skip, it_skip, sub_skip) = make_ws_with_sub("WS-SKIP", "SUB-SKIP", "sub-skip").await;
+    let (ws_fail_fresh, it_ff, sub_ff) = make_ws_with_sub("WS-FF", "SUB-FF", "sub-ff").await;
+    let (ws_fail_old, it_fo, sub_fo) = make_ws_with_sub("WS-FO", "SUB-FO", "sub-fo").await;
+    let (ws_dest, _it_dest, sub_dest) = make_ws_with_sub("WS-DEST", "SUB-DEST", "sub-dest").await;
+
+    repo.mark_managed_subsession_accepted(&ws_acc.workspace_id, &sub_acc.subsession_id, Some("ok"))
+        .await
+        .unwrap();
+    repo.mark_managed_subsession_cancelled(
+        &ws_can.workspace_id,
+        &sub_can.subsession_id,
+        Some("no"),
+    )
+    .await
+    .unwrap();
+    assert!(
+        repo.mark_managed_subsession_running(&ws_done.workspace_id, &sub_done.subsession_id)
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE task_items SET status = 'COMPLETED' WHERE item_id = ?")
+        .bind(&it_done.item_id)
+        .execute(repo.pool())
+        .await
+        .unwrap();
+    assert!(
+        repo.mark_managed_subsession_running(&ws_skip.workspace_id, &sub_skip.subsession_id)
+            .await
+            .unwrap()
+    );
+    repo.apply_task_item_action(&it_skip.item_id, TaskItemAction::Skip, Some("skip"))
+        .await
+        .unwrap();
+    assert!(
+        repo.mark_managed_subsession_running(&ws_fail_fresh.workspace_id, &sub_ff.subsession_id)
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE task_items SET status = 'FAILED' WHERE item_id = ?")
+        .bind(&it_ff.item_id)
+        .execute(repo.pool())
+        .await
+        .unwrap();
+    assert!(
+        repo.mark_managed_subsession_running(&ws_fail_old.workspace_id, &sub_fo.subsession_id)
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE task_items SET status = 'FAILED' WHERE item_id = ?")
+        .bind(&it_fo.item_id)
+        .execute(repo.pool())
+        .await
+        .unwrap();
+    let old_ts = (chrono::Utc::now() - chrono::Duration::seconds(30))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    sqlx::query("UPDATE workspace_managed_subsessions SET updated_at = ? WHERE subsession_id = ?")
+        .bind(&old_ts)
+        .bind(&sub_fo.subsession_id)
+        .execute(repo.pool())
+        .await
+        .unwrap();
+    let destroyed = repo
+        .mark_managed_subsession_destroyed(&ws_dest.workspace_id, &sub_dest.subsession_id)
+        .await
+        .unwrap();
+    assert_eq!(destroyed.status, ManagedSubsessionStatus::Destroyed);
+
+    let pending = repo
+        .list_workspaces_with_pending_subsession_work()
+        .await
+        .unwrap();
+    assert!(
+        pending.contains(&ws_acc.workspace_id),
+        "ACCEPTED must be scanned: {pending:?}"
+    );
+    assert!(
+        pending.contains(&ws_can.workspace_id),
+        "CANCELLED must be scanned: {pending:?}"
+    );
+    assert!(
+        pending.contains(&ws_done.workspace_id),
+        "RUNNING+COMPLETED must be scanned: {pending:?}"
+    );
+    assert!(
+        pending.contains(&ws_skip.workspace_id),
+        "RUNNING+SKIPPED must be scanned: {pending:?}"
+    );
+    assert!(
+        !pending.contains(&ws_fail_fresh.workspace_id),
+        "fresh RUNNING+FAILED within 10s grace must not race: {pending:?}"
+    );
+    assert!(
+        pending.contains(&ws_fail_old.workspace_id),
+        "aged RUNNING+FAILED beyond 10s grace must be scanned: {pending:?}"
+    );
+    assert!(
+        !pending.contains(&ws_dest.workspace_id),
+        "DESTROYED must not be scanned: {pending:?}"
+    );
+
+    // Verify emit_workspace_subsessions_updated sends transition_updated=false, subsessions_updated=true
+    repo.emit_workspace_subsessions_updated(&ws_acc.workspace_id)
+        .await;
+    let notice = tokio::time::timeout(Duration::from_secs(2), sub_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(notice.workspace_id, ws_acc.workspace_id);
+    assert!(!notice.transition_updated);
+    assert!(notice.subsessions_updated);
+}

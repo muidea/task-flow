@@ -13177,25 +13177,107 @@ function ingestSessionUpdate(rec, opts = {}) {
     if (!fromHistory && Array.isArray(lc.snapshot?.sessions)) {
       lc.snapshot.sessions = lc.snapshot.sessions.filter(s => s.session_key !== skey);
     }
-    if (!fromHistory && skey === lc.sessionKey) {
+    const patchSessionItemsCompleted = targetSk => {
+      if (!Array.isArray(lc.detail?.items)) return;
+      lc.detail.items.forEach(it => {
+        if (
+          it &&
+          it.driver_mode === 'ACP_AGENT' &&
+          (it.driver_config?.session_key || 'main') === targetSk &&
+          ['RUNNING', 'AWAITING_INPUT'].includes(it.status)
+        ) {
+          it.status = 'COMPLETED';
+        }
+      });
+    };
+    const otherSessionRunning =
+      !fromHistory &&
+      Boolean(
+        (Array.isArray(lc.snapshot?.sessions) &&
+          lc.snapshot.sessions.some(
+            s =>
+              s?.session_key !== skey &&
+              !isReviewSubsessionKey(s?.session_key) &&
+              String(s?.status || '').toUpperCase() === 'RUNNING'
+          )) ||
+          (Array.isArray(lc.detail?.items) &&
+            lc.detail.items.some(
+              it =>
+                it &&
+                !isAutoReviewItem(it) &&
+                (it.driver_mode !== 'ACP_AGENT' ||
+                  (it.driver_config?.session_key || 'main') !== skey) &&
+                ['RUNNING', 'AWAITING_INPUT'].includes(it.status)
+            ))
+      );
+    const hasBlockingReview = !fromHistory && isReviewCycleBlocking(lc.detail?.active_review_cycle);
+    if (!fromHistory && payload?.destroyed === true && skey !== 'main' && isEphemeralDraftSessionKey(skey)) {
+      closeOpenTurnsInSessionBucket(lc, skey, { failed: false });
+      patchSessionItemsCompleted(skey);
+      if (skey === lc.sessionKey) {
+        lc.turnStreaming = false;
+        resetAcpTurnTimingState();
+      }
+      pruneDestroyedEphemeralSubSessions(lc);
+      renderWorkspaceConsoleControls();
+      renderConsoleSubSessionsBar();
+      syncWorkspaceConsoleHeaderMeta();
+      renderAcpStatusIndicators();
+      if (lc.wsId) {
+        scheduleConsoleDetailRefresh(lc.wsId, 120);
+      }
+    } else if (!fromHistory && skey === lc.sessionKey) {
       lc.turnStreaming = false;
-      lc._localTurnEndedAt = Date.now();
-      lc._localTurnEndedItemId = rec.item_id || lc.activeItemId || null;
       resetAcpTurnTimingState();
       closeOpenTurnsInSessionBucket(lc, skey, { failed: false });
-      markAcpRuntimeIdleInMemory(lc, {
-        sessionKey: skey,
-        workspaceStatus: 'IDLE',
-        itemStatus: 'COMPLETED',
-      });
+      if (!otherSessionRunning && !hasBlockingReview) {
+        lc._localTurnEndedAt = Date.now();
+        lc._localTurnEndedItemId = rec.item_id || lc.activeItemId || null;
+        if (skey !== 'main') {
+          const holdKind = shouldHoldPostTurnTransitionOnLocalEnd(
+            lc,
+            getConsoleWorkspace(),
+            payload,
+            skey
+          );
+          if (holdKind) {
+            setConsolePostTurnTransition(lc, holdKind, lc.wsId);
+          } else {
+            clearConsolePostTurnTransition(lc);
+          }
+        }
+        markAcpRuntimeIdleInMemory(lc, {
+          sessionKey: skey,
+          workspaceStatus: 'IDLE',
+          itemStatus: 'COMPLETED',
+        });
+      } else {
+        patchSessionItemsCompleted(skey);
+      }
+      renderWorkspaceConsoleControls();
+      renderConsoleSubSessionsBar();
+      syncWorkspaceConsoleHeaderMeta();
+      renderAcpStatusIndicators();
+      if (skey !== 'main' && lc.wsId) {
+        scheduleConsoleDetailRefresh(lc.wsId, 200);
+      }
     } else if (!fromHistory && isReviewSubsessionKey(skey)) {
       closeOpenTurnsInSessionBucket(lc, skey, { failed: Boolean(payload?.error) });
-    }
-    if (!fromHistory) {
       renderConsoleSubSessionsBar();
-      if (skey !== 'main' && lc.wsId) {
-        scheduleSubSessionDetailRefresh(lc.wsId);
+      if (lc.wsId) {
+        scheduleConsoleDetailRefresh(lc.wsId, 200);
       }
+    } else if (!fromHistory && skey !== 'main') {
+      closeOpenTurnsInSessionBucket(lc, skey, { failed: false });
+      patchSessionItemsCompleted(skey);
+      renderWorkspaceConsoleControls();
+      renderConsoleSubSessionsBar();
+      renderAcpStatusIndicators();
+      if (lc.wsId) {
+        scheduleConsoleDetailRefresh(lc.wsId, 200);
+      }
+    } else if (!fromHistory) {
+      renderConsoleSubSessionsBar();
     }
     return;
   }
@@ -13495,7 +13577,13 @@ function ingestSessionUpdate(rec, opts = {}) {
       lc.turnStreaming = true;
       lc.activeTurnStartedAt = turn.startedAt || new Date().toISOString();
     }
-    if (!fromHistory && skey !== 'main' && !isReviewSubsessionKey(skey)) {
+    if (!fromHistory && !activeRecall && !isReviewSubsessionKey(skey) && skey !== lc.sessionKey) {
+      upsertConsoleSnapshotSessionStatus(lc, skey, 'RUNNING', rec);
+      renderWorkspaceConsoleControls();
+      renderAcpStatusIndicators();
+      renderConsoleSubSessionsBar();
+      if (lc.wsId) scheduleSubSessionDetailRefresh(lc.wsId);
+    } else if (!fromHistory && skey !== 'main' && !isReviewSubsessionKey(skey)) {
       renderConsoleSubSessionsBar();
       if (lc.wsId) scheduleSubSessionDetailRefresh(lc.wsId);
     }
@@ -13682,6 +13770,23 @@ function ingestSessionUpdate(rec, opts = {}) {
       renderAcpStatusIndicators();
     } else if (!fromHistory && isReviewSubsessionKey(skey)) {
       closeOpenTurnsInSessionBucket(lc, skey, { failed: isEffectiveError });
+    } else if (!fromHistory && skey !== lc.sessionKey) {
+      closeOpenTurnsInSessionBucket(lc, skey, { failed: isEffectiveError });
+      upsertConsoleSnapshotSessionStatus(
+        lc,
+        skey,
+        isEffectiveError ? 'FAILED' : 'SESSION_IDLE',
+        rec
+      );
+      if (rec.item_id && Array.isArray(lc.detail?.items)) {
+        const target = lc.detail.items.find(it => it?.item_id === rec.item_id);
+        if (target && ['RUNNING', 'AWAITING_INPUT'].includes(target.status)) {
+          target.status = isEffectiveError ? 'FAILED' : 'SESSION_IDLE';
+        }
+      }
+      renderWorkspaceConsoleControls();
+      renderAcpStatusIndicators();
+      renderConsoleSubSessionsBar();
     }
     if (!fromHistory && skey !== 'main' && !isReviewSubsessionKey(skey)) {
       renderConsoleSubSessionsBar();
@@ -16730,6 +16835,7 @@ function renderWorkspaceConsoleControls() {
         list.map(it => managedSubByItem.get(it.item_id)).find(Boolean) ||
         managedSubByKey.get(k) ||
         null;
+      const blockingReviewCycle = findBlockingReviewCycleForSubSession(lc, k, list);
       const hasQueuedForKey = (lc.queuedPrompts || []).some(
         q => normalizeQueuedPromptItem(q).sessionKey === k
       );
@@ -16741,10 +16847,27 @@ function renderWorkspaceConsoleControls() {
           list,
           bucket,
           hasQueuedForKey,
-          managedSub
+          managedSub,
+          blockingReviewCycle
         )
       ) {
         return true;
+      }
+      if (blockingReviewCycle) return false;
+      if (
+        managedSub &&
+        ['PENDING', 'RUNNING', 'PENDING_MAIN_REVIEW', 'REVIEWING', 'REWORK_REQUESTED', 'ACCEPTED'].includes(
+          managedSub.status
+        )
+      ) {
+        return false;
+      }
+      if (
+        linkedDraft &&
+        linkedDraft.status === 'DISPATCHED' &&
+        linkedDraft.subsession_reclaim_status !== 'DESTROYED'
+      ) {
+        return false;
       }
       const hasNonTerminalItem = list.some(it =>
         !['COMPLETED', 'FAILED', 'SKIPPED'].includes(it.status)
@@ -16766,6 +16889,7 @@ function renderWorkspaceConsoleControls() {
         list.map(it => managedSubByItem.get(it.item_id)).find(Boolean) ||
         managedSubByKey.get(k) ||
         null;
+      const blockingReviewCycle = findBlockingReviewCycleForSubSession(lc, k, list);
       const liveSess = liveSessKeys.has(k) ? { session_key: k } : null;
       const hasQueuedForKey = (lc.queuedPrompts || []).some(
         q => normalizeQueuedPromptItem(q).sessionKey === k
@@ -16778,7 +16902,8 @@ function renderWorkspaceConsoleControls() {
           list,
           lc.turnsBySession[k],
           hasQueuedForKey,
-          managedSub
+          managedSub,
+          blockingReviewCycle
         )
       ) {
         return;
@@ -16788,9 +16913,25 @@ function renderWorkspaceConsoleControls() {
     });
     const fmtOpt = (k, closed) => {
       const cnt = resolveSessionDisplayTurnCount(k);
+      const list = acpItemsByKey.get(k) || [];
+      const linkedDraft =
+        list.map(it => draftByItemObj.get(it.item_id)).find(Boolean) ||
+        draftBySessionKey.get(k) ||
+        null;
+      const managedSub =
+        list.map(it => managedSubByItem.get(it.item_id)).find(Boolean) ||
+        managedSubByKey.get(k) ||
+        null;
+      const blockingReviewCycle = findBlockingReviewCycleForSubSession(lc, k, list);
+      const statusTag = resolveSessionDropdownStatusTag(
+        closed,
+        managedSub,
+        linkedDraft,
+        blockingReviewCycle
+      );
       const suffixParts = [];
       if (cnt) suffixParts.push(`${cnt} 轮`);
-      if (closed) suffixParts.push('已结束');
+      if (statusTag) suffixParts.push(statusTag);
       const suffix = suffixParts.length ? ` (${suffixParts.join(' · ')})` : '';
       return `<option value="${esc(k)}">${esc(k)}${suffix}</option>`;
     };
@@ -18756,53 +18897,76 @@ function syncLiveConsoleInteractiveState() {
   renderConsoleSubSessionsBar();
 }
 
-let _subSessionDetailRefreshTimer = null;
-function scheduleSubSessionDetailRefresh(wsId) {
+function scheduleSubSessionDetailRefresh(wsId, delayMs = 250) {
   if (!wsId) return;
-  const lc = state.liveConsole;
-  if (_subSessionDetailRefreshTimer) clearTimeout(_subSessionDetailRefreshTimer);
-  _subSessionDetailRefreshTimer = setTimeout(async () => {
-    _subSessionDetailRefreshTimer = null;
-    if (state.liveConsole !== lc || !lc.open || lc.wsId !== wsId) return;
-    const reqSeq = (lc._detailReqSeq = (lc._detailReqSeq || 0) + 1);
-    try {
-      const [detail, snap] = await Promise.all([
-        api.getWorkspaceDetail(wsId, { compact: true }),
-        api.getWorkspaceRuntime(wsId, 50).catch(() => null),
-      ]);
-      if (
-        state.liveConsole !== lc ||
-        !lc.open ||
-        lc.wsId !== wsId ||
-        lc._detailReqSeq !== reqSeq
-      ) {
-        return;
-      }
-      if (detail) {
-        if (
-          detail.workspace &&
-          Object.prototype.hasOwnProperty.call(detail.workspace, 'version') &&
-          !Object.prototype.hasOwnProperty.call(detail.workspace, 'activating')
-        ) {
-          detail.workspace = { ...detail.workspace, activating: false };
-        }
-        lc.detail = detail;
-        lc._lastDetailFetchedAt = Date.now();
-        if (detail.workspace) {
-          syncWorkspaceRecordImmutably(detail.workspace);
-          lc._lastSyncedWsSig = computeConsoleWorkspaceSyncSig(detail.workspace);
-        }
-        if (Array.isArray(detail.queued_turns)) {
-          syncConsoleQueuedTurnsFromServer(wsId, detail.queued_turns, { skipRender: true });
-        }
-      }
-      if (snap) lc.snapshot = snap;
-      reconcileConsoleDetailItemsWithSnapshot(lc, lc.detail, lc.snapshot);
-      renderWorkspaceConsoleControls();
-      renderConsoleQueuedItemsBar();
-      renderConsoleSubSessionsBar();
-    } catch (_) {}
-  }, 350);
+  scheduleConsoleDetailRefresh(wsId, delayMs);
+}
+
+function findBlockingReviewCycleForSubSession(lc, sk, itemsForKey = []) {
+  const cyc = lc?.detail?.active_review_cycle;
+  if (!cyc || !isReviewCycleBlocking(cyc)) return null;
+  const cleanSk = String(sk || '').trim();
+  if (cleanSk && String(cyc.source_session_key || '').trim() === cleanSk) {
+    return cyc;
+  }
+  if (
+    Array.isArray(itemsForKey) &&
+    itemsForKey.some(
+      it =>
+        it &&
+        (it.item_id === cyc.source_item_id || it.item_id === cyc.current_remediate_item_id)
+    )
+  ) {
+    return cyc;
+  }
+  return null;
+}
+
+function resolveSessionDropdownStatusTag(closed, managedSub, linkedDraft, blockingReviewCycle) {
+  if (blockingReviewCycle) return '评审中';
+  if (managedSub?.status === 'PENDING_MAIN_REVIEW' || managedSub?.status === 'REVIEWING') {
+    return '待验收';
+  }
+  if (managedSub?.status === 'ACCEPTED') return '清理中';
+  if (
+    linkedDraft?.status === 'DISPATCHED' &&
+    linkedDraft?.subsession_reclaim_status !== 'DESTROYED' &&
+    ['PENDING_MAIN_RECLAIM', 'MAIN_RECLAIMING', 'RECLAIMED'].includes(
+      linkedDraft?.subsession_reclaim_status || ''
+    )
+  ) {
+    return '待验收';
+  }
+  return closed ? '已结束' : '';
+}
+
+function upsertConsoleSnapshotSessionStatus(lc, sessionKey, status, rec = null) {
+  if (!lc || !sessionKey || isReviewSubsessionKey(sessionKey)) return;
+  if (!lc.snapshot) {
+    lc.snapshot = { workspace_id: lc.wsId || '', sessions: [] };
+  }
+  if (!Array.isArray(lc.snapshot.sessions)) {
+    lc.snapshot.sessions = [];
+  }
+  const cleanSk = String(sessionKey).trim();
+  const nextStatus = String(status || '').toUpperCase();
+  const existing = lc.snapshot.sessions.find(s => String(s?.session_key || '').trim() === cleanSk);
+  if (existing) {
+    existing.status = nextStatus;
+    if (rec?.item_id) existing.active_item_id = rec.item_id;
+    if (rec?.timestamp) existing.last_activity_at = rec.timestamp;
+    if (rec?.turn_index && Number(rec.turn_index) > Number(existing.turn_count || 0)) {
+      existing.turn_count = Number(rec.turn_index);
+    }
+  } else {
+    lc.snapshot.sessions.push({
+      session_key: cleanSk,
+      status: nextStatus,
+      active_item_id: rec?.item_id || null,
+      last_activity_at: rec?.timestamp || new Date().toISOString(),
+      turn_count: Number(rec?.turn_index || 0) || 1,
+    });
+  }
 }
 
 async function switchConsoleSession(sessionKey) {
@@ -18863,6 +19027,10 @@ async function switchConsoleSession(sessionKey) {
   renderWorkspaceConsoleControls();
   renderConsoleOutput();
   renderConsoleSubSessionsBar();
+  syncWorkspaceConsoleHeaderMeta();
+  renderAcpStatusIndicators();
+  renderConsoleReviewBarrierBar();
+  renderConsoleQueuedItemsBar();
   if (targetWsId && lc.channel === 'acp' && lc.agentProfile) {
     void fetchWorkspaceAcpProfileOptionsAsync(targetWsId, lc.agentProfile);
   }
@@ -18880,7 +19048,8 @@ function isDestroyedEphemeralSubSession(
   itemsForKey,
   bucket,
   hasQueuedForKey = false,
-  managedSub = null
+  managedSub = null,
+  blockingReviewCycle = null
 ) {
   if (!sk || sk === 'main' || !isEphemeralDraftSessionKey(sk)) return false;
   if (
@@ -18899,6 +19068,7 @@ function isDestroyedEphemeralSubSession(
   );
   if (hasLiveOrQueued) return false;
   if (managedSub && !['DESTROYED', 'CANCELLED'].includes(managedSub.status)) return false;
+  if (blockingReviewCycle) return false;
   if (!linkedDraft) return true;
   if (['COMPLETED', 'ARCHIVED', 'MERGED'].includes(linkedDraft.status)) return true;
   return false;
@@ -18992,6 +19162,7 @@ function pruneDestroyedEphemeralSubSessions(lc) {
       null;
     const liveSess = liveByKey.get(sk) || null;
     const bucket = lc.turnsBySession?.[sk] || null;
+    const blockingReviewCycle = findBlockingReviewCycleForSubSession(lc, sk, list);
     if (
       isDestroyedEphemeralSubSession(
         sk,
@@ -19000,7 +19171,8 @@ function pruneDestroyedEphemeralSubSessions(lc) {
         list,
         bucket,
         queuedKeys.has(sk),
-        managedSub
+        managedSub,
+        blockingReviewCycle
       )
     ) {
       if (lc.turnsBySession && lc.turnsBySession[sk]) {
@@ -19104,7 +19276,19 @@ function collectWorkspaceSubSessions() {
       (latestItem && managedSubByItem.get(latestItem.item_id)) ||
       managedSubByKey.get(sk) ||
       null;
-    if (isDestroyedEphemeralSubSession(sk, linkedDraft, liveSess, list, bucket, false, managedSub)) {
+    const blockingReviewCycle = findBlockingReviewCycleForSubSession(lc, sk, list);
+    if (
+      isDestroyedEphemeralSubSession(
+        sk,
+        linkedDraft,
+        liveSess,
+        list,
+        bucket,
+        false,
+        managedSub,
+        blockingReviewCycle
+      )
+    ) {
       return;
     }
     const draftId =
@@ -19118,22 +19302,28 @@ function collectWorkspaceSubSessions() {
     const liveSt = String(liveSess?.status || '').toUpperCase();
     const isRunning = itemSt === 'RUNNING' || liveSt === 'RUNNING';
     const isAwaitingInput = itemSt === 'AWAITING_INPUT';
-    const isQueued = ['READY', 'PENDING', 'PAUSED'].includes(itemSt);
+    const isQueued =
+      ['READY', 'PENDING', 'PAUSED'].includes(itemSt) ||
+      (isManagedSub && managedSub?.status === 'REWORK_REQUESTED');
     const isFailed = itemSt === 'FAILED';
     const isManagedAwaitingReview =
       isManagedSub &&
-      (managedSub?.status === 'PENDING_MAIN_REVIEW' || managedSub?.status === 'REVIEWING');
+      (['PENDING_MAIN_REVIEW', 'REVIEWING', 'ACCEPTED'].includes(managedSub?.status) ||
+        (managedSub &&
+          ['RUNNING', 'PENDING', 'REWORK_REQUESTED'].includes(managedSub.status) &&
+          itemSt === 'COMPLETED'));
     const isAwaitingReview =
       !isRunning &&
       !isAwaitingInput &&
       !isQueued &&
       !isFailed &&
+      !blockingReviewCycle &&
       (isManagedAwaitingReview ||
         (Boolean(draftId) &&
           linkedDraft?.status === 'DISPATCHED' &&
           (itemSt === 'COMPLETED' || itemSt === 'SESSION_IDLE' || !liveSess)));
     const hasLiveSession = Boolean(liveSess && !isRunning);
-    const isIdleLive = !isAwaitingReview && (hasLiveSession || itemSt === 'SESSION_IDLE');
+    const isIdleLive = !isAwaitingReview && !blockingReviewCycle && (hasLiveSession || itemSt === 'SESSION_IDLE');
 
     let stateCode = 'closed';
     let sortRank = 60;
@@ -19143,6 +19333,9 @@ function collectWorkspaceSubSessions() {
     } else if (isRunning) {
       stateCode = 'running';
       sortRank = 20;
+    } else if (blockingReviewCycle) {
+      stateCode = 'reviewing';
+      sortRank = 22;
     } else if (isAwaitingReview) {
       stateCode = 'awaiting_review';
       sortRank = 25;
@@ -19196,6 +19389,8 @@ function collectWorkspaceSubSessions() {
       managedStatus: managedSub?.status || '',
       managedDecision: managedSub?.review_decision || '',
       managedSubsessionId: managedSub?.subsession_id || '',
+      reviewCycleStatus: blockingReviewCycle?.status || '',
+      reviewCycleId: blockingReviewCycle?.cycle_id || '',
       lastActivityAt,
       eventCount,
       focusRepos,
@@ -19270,6 +19465,7 @@ function renderConsoleSubSessionsBar() {
   const wsStatus = ws?.status || lc.wsStatus || '';
   const wsBlockedOrPaused = ['PAUSED', 'BLOCKED', 'MIGRATING', 'COMPLETED'].includes(wsStatus);
   const runningCnt = rows.filter(r => r.stateCode === 'running' || r.stateCode === 'awaiting_input').length;
+  const reviewingCnt = rows.filter(r => r.stateCode === 'reviewing').length;
   const idleLiveRows = rows.filter(r => r.stateCode === 'idle_live');
   const queuedCnt = rows.filter(r => r.stateCode === 'queued').length;
   const reviewCnt = rows.filter(r => r.stateCode === 'awaiting_review').length;
@@ -19281,6 +19477,7 @@ function renderConsoleSubSessionsBar() {
 
   const summaryChips = [];
   if (runningCnt) summaryChips.push(`<span class="px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 font-semibold">${runningCnt} 运行中</span>`);
+  if (reviewingCnt) summaryChips.push(`<span class="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-semibold">${reviewingCnt} 评审中</span>`);
   if (idleLiveRows.length) summaryChips.push(`<span class="px-1.5 py-0.5 rounded-full bg-cyan-100 text-cyan-900 border border-cyan-300 font-semibold">${idleLiveRows.length} 驻留空闲</span>`);
   if (queuedCnt) summaryChips.push(`<span class="px-1.5 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-200 font-semibold">${queuedCnt} 待执行</span>`);
   if (reviewCnt) summaryChips.push(`<span class="px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold">${reviewCnt} 待验收</span>`);
@@ -19293,6 +19490,10 @@ function renderConsoleSubSessionsBar() {
         return '<span class="px-1.5 py-0.5 rounded-full bg-violet-100 text-violet-800 border border-violet-300 font-semibold">等待审批</span>';
       case 'running':
         return '<span class="px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 font-semibold">运行中</span>';
+      case 'reviewing':
+        return r.reviewCycleStatus === 'AWAITING_HUMAN'
+          ? '<span class="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-semibold" title="关联独立只读评审已暂停等待人工处理">评审待人工处理</span>'
+          : '<span class="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-semibold" title="独立只读评审子会话正在核查改动">只读评审中</span>';
       case 'idle_live':
         return '<span class="px-1.5 py-0.5 rounded-full bg-cyan-100 text-cyan-900 border border-cyan-300 font-semibold" title="子会话进程驻留中，可继续对话或立即回收">驻留空闲</span>';
       case 'queued':
@@ -19300,9 +19501,11 @@ function renderConsoleSubSessionsBar() {
       case 'failed':
         return '<span class="px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300 font-semibold">执行失败</span>';
       case 'awaiting_review':
-        return r.isManagedSub
-          ? '<span class="px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold" title="受控子会话已执行完毕，等待 main 主会话验收">待验收</span>'
-          : '<span class="px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold" title="子会话进程已回收，来源草案等待人工验收">已回收 · 待验收</span>';
+        return r.isManagedSub && r.managedStatus === 'ACCEPTED'
+          ? '<span class="px-1.5 py-0.5 rounded-full bg-teal-50 text-teal-800 border border-teal-200 font-semibold" title="受控子会话已验收通过，正在自动清理会话资源">已验收 · 清理中</span>'
+          : r.isManagedSub
+            ? '<span class="px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold" title="受控子会话已执行完毕，等待 main 主会话验收">待验收</span>'
+            : '<span class="px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold" title="子会话进程已回收，来源草案等待人工验收">已回收 · 待验收</span>';
       default:
         return r.managedDecision === 'CANCEL' || r.managedStatus === 'CANCELLED'
           ? '<span class="px-1.5 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 font-semibold">已作废</span>'
@@ -21421,10 +21624,16 @@ async function connectConsoleSse(isRetry = false) {
           syncWorkspaceConsoleHeaderMeta();
           renderAcpStatusIndicators();
           renderConsoleReviewBarrierBar();
-          if (!nextPt) {
-            scheduleConsoleDetailRefresh(wsId, 120);
+          if (!nextPt || data.subsessions_updated) {
+            scheduleConsoleDetailRefresh(wsId, data.subsessions_updated ? 80 : 120);
           }
           scheduleConsoleRender();
+          return;
+        }
+        if (data.subsessions_updated) {
+          scheduleConsoleDetailRefresh(wsId, 80);
+          scheduleConsoleHarvestAuditRefresh(wsId, 250, { refresh: true });
+          scheduleRefreshData(200);
           return;
         }
         const prevActiveItemId = lc.activeItemId;
@@ -21798,10 +22007,6 @@ async function openLiveConsole(wsId, opts = {}) {
   cancelPendingAcpSubmit({ restore: false, silent: !switchedDifferentOpenWs });
   clearConsolePendingAttachments();
   clearConsoleDetailDelayTimer();
-  if (_subSessionDetailRefreshTimer) {
-    clearTimeout(_subSessionDetailRefreshTimer);
-    _subSessionDetailRefreshTimer = null;
-  }
   if (_consoleRenderTimerId) {
     clearTimeout(_consoleRenderTimerId);
     _consoleRenderTimerId = 0;
@@ -22193,10 +22398,6 @@ function closeLiveConsole(opts = {}) {
     clearTimeout(state.liveConsole._jumpBottomFallbackTimer);
     state.liveConsole._jumpBottomFallbackTimer = null;
   }
-  if (_subSessionDetailRefreshTimer) {
-    clearTimeout(_subSessionDetailRefreshTimer);
-    _subSessionDetailRefreshTimer = null;
-  }
   setWorkspaceConsoleGitPopoverOpen(false);
   closeAllWorkspaceSwitchers();
   if (_consoleRenderTimerId) {
@@ -22415,10 +22616,6 @@ function clearConsoleDetailDelayTimer() {
   _consoleDetailDelayAt = 0;
   clearConsoleGitStatusDelayTimer();
   clearConsoleHarvestAuditDelayTimer();
-  if (_subSessionDetailRefreshTimer) {
-    clearTimeout(_subSessionDetailRefreshTimer);
-    _subSessionDetailRefreshTimer = null;
-  }
 }
 
 function scheduleConsoleDetailRefresh(wsId, delayMs = 250) {
