@@ -33492,6 +33492,12 @@ async fn commit_authoritative_state_upgrades_control_reconcile_placeholder_witho
     )
     .await
     .unwrap();
+    assert_eq!(
+        repo.get_latest_workspace_state_commit_reason(&ws.workspace_id)
+            .await
+            .unwrap(),
+        Some(CommitReason::NodeQuiesce)
+    );
     let ws_rev4 = repo
         .record_workspace_file_commit(
             &ws.workspace_id,
@@ -33506,6 +33512,18 @@ async fn commit_authoritative_state_upgrades_control_reconcile_placeholder_witho
         .await
         .unwrap();
     assert_eq!(ws_rev4.context_revision, 4);
+    assert_eq!(
+        repo.get_latest_workspace_state_commit_reason(&ws.workspace_id)
+            .await
+            .unwrap(),
+        Some(CommitReason::ManualEdit)
+    );
+    assert_eq!(
+        repo.get_latest_workspace_state_commit_reason("WS-NO-SUCH-STATES")
+            .await
+            .unwrap(),
+        None
+    );
 
     let (st_b, applied_b) = repo
         .commit_authoritative_state_with_item_applied(

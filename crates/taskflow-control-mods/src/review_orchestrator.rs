@@ -2317,7 +2317,7 @@ pub fn build_review_remediation_prompt(
             out.push_str(&format!("## 人工补充指令\n{redacted_note}\n\n"));
         }
     }
-    out.push_str("注意：切勿引入新 Cargo 依赖或无关重构；修复后请确认 `REQUIRED` 门禁全绿。\n");
+    out.push_str("注意：切勿引入新 Cargo 依赖或无关重构；修复后请确认 `REQUIRED` 门禁全绿（工作区已启用的 AgentManagedGuards 会在本轮结束后自动执行，轮内请优先对直接修改的包/测试文件运行定向验证，避免轮末重复执行全仓自动门禁测试或构建）。\n");
     out
 }
 
@@ -5554,9 +5554,11 @@ async fn handle_review_finished_lifecycle(
                 false
             }
         };
-        if let Some(ref sk) = review_sk_opt {
-            purge_review_subsession_best_effort(transport, &ws, sk).await;
-        }
+        // Preserve the warm review-* subsession on clean AWAITING_HUMAN verdict escalations
+        // (e.g. P0 confirmation or remediate round cap) so a subsequent manual `POST /remediate`
+        // -> `REVERIFYING` turn can warm-resume instead of cold-starting a fresh ~8m review.
+        // Cleanup remains guaranteed on PASSED, skip/cancel, manual retry-review, abnormal
+        // aborts/parse failures, and the 24h stale open-review TTL sweep.
         return ReviewFinishedStep::Done(if transitioned {
             ReviewCommitDisposition::BarrierHolding
         } else {
@@ -7436,6 +7438,34 @@ async fn escalate_stalled_review_cycle(
     item_skip_reason: Option<&str>,
     purge_session_key: Option<&str>,
 ) -> bool {
+    escalate_stalled_review_cycle_with_options(
+        repo_handle,
+        dispatch_locks,
+        transport,
+        ws,
+        cycle,
+        reason,
+        active_item_opt,
+        item_skip_reason,
+        purge_session_key,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn escalate_stalled_review_cycle_with_options(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    transport: &AgentTransport,
+    ws: &Workspace,
+    cycle: &WorkspaceReviewCycle,
+    reason: &str,
+    active_item_opt: Option<&TaskItem>,
+    item_skip_reason: Option<&str>,
+    purge_session_key: Option<&str>,
+    rollback_rounds: Option<(u8, u8)>,
+) -> bool {
     let ws_id = ws.workspace_id.as_str();
     let expected_status = cycle.status;
     let cycle_id = cycle.cycle_id.as_str();
@@ -7470,20 +7500,45 @@ async fn escalate_stalled_review_cycle(
                 return false;
             }
         }
-        let ok = lease
-            .mark_review_cycle_awaiting_human_from(
-                ws_id,
-                cycle_id,
-                &[expected_status],
-                reason,
-                fresh_cycle.last_verdict,
-                fresh_cycle.last_p0_count,
-                fresh_cycle.last_p1_count,
-                fresh_cycle.last_p2_count,
-                fresh_cycle.findings,
-            )
-            .await
-            .is_ok();
+        let ok = if let Some((rb_rem_round, rb_total_auto)) = rollback_rounds {
+            lease
+                .transition_review_cycle_status_checked(
+                    ws_id,
+                    cycle_id,
+                    &[expected_status],
+                    taskflow_storage::ReviewCycleTransitionPatch {
+                        next_status: Some(WorkspaceReviewCycleStatus::AwaitingHuman),
+                        current_remediate_item_id: Some(None),
+                        remediate_round: Some(rb_rem_round),
+                        total_auto_rounds_used: Some(rb_total_auto),
+                        last_verdict: Some(fresh_cycle.last_verdict),
+                        last_p0_count: Some(fresh_cycle.last_p0_count),
+                        last_p1_count: Some(fresh_cycle.last_p1_count),
+                        last_p2_count: Some(fresh_cycle.last_p2_count),
+                        findings: Some(fresh_cycle.findings),
+                        escalation_reason: Some(Some(reason.trim().to_string())),
+                        barrier_released: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_ok()
+        } else {
+            lease
+                .mark_review_cycle_awaiting_human_from(
+                    ws_id,
+                    cycle_id,
+                    &[expected_status],
+                    reason,
+                    fresh_cycle.last_verdict,
+                    fresh_cycle.last_p0_count,
+                    fresh_cycle.last_p1_count,
+                    fresh_cycle.last_p2_count,
+                    fresh_cycle.findings,
+                )
+                .await
+                .is_ok()
+        };
         if ok && let (Some(skip_reason), Some(active_it)) = (item_skip_reason, active_item_opt) {
             skip_system_review_item_if_needed(&lease, &active_it.item_id, skip_reason).await;
         }
@@ -7614,25 +7669,70 @@ pub async fn recover_stalled_review_cycles(
             WorkspaceStatus::Paused | WorkspaceStatus::Blocked
         ) {
             clear_reconnect_defer_tracking(&cycle.cycle_id);
-            let reason = format!(
-                "工作区处于 {} 状态，暂停自动评审并等待人工处理",
-                ws_opt.status.as_str()
-            );
+            let is_node_quiesce_pause = if ws_opt.status == WorkspaceStatus::Paused
+                && let Ok(lease) = repo_handle.acquire()
+            {
+                lease
+                    .get_latest_workspace_state_commit_reason(ws_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    == Some(CommitReason::NodeQuiesce)
+            } else {
+                false
+            };
+            let preserve_review_on_quiesce = is_node_quiesce_pause
+                && matches!(
+                    cycle.status,
+                    WorkspaceReviewCycleStatus::PendingRemediate
+                        | WorkspaceReviewCycleStatus::Remediating
+                );
+            let rem_completed_matching = active_item_opt.as_ref().is_some_and(|it| {
+                it.status == TaskItemStatus::Completed
+                    && item_outcome_matches_active_remediation(it, &cycle)
+            });
+            let rollback_rounds = if is_node_quiesce_pause
+                && cycle.status == WorkspaceReviewCycleStatus::Remediating
+                && !rem_completed_matching
+            {
+                Some((
+                    cycle.remediate_round.saturating_sub(1),
+                    cycle.total_auto_rounds_used.saturating_sub(1),
+                ))
+            } else {
+                None
+            };
+            let reason = if preserve_review_on_quiesce {
+                if rollback_rounds.is_some() {
+                    "节点优雅静默/升级（NODE_QUIESCE）中断了本轮收口，已回退未完成轮次并保留评审上下文，恢复工作区后可继续收口".to_string()
+                } else {
+                    "节点优雅静默/升级（NODE_QUIESCE）暂停了工作区，已保留评审上下文，恢复工作区后可继续收口".to_string()
+                }
+            } else {
+                format!(
+                    "工作区处于 {} 状态，暂停自动评审并等待人工处理",
+                    ws_opt.status.as_str()
+                )
+            };
             let skip_reason = active_item_opt.as_ref().and_then(|it| {
                 (!it.is_multiturn_acp()
                     && matches!(it.exec_type.as_str(), "ACP_REVIEW" | "ACP_REVIEW_REMEDIATE"))
                 .then_some("stalled/failed system review item skipped on Blocked/Paused escalation")
             });
-            let purge_sk = matches!(
-                cycle.status,
-                WorkspaceReviewCycleStatus::Reviewing
-                    | WorkspaceReviewCycleStatus::Reverifying
-                    | WorkspaceReviewCycleStatus::PendingRemediate
-                    | WorkspaceReviewCycleStatus::Remediating
-            )
-            .then(|| cycle.current_review_session_key.as_deref())
-            .flatten();
-            escalate_stalled_review_cycle(
+            let purge_sk = if preserve_review_on_quiesce {
+                None
+            } else {
+                matches!(
+                    cycle.status,
+                    WorkspaceReviewCycleStatus::Reviewing
+                        | WorkspaceReviewCycleStatus::Reverifying
+                        | WorkspaceReviewCycleStatus::PendingRemediate
+                        | WorkspaceReviewCycleStatus::Remediating
+                )
+                .then(|| cycle.current_review_session_key.as_deref())
+                .flatten()
+            };
+            escalate_stalled_review_cycle_with_options(
                 repo_handle,
                 dispatch_locks,
                 transport,
@@ -7642,6 +7742,7 @@ pub async fn recover_stalled_review_cycles(
                 active_item_opt.as_ref(),
                 skip_reason,
                 purge_sk,
+                rollback_rounds,
             )
             .await;
             continue;
@@ -10558,6 +10659,7 @@ mod tests {
             &[],
         );
         assert!(prompt.contains("(第 2 轮)"));
+        assert!(prompt.contains("AgentManagedGuards"));
     }
 
     #[test]

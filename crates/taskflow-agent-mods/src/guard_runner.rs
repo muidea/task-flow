@@ -3831,6 +3831,7 @@ enum GuardLaneKind {
     GoFmtCheck,
     Go,
     Node,
+    NodeReadOnlyScan,
     Serial,
 }
 
@@ -3842,6 +3843,7 @@ impl GuardLaneKind {
             Self::GoFmtCheck => "go-fmt-check",
             Self::Go => "go",
             Self::Node => "node",
+            Self::NodeReadOnlyScan => "node-ro-scan",
             Self::Serial => "serial",
         }
     }
@@ -4082,6 +4084,45 @@ fn classify_guard_lane_kind(command: &str) -> GuardLaneKind {
         return GuardLaneKind::Go;
     }
     GuardLaneKind::Serial
+}
+
+fn is_pure_node_syntax_check_command(command: &str) -> bool {
+    let mut saw_check_cmd = false;
+    for seg in split_shell_segments_quote_aware(command.trim()) {
+        match classify_segment_executable(seg) {
+            SegmentExec::PureEnvAssignment => continue,
+            SegmentExec::Command { exe, rest_tokens } => {
+                if exe != "node"
+                    || rest_tokens.len() < 2
+                    || rest_tokens.first().map(String::as_str) != Some("--check")
+                    || rest_tokens
+                        .iter()
+                        .skip(1)
+                        .any(|t| matches!(t.as_str(), "-e" | "--eval" | "-p" | "--print"))
+                {
+                    return false;
+                }
+                saw_check_cmd = true;
+            }
+            SegmentExec::Unknown => return false,
+        }
+    }
+    saw_check_cmd
+}
+
+fn classify_guard_lane_kind_for_job(
+    rule_id: &str,
+    command: &str,
+    canonical_command: &str,
+) -> GuardLaneKind {
+    let base = classify_guard_lane_kind(command);
+    if base == GuardLaneKind::Node
+        && !is_heavy_guard_command(command, canonical_command)
+        && (rule_id == "fe-csp-inline-scan" || is_pure_node_syntax_check_command(command))
+    {
+        return GuardLaneKind::NodeReadOnlyScan;
+    }
+    base
 }
 
 #[cfg(test)]
@@ -5728,7 +5769,11 @@ async fn run_governance_guards_inner(
         schedules: &mut BTreeMap<PathBuf, CwdGuardSchedule<'a>>,
         job: PreparedGuardJob<'a>,
     ) {
-        let lane_kind = classify_guard_lane_kind(&job.command);
+        let lane_kind = classify_guard_lane_kind_for_job(
+            &job.rule.rule_id,
+            &job.command,
+            &job.canonical_command,
+        );
         let is_required = job.rule.enforcement == GuardEnforcementMode::Required;
         let schedule = schedules.entry(job.safe_cwd.clone()).or_default();
         match (is_required, lane_kind) {
@@ -11577,6 +11622,102 @@ members = [
         assert!(
             tail_part.contains("TestAlreadyInExpandedTail"),
             "expanded tail missing second failure: {tail_part}"
+        );
+    }
+
+    #[tokio::test]
+    async fn node_readonly_scan_runs_in_parallel_with_node_lane() {
+        assert_eq!(
+            classify_guard_lane_kind_for_job(
+                "fe-csp-inline-scan",
+                "node -e \"console.log('csp')\"",
+                "node -e \"console.log('csp')\"",
+            ),
+            GuardLaneKind::NodeReadOnlyScan
+        );
+        assert_eq!(
+            classify_guard_lane_kind_for_job(
+                "custom-check",
+                "node --check a.js && node --check b.mjs",
+                "node --check a.js && node --check b.mjs",
+            ),
+            GuardLaneKind::NodeReadOnlyScan
+        );
+        assert_eq!(
+            classify_guard_lane_kind_for_job(
+                "mixed-node",
+                "node --check a.js && node b.mjs",
+                "node --check a.js && node b.mjs",
+            ),
+            GuardLaneKind::Node
+        );
+        assert_eq!(
+            classify_guard_lane_kind_for_job(
+                "node-pkg-check",
+                "node -e \"console.log('lint')\"",
+                "__tf_node_pkg__:npm:lint",
+            ),
+            GuardLaneKind::Node
+        );
+
+        // Verify fe-csp-inline-scan actually runs concurrently with a Node lane rule in the same CWD.
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let marker = ws.join("started_a.flag");
+        let marker_s = marker.to_string_lossy().replace('\\', "/");
+        let cmd_a = format!(
+            "node -e \"const fs=require('fs');fs.writeFileSync('{marker_s}','1');setTimeout(()=>{{}},250);\""
+        );
+        let cmd_b = format!(
+            "node -e \"const fs=require('fs');const dl=Date.now()+200;while(!fs.existsSync('{marker_s}')&&Date.now()<dl){{}}if(!fs.existsSync('{marker_s}'))process.exit(1);\""
+        );
+        let policy = mk_policy(vec![
+            mk_rule(
+                "node-pkg-check",
+                vec![],
+                GuardCwdScope::Workspace,
+                &cmd_a,
+                GuardEnforcementMode::Required,
+            ),
+            mk_rule(
+                "fe-csp-inline-scan",
+                vec![],
+                GuardCwdScope::Workspace,
+                &cmd_b,
+                GuardEnforcementMode::Required,
+            ),
+        ]);
+        let redactor = SecretRedactor::empty();
+        let results = run_governance_guards(GuardExecutionContext {
+            policy: &policy,
+            workspace_dir: &ws,
+            data_dir: None,
+            process_data_store: None,
+            ws_changed_files: &["app.js".into()],
+            data_changed_files: &[],
+            changed_files_error: None,
+            secret_redactor: &redactor,
+            filter_rule_ids: None,
+            manual_run: false,
+            cancel_rx: None,
+            host_env: None,
+            progress_tx: None,
+            repo_pre_heads: None,
+        })
+        .await;
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results[0].status,
+            GuardRunStatus::Passed,
+            "node-pkg-check failed: {:?}",
+            results[0].output_tail_redacted
+        );
+        assert_eq!(
+            results[1].status,
+            GuardRunStatus::Passed,
+            "fe-csp-inline-scan did not overlap with node lane: {:?}",
+            results[1].output_tail_redacted
         );
     }
 }

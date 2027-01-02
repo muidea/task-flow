@@ -9762,6 +9762,70 @@ fn format_read_only_behind_note(repo_id: &str, status: &RepoGitStatus) -> Option
     }
 }
 
+fn classify_managed_subsession_audit_lists(
+    subsessions: &[taskflow_proto::WorkspaceManagedSubsession],
+    items: &[TaskItem],
+    review_cycles: &[taskflow_proto::WorkspaceReviewCycle],
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let has_blocking_review_barrier = review_cycles
+        .iter()
+        .any(|rc| !rc.status.is_terminal() && !rc.barrier_released);
+    let has_active_blocking_item = items.iter().any(|it| it.is_blocking_serial_dispatch());
+    let mut overdue_subs = Vec::new();
+    let mut fresh_subs = Vec::new();
+    let mut uncleaned_subs = Vec::new();
+    for sub in subsessions {
+        if matches!(
+            sub.status,
+            ManagedSubsessionStatus::PendingMainReview | ManagedSubsessionStatus::Reviewing
+        ) {
+            let overdue = chrono::DateTime::parse_from_rfc3339(&sub.updated_at)
+                .map(|dt| {
+                    now_utc - dt.with_timezone(&chrono::Utc) >= chrono::Duration::seconds(600)
+                })
+                .unwrap_or(true);
+            let desc = format!(
+                "{} ({:?}, updated_at={})",
+                sub.subsession_id, sub.status, sub.updated_at
+            );
+            if !overdue {
+                fresh_subs.push(desc);
+            } else if sub.status == ManagedSubsessionStatus::PendingMainReview {
+                let blocked_by_sibling = subsessions.iter().any(|other| {
+                    other.subsession_id != sub.subsession_id
+                        && matches!(
+                            other.status,
+                            ManagedSubsessionStatus::Pending | ManagedSubsessionStatus::Running
+                        )
+                });
+                let blocked_from_main_wakeup =
+                    has_blocking_review_barrier || blocked_by_sibling || has_active_blocking_item;
+                if blocked_from_main_wakeup {
+                    fresh_subs.push(format!("{desc} [等待评审屏障或活跃槽位释放]"));
+                } else {
+                    overdue_subs.push(desc);
+                }
+            } else if has_active_blocking_item {
+                fresh_subs.push(format!("{desc} [主会话评审运行中]"));
+            } else {
+                overdue_subs.push(desc);
+            }
+        } else if matches!(
+            sub.status,
+            ManagedSubsessionStatus::Accepted
+                | ManagedSubsessionStatus::Cancelled
+                | ManagedSubsessionStatus::Failed
+        ) {
+            uncleaned_subs.push(format!(
+                "{} ({:?}, updated_at={})",
+                sub.subsession_id, sub.status, sub.updated_at
+            ));
+        }
+    }
+    (overdue_subs, fresh_subs, uncleaned_subs)
+}
+
 async fn get_workspace_harvest_audit(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -10386,40 +10450,16 @@ async fn get_workspace_harvest_audit(
         }
     }
     let now_utc = chrono::Utc::now();
-    let mut overdue_subs = Vec::new();
-    let mut fresh_subs = Vec::new();
-    let mut uncleaned_subs = Vec::new();
-    for sub in &subsessions {
-        if matches!(
-            sub.status,
-            ManagedSubsessionStatus::PendingMainReview | ManagedSubsessionStatus::Reviewing
-        ) {
-            let overdue = chrono::DateTime::parse_from_rfc3339(&sub.updated_at)
-                .map(|dt| {
-                    now_utc - dt.with_timezone(&chrono::Utc) >= chrono::Duration::seconds(600)
-                })
-                .unwrap_or(true);
-            let desc = format!(
-                "{} ({:?}, updated_at={})",
-                sub.subsession_id, sub.status, sub.updated_at
-            );
-            if overdue {
-                overdue_subs.push(desc);
-            } else {
-                fresh_subs.push(desc);
-            }
-        } else if matches!(
-            sub.status,
-            ManagedSubsessionStatus::Accepted
-                | ManagedSubsessionStatus::Cancelled
-                | ManagedSubsessionStatus::Failed
-        ) {
-            uncleaned_subs.push(format!(
-                "{} ({:?}, updated_at={})",
-                sub.subsession_id, sub.status, sub.updated_at
-            ));
-        }
-    }
+    let review_cycles = lease
+        .list_workspace_review_cycles(&ws_id, 200)
+        .await
+        .unwrap_or_default();
+    let has_blocking_review_barrier = review_cycles
+        .iter()
+        .any(|rc| !rc.status.is_terminal() && !rc.barrier_released);
+    let has_active_blocking_item = items.iter().any(|it| it.is_blocking_serial_dispatch());
+    let (mut overdue_subs, mut fresh_subs, uncleaned_subs) =
+        classify_managed_subsession_audit_lists(&subsessions, &items, &review_cycles, now_utc);
     let mut audit_drafts = ws_drafts;
     let mut seen_draft_ids: std::collections::HashSet<String> =
         audit_drafts.iter().map(|d| d.draft_id.clone()).collect();
@@ -10487,10 +10527,15 @@ async fn get_workspace_harvest_audit(
                 })
                 .unwrap_or(true);
             if overdue {
-                overdue_subs.push(format!(
+                let desc = format!(
                     "{} ({sk}, reclaim={:?}, updated_at={})",
                     d.draft_id, d.subsession_reclaim_status, d.updated_at
-                ));
+                );
+                if has_blocking_review_barrier || has_active_blocking_item {
+                    fresh_subs.push(format!("{desc} [等待评审屏障或活跃槽位释放]"));
+                } else {
+                    overdue_subs.push(desc);
+                }
             }
         }
     }
@@ -10521,10 +10566,6 @@ async fn get_workspace_harvest_audit(
             && resp.status().is_success()
             && let Ok(tree) = resp.json::<WorkspaceFileTreeResponse>().await
         {
-            let review_cycles = lease
-                .list_workspace_review_cycles(&ws_id, 200)
-                .await
-                .unwrap_or_default();
             let mut active_review_keys: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
             for rc in &review_cycles {
@@ -24597,5 +24638,180 @@ mod tests {
             &mut lvl_fail,
         );
         assert_ne!(chk_fail.status, "OK");
+    }
+
+    #[test]
+    fn classify_managed_subsession_audit_suppresses_false_overdue_behind_review_barrier_or_sibling()
+    {
+        use taskflow_proto::{
+            ExecutionDriverMode, ManagedSubsessionStatus, TaskItem, TaskItemStatus,
+        };
+        let now_utc = chrono::DateTime::parse_from_rfc3339("2027-01-02T07:30:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let old_ts = "2027-01-02T04:11:51Z".to_string();
+        let mk_sub = |id: &str, status: ManagedSubsessionStatus| {
+            taskflow_proto::WorkspaceManagedSubsession {
+                subsession_id: id.into(),
+                workspace_id: "WS-1".into(),
+                session_key: format!("sub-{id}"),
+                parent_session_key: "main".into(),
+                title: id.into(),
+                goal: "g".into(),
+                context_brief: String::new(),
+                context_files: vec![],
+                focus_repos: vec![],
+                task_id: format!("TSK-{id}"),
+                item_id: format!("ITM-{id}"),
+                status,
+                review_item_id: None,
+                review_decision: None,
+                review_note: None,
+                rework_count: 0,
+                created_at: old_ts.clone(),
+                updated_at: old_ts.clone(),
+                destroyed_at: None,
+                agent_profile: None,
+                model: None,
+                thought_level: None,
+                last_activity_at: None,
+                live_turn_count: None,
+                live_event_count: None,
+            }
+        };
+        let mk_item = |id: &str, status: TaskItemStatus| TaskItem {
+            item_id: id.into(),
+            task_id: "TSK-1".into(),
+            workspace_id: "WS-1".into(),
+            step_index: 1,
+            depends_on: vec![],
+            name: id.into(),
+            exec_type: "ACP_AGENT".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: None,
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+            status,
+            progress_pct: 0,
+            structured_outcome: None,
+            turn_harvest: None,
+            guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
+            last_error: None,
+            started_at: None,
+            updated_at: old_ts.clone(),
+            completed_at: None,
+        };
+        let mk_cycle = |status: taskflow_proto::WorkspaceReviewCycleStatus,
+                        barrier_released: bool| {
+            taskflow_proto::WorkspaceReviewCycle {
+                cycle_id: "RCY-1".into(),
+                workspace_id: "WS-1".into(),
+                source_kind: taskflow_proto::WorkspaceReviewSourceKind::WorkTask,
+                source_task_id: "TSK-1".into(),
+                source_item_id: "ITM-1".into(),
+                source_session_key: "sub-1".into(),
+                source_draft_id: None,
+                status,
+                trigger_tier: taskflow_proto::ReviewTriggerTier::Tier2,
+                trigger_reasons: vec![],
+                review_base_commits: Default::default(),
+                review_target_commits: Default::default(),
+                dirty_fingerprint_before: None,
+                current_review_item_id: None,
+                current_review_session_key: None,
+                current_remediate_item_id: None,
+                remediate_round: 0,
+                max_remediate_rounds: 1,
+                total_auto_rounds_used: 0,
+                max_total_auto_rounds: 0,
+                last_verdict: None,
+                last_p0_count: 0,
+                last_p1_count: 0,
+                last_p2_count: 0,
+                initial_p0_count: 0,
+                initial_p1_count: 0,
+                initial_p2_count: 0,
+                round_metrics: vec![],
+                findings: vec![],
+                escalation_reason: None,
+                last_summary: None,
+                supplemental_notes: vec![],
+                finding_decisions: vec![],
+                barrier_released,
+                expected_epoch: 1,
+                context_revision: 1,
+                created_at: old_ts.clone(),
+                updated_at: old_ts.clone(),
+                finished_at: None,
+            }
+        };
+
+        let pending_sub = mk_sub("SUB-D", ManagedSubsessionStatus::PendingMainReview);
+
+        // 1. Blocking AwaitingHuman review cycle suppresses false overdue WARN.
+        let (overdue1, fresh1, _) = super::classify_managed_subsession_audit_lists(
+            std::slice::from_ref(&pending_sub),
+            &[],
+            &[mk_cycle(
+                taskflow_proto::WorkspaceReviewCycleStatus::AwaitingHuman,
+                false,
+            )],
+            now_utc,
+        );
+        assert!(overdue1.is_empty());
+        assert_eq!(fresh1.len(), 1);
+        assert!(fresh1[0].contains("[等待评审屏障或活跃槽位释放]"));
+
+        // 2. Running sibling subsession suppresses false overdue WARN.
+        let running_sib = mk_sub("SUB-B2", ManagedSubsessionStatus::Running);
+        let (overdue2, fresh2, _) = super::classify_managed_subsession_audit_lists(
+            &[pending_sub.clone(), running_sib],
+            &[],
+            &[],
+            now_utc,
+        );
+        assert!(overdue2.is_empty());
+        assert_eq!(fresh2.len(), 1);
+        assert!(fresh2[0].contains("[等待评审屏障或活跃槽位释放]"));
+
+        // 3. No blocking review barrier, no active sibling, no active item -> real orphan still flagged.
+        let (overdue3, fresh3, _) = super::classify_managed_subsession_audit_lists(
+            std::slice::from_ref(&pending_sub),
+            &[],
+            &[mk_cycle(
+                taskflow_proto::WorkspaceReviewCycleStatus::Passed,
+                true,
+            )],
+            now_utc,
+        );
+        assert_eq!(overdue3.len(), 1);
+        assert!(fresh3.is_empty());
+
+        // 4. Reviewing subsession: active Running item -> fresh; idle -> overdue.
+        let reviewing_sub = mk_sub("SUB-REV", ManagedSubsessionStatus::Reviewing);
+        let (overdue4a, fresh4a, _) = super::classify_managed_subsession_audit_lists(
+            std::slice::from_ref(&reviewing_sub),
+            &[mk_item("ITM-RUN", TaskItemStatus::Running)],
+            &[],
+            now_utc,
+        );
+        assert!(overdue4a.is_empty());
+        assert_eq!(fresh4a.len(), 1);
+        assert!(fresh4a[0].contains("[主会话评审运行中]"));
+
+        let (overdue4b, fresh4b, _) = super::classify_managed_subsession_audit_lists(
+            std::slice::from_ref(&reviewing_sub),
+            &[],
+            &[],
+            now_utc,
+        );
+        assert_eq!(overdue4b.len(), 1);
+        assert!(fresh4b.is_empty());
     }
 }

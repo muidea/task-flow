@@ -10361,6 +10361,33 @@ impl TaskFlowRepo {
         Ok(rows.into_iter().map(StateRow::into_model).collect())
     }
 
+    pub async fn get_latest_workspace_state_commit_reason(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Option<CommitReason>> {
+        let row: Option<(String,)> = sqlx::query_as(
+            r#"
+            SELECT commit_reason
+            FROM authoritative_workspace_states
+            WHERE workspace_id = ?
+            ORDER BY epoch DESC, context_revision DESC, committed_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        match row {
+            Some((raw,)) => CommitReason::parse(&raw).map(Some).ok_or_else(|| {
+                TaskFlowError::Internal(format!(
+                    "corrupt authoritative_workspace_states commit_reason '{raw}' for {workspace_id}"
+                ))
+            }),
+            None => Ok(None),
+        }
+    }
+
     pub async fn get_state(&self, state_id: &str) -> TaskFlowResult<AuthoritativeWorkspaceState> {
         let row: Option<StateRow> = sqlx::query_as(
             r#"

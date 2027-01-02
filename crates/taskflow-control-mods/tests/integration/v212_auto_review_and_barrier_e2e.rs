@@ -10116,3 +10116,513 @@ async fn v212_e2e_review_cancelled_empty_skip_repair_and_format_repair_success_i
     tunnel_guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v212_e2e_awaiting_human_verdict_preserves_review_session_for_reverify_and_purges_on_pass_or_skip()
+ {
+    Box::pin(
+        v212_e2e_awaiting_human_verdict_preserves_review_session_for_reverify_and_purges_on_pass_or_skip_inner(),
+    )
+    .await;
+}
+
+async fn v212_e2e_awaiting_human_verdict_preserves_review_session_for_reverify_and_purges_on_pass_or_skip_inner()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, _) = start_control(tmp.path(), 2).await;
+    let client = no_proxy_client();
+    let (st, tunnel_guard) =
+        spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-preserve-ah").await;
+    let is_purged = |st: &MockAgentState, target_sk: &str| {
+        st.close_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(sk, purge)| sk == target_sk && *purge)
+    };
+    let wait_for_purge = |st: &MockAgentState, target_sk: String| {
+        let close_sessions = st.close_sessions.clone();
+        async move {
+            let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < dl {
+                if close_sessions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(sk, purge)| sk == &target_sk && *purge)
+                {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            false
+        }
+    };
+
+    // Subcase 1: P0 -> AwaitingHuman preserves warm review-*, manual remediate -> REVERIFYING reuses it -> LGTM purges.
+    let ws1 = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "v212-preserve-ah-pass",
+        AutoReviewMode::OnRisky,
+        vec![],
+    )
+    .await;
+    let sha1 = "7".repeat(40);
+    st.set_git(&sha1, "fp-pah-1", None);
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws1.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "seed p0 cycle 1".into(),
+            target_node_id: Some("node-v212-preserve-ah".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, main1) = wait_for_running_item(&client, &ctrl_url, &ws1.workspace_id, None).await;
+    st.set_git(
+        &sha1,
+        "fp-pah-1",
+        Some(" crates/core/src/p0.rs | 160 ++++++++++++++\n 1 file changed, 160 insertions(+)\n"),
+    );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws1.workspace_id,
+        &main1.item_id,
+        &main1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+    let cyc1 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws1.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    let (_, rev1) =
+        wait_for_running_item(&client, &ctrl_url, &ws1.workspace_id, Some("ACP_REVIEW")).await;
+    let rev1_sk = cyc1.current_review_session_key.clone().unwrap();
+
+    let p0_verdict = "```taskflow-review\n{\"verdict\":\"NEEDS_FIX\",\"summary\":\"p0 requires human confirm\",\"findings\":[{\"id\":\"F-01\",\"severity\":\"P0\",\"category\":\"SECURITY\",\"file\":\"crates/core/src/p0.rs\",\"line_start\":1,\"title\":\"critical p0\",\"evidence\":\"bad\",\"fix_hint\":\"fix\",\"needs_human_decision\":true}]}\n```";
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws1.workspace_id,
+        &rev1.item_id,
+        &rev1.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({ "review_response_text": p0_verdict })),
+        vec![],
+    )
+    .await;
+    let ah1 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws1.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert!(
+        !is_purged(&st, &rev1_sk),
+        "clean AWAITING_HUMAN verdict must preserve warm review session {rev1_sk}"
+    );
+
+    let rem_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/remediate",
+            ws1.workspace_id, ah1.cycle_id
+        ))
+        .json(&json!({ "scope": "BLOCKING_ONLY" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rem_resp.status(), StatusCode::OK);
+    let _rem_cyc = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws1.workspace_id,
+        WorkspaceReviewCycleStatus::Remediating,
+    )
+    .await;
+    let sha2 = "8".repeat(40);
+    st.set_git(
+        &sha2,
+        "fp-pah-2",
+        Some(" crates/core/src/p0.rs | 12 ++----------\n 1 file changed, 2 insertions(+), 10 deletions(-)\n"),
+    );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws1.workspace_id,
+        &main1.item_id,
+        &main1.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha2,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "turn_count": 2,
+            "review_auto_fix": { "cycle_id": ah1.cycle_id, "round": 1 }
+        })),
+        vec![],
+    )
+    .await;
+    let _reverify = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws1.workspace_id,
+        WorkspaceReviewCycleStatus::Reverifying,
+    )
+    .await;
+    let (_, rev2) =
+        wait_for_running_item(&client, &ctrl_url, &ws1.workspace_id, Some("ACP_REVIEW")).await;
+    assert_eq!(
+        rev2.acp_driver_config().and_then(|c| c.session_key),
+        Some(rev1_sk.clone()),
+        "REVERIFYING after manual remediate must reuse preserved warm review session"
+    );
+    assert!(
+        !is_purged(&st, &rev1_sk),
+        "warm review session must remain alive until terminal verdict"
+    );
+
+    let lgtm = "```taskflow-review\n{\"verdict\":\"LGTM\",\"summary\":\"p0 resolved\",\"findings\":[]}\n```";
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws1.workspace_id,
+        &rev2.item_id,
+        &rev2.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha2,
+        Some(json!({ "review_response_text": lgtm })),
+        vec![],
+    )
+    .await;
+    let _passed = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws1.workspace_id,
+        WorkspaceReviewCycleStatus::Passed,
+    )
+    .await;
+    assert!(
+        wait_for_purge(&st, rev1_sk.clone()).await,
+        "preserved review session must be purged once cycle reaches PASSED"
+    );
+
+    // Subcase 2: P0 -> AwaitingHuman preserves warm review-*, manual /skip purges it.
+    let ws2 = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "v212-preserve-ah-skip",
+        AutoReviewMode::OnRisky,
+        vec![],
+    )
+    .await;
+    let sha3 = "a".repeat(40);
+    st.set_git(&sha3, "fp-pah-3", None);
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws2.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "seed p0 cycle 2".into(),
+            target_node_id: Some("node-v212-preserve-ah".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, main2) = wait_for_running_item(&client, &ctrl_url, &ws2.workspace_id, None).await;
+    st.set_git(
+        &sha3,
+        "fp-pah-3",
+        Some(" crates/core/src/p0.rs | 160 ++++++++++++++\n 1 file changed, 160 insertions(+)\n"),
+    );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws2.workspace_id,
+        &main2.item_id,
+        &main2.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha3,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+    let cyc2 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws2.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    let (_, rev_b) =
+        wait_for_running_item(&client, &ctrl_url, &ws2.workspace_id, Some("ACP_REVIEW")).await;
+    let rev_b_sk = cyc2.current_review_session_key.clone().unwrap();
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws2.workspace_id,
+        &rev_b.item_id,
+        &rev_b.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha3,
+        Some(json!({ "review_response_text": p0_verdict })),
+        vec![],
+    )
+    .await;
+    let ah2 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws2.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert!(
+        !is_purged(&st, &rev_b_sk),
+        "clean AWAITING_HUMAN verdict must preserve warm review session {rev_b_sk}"
+    );
+    let _: ReviewCycleActionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/skip",
+            ws2.workspace_id, ah2.cycle_id
+        ))
+        .json(&SkipReviewCycleRequest {
+            reason: Some("skip after human review".into()),
+            advance_baseline: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        wait_for_purge(&st, rev_b_sk.clone()).await,
+        "preserved review session must be purged on manual skip"
+    );
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v212_e2e_node_quiesce_pause_during_remediating_rolls_back_round_and_preserves_review_session()
+ {
+    Box::pin(
+        v212_e2e_node_quiesce_pause_during_remediating_rolls_back_round_and_preserves_review_session_inner(),
+    )
+    .await;
+}
+
+async fn v212_e2e_node_quiesce_pause_during_remediating_rolls_back_round_and_preserves_review_session_inner()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, db_url) = start_control(tmp.path(), 1).await;
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let client = no_proxy_client();
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-nq").await;
+
+    let ws = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "v212-nq-rollback",
+        AutoReviewMode::OnRisky,
+        vec![],
+    )
+    .await;
+    let sha1 = "b".repeat(40);
+    st.set_git(&sha1, "fp-nq-1", None);
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "seed nq".into(),
+            target_node_id: Some("node-v212-nq".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (ws_bound, main_it) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    let rem_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &main_it.task_id,
+            taskflow_proto::CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(9),
+                depends_on: vec![],
+                name: "评审自动收口 r1".into(),
+                exec_type: "ACP_REVIEW_REMEDIATE".into(),
+                driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "mock-acp",
+                    "session_key": "sub-nq-test",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": "fix p1"
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    repo.apply_task_item_action(
+        &rem_item.item_id,
+        taskflow_proto::TaskItemAction::Start,
+        None,
+    )
+    .await
+    .unwrap();
+    let now_rfc = chrono::Utc::now().to_rfc3339();
+    repo.create_review_cycle_if_clear(&WorkspaceReviewCycle {
+        cycle_id: "RCY-NQ-ROLLBACK".into(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::WorkTask,
+        source_task_id: main_it.task_id.clone(),
+        source_item_id: main_it.item_id.clone(),
+        source_session_key: "sub-nq-test".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::Remediating,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["nq rollback test".into()],
+        review_base_commits: BTreeMap::from([("workspace".to_string(), sha1.clone())]),
+        review_target_commits: BTreeMap::from([("workspace".to_string(), sha1.clone())]),
+        dirty_fingerprint_before: Some("fp-nq-1".into()),
+        current_review_item_id: None,
+        current_review_session_key: Some("review-nq-rcy".into()),
+        current_remediate_item_id: Some(rem_item.item_id.clone()),
+        remediate_round: 1,
+        max_remediate_rounds: 1,
+        total_auto_rounds_used: 1,
+        max_total_auto_rounds: 0,
+        last_verdict: Some(ReviewVerdict::NeedsFix),
+        last_p0_count: 0,
+        last_p1_count: 1,
+        last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 1,
+        initial_p2_count: 0,
+        round_metrics: Vec::new(),
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: None,
+        supplemental_notes: vec![],
+        finding_decisions: vec![],
+        barrier_released: false,
+        expected_epoch: ws_bound.workspace.current_epoch,
+        context_revision: ws_bound.workspace.context_revision,
+        created_at: now_rfc.clone(),
+        updated_at: now_rfc,
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+
+    // Commit NodeQuiesce state before pausing so recover_stalled_review_cycles sees NODE_QUIESCE pause.
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rem_item.item_id,
+        &rem_item.task_id,
+        CommitReason::NodeQuiesce,
+        TaskItemStatus::Paused,
+        &sha1,
+        None,
+        vec![],
+    )
+    .await;
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws.workspace_id
+        ))
+        .json(&json!({ "action": "PAUSE", "reason": "node upgrade quiesce" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let ah = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert_eq!(ah.remediate_round, 0);
+    assert_eq!(ah.total_auto_rounds_used, 0);
+    assert!(ah.current_remediate_item_id.is_none());
+    assert_eq!(
+        ah.current_review_session_key.as_deref(),
+        Some("review-nq-rcy")
+    );
+    assert!(
+        ah.escalation_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("NODE_QUIESCE")),
+        "expected NODE_QUIESCE reason, got: {:?}",
+        ah.escalation_reason
+    );
+    let rem_after = repo.get_task_item(&rem_item.item_id).await.unwrap();
+    assert_eq!(rem_after.status, TaskItemStatus::Skipped);
+    assert!(
+        !st.close_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(sk, purge)| sk == "review-nq-rcy" && *purge),
+        "NODE_QUIESCE pause during Remediating must preserve warm review session"
+    );
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
