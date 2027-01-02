@@ -33787,3 +33787,243 @@ async fn list_workspaces_with_pending_subsession_work_covers_unpurged_and_termin
     assert!(!notice.transition_updated);
     assert!(notice.subsessions_updated);
 }
+
+#[tokio::test]
+async fn promote_managed_subsession_to_pending_review_never_clobbers_reviewing_or_terminal() {
+    use taskflow_proto::ManagedSubsessionStatus;
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "promote-guard-ws".into(),
+                owner_group: "qa".into(),
+                common_goal: "test forward-only promotion".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 128,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_profile: None,
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Promote Task".into(),
+                goal_description: "promote".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+
+    let make_sub = |id: &str, sk: &str| {
+        let repo = repo.clone();
+        let ws_id = ws.workspace_id.clone();
+        let task_id = task.task_id.clone();
+        let id = id.to_string();
+        let sk = sk.to_string();
+        async move {
+            let item = repo
+                .create_task_item(
+                    &ws_id,
+                    &task_id,
+                    CreateTaskItemRequest {
+                        item_id: None,
+                        step_index: Some(1),
+                        depends_on: vec![],
+                        name: id.clone(),
+                        exec_type: "PROCESS".into(),
+                        driver_mode: ExecutionDriverMode::AcpAgent,
+                        driver_config: Some(json!({
+                            "agent_profile": "agy",
+                            "session_key": sk,
+                            "session_mode": "SINGLE_TURN",
+                            "prompt": "work",
+                        })),
+                        exec_command: String::new(),
+                        quiesce_hook_cmd: None,
+                        env_overrides: Default::default(),
+                        resumable: true,
+                        cross_platform: true,
+                    },
+                )
+                .await
+                .unwrap();
+            let sub = repo
+                .create_managed_subsession(taskflow_storage::CreateManagedSubsessionRecord {
+                    subsession_id: id,
+                    workspace_id: ws_id,
+                    session_key: sk,
+                    parent_session_key: "main".into(),
+                    title: "Sub".into(),
+                    goal: "goal".into(),
+                    context_brief: String::new(),
+                    context_files: vec![],
+                    focus_repos: vec![],
+                    task_id,
+                    item_id: item.item_id.clone(),
+                })
+                .await
+                .unwrap();
+            (item, sub)
+        }
+    };
+
+    let (it_run, sub_run) = make_sub("SUB-G-RUN", "sub-g-run").await;
+    let (it_rev, sub_rev) = make_sub("SUB-G-REV", "sub-g-rev").await;
+    let (it_acc, sub_acc) = make_sub("SUB-G-ACC", "sub-g-acc").await;
+    let (it_can, sub_can) = make_sub("SUB-G-CAN", "sub-g-can").await;
+    let (it_des, sub_des) = make_sub("SUB-G-DES", "sub-g-des").await;
+
+    assert!(
+        repo.mark_managed_subsession_running(&ws.workspace_id, &sub_run.subsession_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.promote_managed_subsession_to_pending_review(
+            &ws.workspace_id,
+            &sub_run.subsession_id,
+            &it_run.item_id,
+            None,
+        )
+        .await
+        .unwrap()
+    );
+    // Already PENDING_MAIN_REVIEW -> must return false.
+    assert!(
+        !repo
+            .promote_managed_subsession_to_pending_review(
+                &ws.workspace_id,
+                &sub_run.subsession_id,
+                &it_run.item_id,
+                Some("duplicate"),
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        repo.get_managed_subsession(&ws.workspace_id, &sub_run.subsession_id)
+            .await
+            .unwrap()
+            .status,
+        ManagedSubsessionStatus::PendingMainReview
+    );
+
+    // REVIEWING must never be reverted or have review_item_id cleared.
+    assert!(
+        repo.mark_managed_subsession_running(&ws.workspace_id, &sub_rev.subsession_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.promote_managed_subsession_to_pending_review(
+            &ws.workspace_id,
+            &sub_rev.subsession_id,
+            &it_rev.item_id,
+            None,
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        repo.mark_managed_subsession_reviewing(
+            &ws.workspace_id,
+            &sub_rev.subsession_id,
+            "ITM-MAIN-REV",
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !repo
+            .promote_managed_subsession_to_pending_review(
+                &ws.workspace_id,
+                &sub_rev.subsession_id,
+                &it_rev.item_id,
+                Some("should not overwrite"),
+            )
+            .await
+            .unwrap()
+    );
+    let rev_after = repo
+        .get_managed_subsession(&ws.workspace_id, &sub_rev.subsession_id)
+        .await
+        .unwrap();
+    assert_eq!(rev_after.status, ManagedSubsessionStatus::Reviewing);
+    assert_eq!(rev_after.review_item_id.as_deref(), Some("ITM-MAIN-REV"));
+
+    // Terminal states ACCEPTED / CANCELLED / DESTROYED must never be promoted.
+    repo.mark_managed_subsession_accepted(&ws.workspace_id, &sub_acc.subsession_id, Some("ok"))
+        .await
+        .unwrap();
+    repo.mark_managed_subsession_cancelled(&ws.workspace_id, &sub_can.subsession_id, Some("no"))
+        .await
+        .unwrap();
+    repo.mark_managed_subsession_destroyed(&ws.workspace_id, &sub_des.subsession_id)
+        .await
+        .unwrap();
+    for (sub_id, item_id, expected) in [
+        (
+            &sub_acc.subsession_id,
+            &it_acc.item_id,
+            ManagedSubsessionStatus::Accepted,
+        ),
+        (
+            &sub_can.subsession_id,
+            &it_can.item_id,
+            ManagedSubsessionStatus::Cancelled,
+        ),
+        (
+            &sub_des.subsession_id,
+            &it_des.item_id,
+            ManagedSubsessionStatus::Destroyed,
+        ),
+    ] {
+        assert!(
+            !repo
+                .promote_managed_subsession_to_pending_review(
+                    &ws.workspace_id,
+                    sub_id,
+                    item_id,
+                    Some("late"),
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            repo.get_managed_subsession(&ws.workspace_id, sub_id)
+                .await
+                .unwrap()
+                .status,
+            expected
+        );
+    }
+}

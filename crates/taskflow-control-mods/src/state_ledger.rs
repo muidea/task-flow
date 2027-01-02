@@ -3493,8 +3493,15 @@ async fn finish_state_commit_post_review(args: StateCommitPostReviewArgs) {
         && let Ok(Some(sub)) = lease
             .find_managed_subsession_by_item_id(&ws_id, trigger_item_id)
             .await
+        && matches!(
+            sub.status,
+            taskflow_proto::ManagedSubsessionStatus::Pending
+                | taskflow_proto::ManagedSubsessionStatus::Running
+                | taskflow_proto::ManagedSubsessionStatus::ReworkRequested
+                | taskflow_proto::ManagedSubsessionStatus::Failed
+        )
         && lease
-            .mark_managed_subsession_pending_review(
+            .promote_managed_subsession_to_pending_review(
                 &ws_id,
                 &sub.subsession_id,
                 trigger_item_id,
@@ -4397,8 +4404,15 @@ async fn dispatch_next_runnable_item_unlocked_with_freshness(
                     && let Ok(Some(sub)) = lease
                         .find_managed_subsession_by_item_id(workspace_id, &req.item.item_id)
                         .await
+                    && matches!(
+                        sub.status,
+                        taskflow_proto::ManagedSubsessionStatus::Pending
+                            | taskflow_proto::ManagedSubsessionStatus::Running
+                            | taskflow_proto::ManagedSubsessionStatus::ReworkRequested
+                            | taskflow_proto::ManagedSubsessionStatus::Failed
+                    )
                     && lease
-                        .mark_managed_subsession_pending_review(
+                        .promote_managed_subsession_to_pending_review(
                             workspace_id,
                             &sub.subsession_id,
                             &req.item.item_id,

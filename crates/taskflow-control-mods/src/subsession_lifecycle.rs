@@ -873,7 +873,7 @@ async fn reconcile_terminal_managed_subsessions(lease: &TaskFlowRepo, workspace_
             it.status,
             TaskItemStatus::Completed | TaskItemStatus::Failed | TaskItemStatus::Skipped
         ) && lease
-            .mark_managed_subsession_pending_review(
+            .promote_managed_subsession_to_pending_review(
                 workspace_id,
                 &sub.subsession_id,
                 &sub.item_id,
@@ -3438,28 +3438,51 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
             TaskItemStatus::Completed | TaskItemStatus::Failed | TaskItemStatus::Skipped
         )
     {
-        let promoted = lease
-            .mark_managed_subsession_pending_review(
-                workspace_id,
-                &sub.subsession_id,
-                trigger_item_id,
-                item_error,
-            )
-            .await
-            .unwrap_or(false);
-        if promoted {
-            lease.emit_workspace_subsessions_updated(workspace_id).await;
+        match sub.status {
+            ManagedSubsessionStatus::Pending
+            | ManagedSubsessionStatus::Running
+            | ManagedSubsessionStatus::ReworkRequested
+            | ManagedSubsessionStatus::Failed => {
+                let promoted = lease
+                    .promote_managed_subsession_to_pending_review(
+                        workspace_id,
+                        &sub.subsession_id,
+                        trigger_item_id,
+                        item_error,
+                    )
+                    .await
+                    .unwrap_or(false);
+                if promoted {
+                    lease.emit_workspace_subsessions_updated(workspace_id).await;
+                }
+                Box::pin(trigger_main_review_for_managed_subsessions(
+                    repo_handle,
+                    git_handle,
+                    transport,
+                    control_advertise_url,
+                    inflight_reclaims,
+                    dispatch_locks,
+                    workspace_id,
+                ))
+                .await;
+            }
+            ManagedSubsessionStatus::PendingMainReview => {
+                Box::pin(trigger_main_review_for_managed_subsessions(
+                    repo_handle,
+                    git_handle,
+                    transport,
+                    control_advertise_url,
+                    inflight_reclaims,
+                    dispatch_locks,
+                    workspace_id,
+                ))
+                .await;
+            }
+            ManagedSubsessionStatus::Reviewing
+            | ManagedSubsessionStatus::Accepted
+            | ManagedSubsessionStatus::Cancelled
+            | ManagedSubsessionStatus::Destroyed => {}
         }
-        Box::pin(trigger_main_review_for_managed_subsessions(
-            repo_handle,
-            git_handle,
-            transport,
-            control_advertise_url,
-            inflight_reclaims,
-            dispatch_locks,
-            workspace_id,
-        ))
-        .await;
         return;
     }
 
@@ -3635,28 +3658,51 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
             .find_managed_subsession_by_item_id(workspace_id, active_item_id)
             .await
         {
-            let promoted = lease
-                .mark_managed_subsession_pending_review(
-                    workspace_id,
-                    &sub.subsession_id,
-                    active_item_id,
-                    last_error,
-                )
-                .await
-                .unwrap_or(false);
-            if promoted {
-                lease.emit_workspace_subsessions_updated(workspace_id).await;
+            match sub.status {
+                ManagedSubsessionStatus::Pending
+                | ManagedSubsessionStatus::Running
+                | ManagedSubsessionStatus::ReworkRequested
+                | ManagedSubsessionStatus::Failed => {
+                    let promoted = lease
+                        .promote_managed_subsession_to_pending_review(
+                            workspace_id,
+                            &sub.subsession_id,
+                            active_item_id,
+                            last_error,
+                        )
+                        .await
+                        .unwrap_or(false);
+                    if promoted {
+                        lease.emit_workspace_subsessions_updated(workspace_id).await;
+                    }
+                    Box::pin(trigger_main_review_for_managed_subsessions(
+                        repo_handle,
+                        git_handle,
+                        transport,
+                        control_advertise_url,
+                        inflight_reclaims,
+                        dispatch_locks,
+                        workspace_id,
+                    ))
+                    .await;
+                }
+                ManagedSubsessionStatus::PendingMainReview => {
+                    Box::pin(trigger_main_review_for_managed_subsessions(
+                        repo_handle,
+                        git_handle,
+                        transport,
+                        control_advertise_url,
+                        inflight_reclaims,
+                        dispatch_locks,
+                        workspace_id,
+                    ))
+                    .await;
+                }
+                ManagedSubsessionStatus::Reviewing
+                | ManagedSubsessionStatus::Accepted
+                | ManagedSubsessionStatus::Cancelled
+                | ManagedSubsessionStatus::Destroyed => {}
             }
-            Box::pin(trigger_main_review_for_managed_subsessions(
-                repo_handle,
-                git_handle,
-                transport,
-                control_advertise_url,
-                inflight_reclaims,
-                dispatch_locks,
-                workspace_id,
-            ))
-            .await;
             return;
         }
         let note = last_error
@@ -5618,5 +5664,259 @@ mod tests {
         assert!(prompt.contains("⚠️ [越界修改告警]"));
         assert!(prompt.contains("repo-b/src/main.rs [repo-b]"));
         assert!(prompt.contains("\"decision\":\"CANCEL\""));
+    }
+
+    #[tokio::test]
+    async fn post_commit_and_report_replay_preserve_reviewing_subsession_and_review_item_id() {
+        use crate::agent_transport::AgentTransport;
+        use crate::agent_tunnel::AgentTunnelHub;
+        use crate::state_ledger::WorkspaceDispatchLocks;
+        use crate::subsession_lifecycle::WorkspaceReclaimLocks;
+        use modorch::{prelude::*, *};
+        use std::sync::{Arc, OnceLock};
+        use taskflow_proto::ManagedSubsessionStatus;
+        use taskflow_storage::TaskFlowRepo;
+
+        struct TestInit(Arc<TaskFlowRepo>, Arc<AgentTunnelHub>);
+        struct TestInitFactory(Arc<TaskFlowRepo>, Arc<AgentTunnelHub>);
+        impl InitiatorFactory for TestInitFactory {
+            fn descriptor(&self) -> ComponentDescriptor {
+                ComponentDescriptor::new(ComponentRef::initiator("sub-test-init"))
+            }
+            fn create(&self, _cfg: &ComponentConfig) -> FrameworkResult<Box<dyn Initiator>> {
+                Ok(Box::new(TestInit(self.0.clone(), self.1.clone())))
+            }
+        }
+        #[async_trait]
+        impl Lifecycle for TestInit {}
+        #[async_trait]
+        impl Initiator for TestInit {
+            fn descriptor(&self) -> ComponentDescriptor {
+                TestInitFactory(self.0.clone(), self.1.clone()).descriptor()
+            }
+            fn export_services(&self, publisher: &mut ServicePublisher) -> FrameworkResult<()> {
+                publisher.publish("repo", self.0.clone())?;
+                publisher.publish("hub", self.1.clone())
+            }
+        }
+
+        type CapSlot = Arc<OnceLock<(ServiceHandle<TaskFlowRepo>, ServiceHandle<AgentTunnelHub>)>>;
+        struct CapMod(CapSlot);
+        struct CapModFactory(CapSlot);
+        impl ModuleFactory for CapModFactory {
+            fn descriptor(&self) -> ComponentDescriptor {
+                let mut d = ComponentDescriptor::new(ComponentRef::module("sub-test-cap"));
+                d.requires = vec![ComponentRef::initiator("sub-test-init")];
+                d
+            }
+            fn create(&self, _cfg: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
+                Ok(Box::new(CapMod(self.0.clone())))
+            }
+        }
+        #[async_trait]
+        impl Lifecycle for CapMod {
+            async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
+                let r = ctx
+                    .services
+                    .get::<TaskFlowRepo>(&ComponentRef::initiator("sub-test-init"), "repo")?;
+                let h = ctx
+                    .services
+                    .get::<AgentTunnelHub>(&ComponentRef::initiator("sub-test-init"), "hub")?;
+                let _ = self.0.set((r, h));
+                Ok(())
+            }
+        }
+        #[async_trait]
+        impl Module for CapMod {
+            fn descriptor(&self) -> ComponentDescriptor {
+                CapModFactory(self.0.clone()).descriptor()
+            }
+        }
+
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let hub = Arc::new(AgentTunnelHub::new());
+        let cap_slot: CapSlot = Arc::new(OnceLock::new());
+        let mut builder = ApplicationBuilder::new("sub-replay-guard-test");
+        builder
+            .register_initiator(TestInitFactory(Arc::new(repo.clone()), hub))
+            .unwrap()
+            .register_module(CapModFactory(cap_slot.clone()))
+            .unwrap();
+        let mut sel = ComponentSelection::new();
+        sel.configure(ComponentRef::initiator("sub-test-init"), json!({}));
+        sel.configure(ComponentRef::module("sub-test-cap"), json!({}));
+        let app = builder
+            .selection(sel)
+            .resolve_dependencies(DependencyResolution::RequireSelected)
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        let (repo_handle, hub_handle) = cap_slot.get().unwrap().clone();
+        let transport = AgentTransport::new(hub_handle, "tok".to_string());
+        let inflight_reclaims = WorkspaceReclaimLocks::default();
+        let dispatch_locks = WorkspaceDispatchLocks::default();
+
+        let (ws, _) = repo
+            .create_workspace(
+                taskflow_proto::CreateWorkspaceRequest {
+                    workspace_id: None,
+                    name: "replay-guard-ws".into(),
+                    owner_group: "qa".into(),
+                    common_goal: "preserve REVIEWING on replay".into(),
+                    retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "main".into(),
+                    },
+                    default_input_timeout: Default::default(),
+                    allow_auto_plan_mutation: false,
+                    priority: taskflow_proto::TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 128,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    governance_bindings: vec![],
+                    default_acp_profile: None,
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
+                    context_manifest: None,
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let task = repo
+            .create_work_task(
+                &ws.workspace_id,
+                taskflow_proto::CreateWorkTaskRequest {
+                    task_id: None,
+                    seq_order: Some(1),
+                    name: "Sub".into(),
+                    goal_description: "sub".into(),
+                    priority: taskflow_proto::TaskPriority::P2,
+                    task_params: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let item = repo
+            .create_task_item(
+                &ws.workspace_id,
+                &task.task_id,
+                taskflow_proto::CreateTaskItemRequest {
+                    item_id: None,
+                    step_index: Some(1),
+                    depends_on: vec![],
+                    name: "Sub Item".into(),
+                    exec_type: "PROCESS".into(),
+                    driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+                    driver_config: Some(json!({
+                        "agent_profile": "agy",
+                        "session_key": "sub-replay1",
+                        "session_mode": "SINGLE_TURN",
+                        "prompt": "work",
+                    })),
+                    exec_command: String::new(),
+                    quiesce_hook_cmd: None,
+                    env_overrides: Default::default(),
+                    resumable: true,
+                    cross_platform: true,
+                },
+            )
+            .await
+            .unwrap();
+        repo.create_managed_subsession(taskflow_storage::CreateManagedSubsessionRecord {
+            subsession_id: "SUB-REPLAY1".into(),
+            workspace_id: ws.workspace_id.clone(),
+            session_key: "sub-replay1".into(),
+            parent_session_key: "main".into(),
+            title: "Sub Replay".into(),
+            goal: "goal".into(),
+            context_brief: String::new(),
+            context_files: vec![],
+            focus_repos: vec![],
+            task_id: task.task_id,
+            item_id: item.item_id.clone(),
+        })
+        .await
+        .unwrap();
+        assert!(
+            repo.mark_managed_subsession_running(&ws.workspace_id, "SUB-REPLAY1")
+                .await
+                .unwrap()
+        );
+        assert!(
+            repo.promote_managed_subsession_to_pending_review(
+                &ws.workspace_id,
+                "SUB-REPLAY1",
+                &item.item_id,
+                None,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            repo.mark_managed_subsession_reviewing(
+                &ws.workspace_id,
+                "SUB-REPLAY1",
+                "ITM-MAIN-REV",
+            )
+            .await
+            .unwrap()
+        );
+
+        super::handle_post_commit_subsession_lifecycle(
+            &repo_handle,
+            None,
+            &transport,
+            None,
+            &inflight_reclaims,
+            &dispatch_locks,
+            &ws.workspace_id,
+            &item.item_id,
+            TaskItemStatus::Completed,
+            None,
+            None,
+            false,
+            false,
+        )
+        .await;
+        let after_commit = repo
+            .get_managed_subsession(&ws.workspace_id, "SUB-REPLAY1")
+            .await
+            .unwrap();
+        assert_eq!(after_commit.status, ManagedSubsessionStatus::Reviewing);
+        assert_eq!(after_commit.review_item_id.as_deref(), Some("ITM-MAIN-REV"));
+
+        super::handle_report_item_status_subsession_lifecycle(
+            &repo_handle,
+            None,
+            &transport,
+            None,
+            &inflight_reclaims,
+            &dispatch_locks,
+            &ws.workspace_id,
+            &item.item_id,
+            TaskItemStatus::Failed,
+            Some("late report"),
+        )
+        .await;
+        let after_report = repo
+            .get_managed_subsession(&ws.workspace_id, "SUB-REPLAY1")
+            .await
+            .unwrap();
+        assert_eq!(after_report.status, ManagedSubsessionStatus::Reviewing);
+        assert_eq!(after_report.review_item_id.as_deref(), Some("ITM-MAIN-REV"));
+
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }

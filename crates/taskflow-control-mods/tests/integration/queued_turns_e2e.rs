@@ -7489,35 +7489,140 @@ async fn e2e_managed_subsession_review_barrier_auto_reclaim_and_sweep() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // Settle main's review turn to IDLE and ACCEPT sub1 before Part 2 so BuiltinGit commits succeed.
+    // Verify SUB-1 is REVIEWING with active review_item_id, and replaying STATE_COMMIT or late
+    // Skipped report on SUB-1's item never reverts REVIEWING or clears review_item_id.
     let sub1_cur = repo
         .get_managed_subsession(&ws.workspace_id, &sub1_id)
         .await
         .unwrap();
-    let ws_after_wake = repo.get_workspace(&ws.workspace_id).await.unwrap();
-    if let Some(rev_iid) = sub1_cur.review_item_id.clone() {
-        let rev_item_row = repo.get_task_item(&rev_iid).await.unwrap();
-        repo.report_workspace_status(
-            &ws.workspace_id,
-            ReportWorkspaceStatusRequest {
-                epoch: ws_after_wake.current_epoch,
-                instance_token: ws_after_wake.instance_token.unwrap_or_default(),
-                status: Some(WorkspaceStatus::Idle),
-                active_task_id: Some(rev_item_row.task_id),
-                active_item_id: Some(rev_iid),
-                item_status: Some(TaskItemStatus::SessionIdle),
-                item_progress_pct: Some(100),
-                pending_interaction: None,
-                clear_pending_interaction: true,
-                disk_quota_exceeded: false,
-                last_error: None,
-                runtime_seq: 0,
-                pre_checkpoint: false,
-            },
-        )
+    assert_eq!(sub1_cur.status, ManagedSubsessionStatus::Reviewing);
+    let main_rev_id = sub1_cur
+        .review_item_id
+        .clone()
+        .expect("REVIEWING subsession must hold main review_item_id");
+
+    let ws_before_replay = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    let replay_rev = ws_before_replay.context_revision + 1;
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/states",
+            ws.workspace_id
+        ))
+        .json(&CommitWorkspaceStateRequest {
+            epoch: ws_before_replay.current_epoch,
+            context_revision: replay_rev,
+            instance_token: ws_before_replay.instance_token.clone().unwrap_or_default(),
+            git_branch: "master".into(),
+            git_commit_sha: ws_before_replay
+                .head_commit_sha
+                .clone()
+                .unwrap_or_else(|| "c".repeat(40)),
+            context_digest_sha256: "e".repeat(64),
+            trigger_task_id: Some(sub1_task_id.clone()),
+            trigger_item_id: Some(sub1_item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            purged_ephemeral_paths: vec![],
+            committed_by_node: Some("node-sub-reclaim".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({ "response_preview": "slice 1 replay" })),
+            guard_runs: vec![],
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            data_repos_snapshot: vec![],
+            runtime_seq: ws_before_replay.runtime_seq + 1,
+            item_status_already_reported: false,
+            turn_changed_files: vec![],
+            data_repo_dirty_count: None,
+            data_repos_state: vec![],
+            turn_telemetry: None,
+            diagnostic_snapshot: None,
+            data_repo_export_snapshots: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_for_state_commit_eval_max_rev(&ws.workspace_id, replay_rev).await;
+
+    let ws_before_late_rep = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    client
+        .post(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/report",
+            ws.workspace_id
+        ))
+        .json(&ReportWorkspaceStatusRequest {
+            epoch: ws_before_late_rep.current_epoch,
+            instance_token: ws_before_late_rep.instance_token.unwrap_or_default(),
+            status: None,
+            active_task_id: Some(sub1_task_id.clone()),
+            active_item_id: Some(sub1_item_id.clone()),
+            item_status: Some(TaskItemStatus::Skipped),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            disk_quota_exceeded: false,
+            last_error: Some("late skipped report".into()),
+            runtime_seq: 0,
+            pre_checkpoint: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let sub1_after_replay = repo
+        .get_managed_subsession(&ws.workspace_id, &sub1_id)
         .await
         .unwrap();
-    }
+    assert_eq!(
+        sub1_after_replay.status,
+        ManagedSubsessionStatus::Reviewing,
+        "replayed STATE_COMMIT / late Skipped report must not overwrite REVIEWING"
+    );
+    assert_eq!(
+        sub1_after_replay.review_item_id.as_deref(),
+        Some(main_rev_id.as_str()),
+        "replayed STATE_COMMIT / late Skipped report must preserve review_item_id"
+    );
+    assert_eq!(
+        rec.prompts()
+            .iter()
+            .filter(|p| p.contains(&sub1_id))
+            .count(),
+        1,
+        "main must not be woken twice for SUB-1"
+    );
+
+    // Settle main's review turn to IDLE and ACCEPT sub1 before Part 2 so BuiltinGit commits succeed.
+    let ws_after_wake = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    let rev_item_row = repo.get_task_item(&main_rev_id).await.unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_after_wake.current_epoch,
+            instance_token: ws_after_wake.instance_token.unwrap_or_default(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(rev_item_row.task_id),
+            active_item_id: Some(main_rev_id),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            disk_quota_exceeded: false,
+            last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
     let accept_sub1: taskflow_proto::ReviewManagedSubsessionResponse = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/subsessions/{sub1_id}/review",

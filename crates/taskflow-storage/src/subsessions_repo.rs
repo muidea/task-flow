@@ -290,6 +290,45 @@ impl TaskFlowRepo {
         Ok(res.rows_affected() == 1)
     }
 
+    /// Forward-only promotion of a terminal managed subsession to `PENDING_MAIN_REVIEW`.
+    /// Never reverts `REVIEWING` or terminal (`ACCEPTED`/`CANCELLED`/`DESTROYED`) rows and
+    /// never clears an active `review_item_id`.
+    pub async fn promote_managed_subsession_to_pending_review(
+        &self,
+        workspace_id: &str,
+        subsession_id: &str,
+        expected_item_id: &str,
+        review_note: Option<&str>,
+    ) -> TaskFlowResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        let res = sqlx::query(
+            r#"
+            UPDATE workspace_managed_subsessions
+            SET status = 'PENDING_MAIN_REVIEW',
+                review_item_id = NULL,
+                review_note = COALESCE(?, review_note),
+                updated_at = ?
+            WHERE workspace_id = ? AND subsession_id = ? AND item_id = ?
+              AND status IN ('PENDING', 'RUNNING', 'REWORK_REQUESTED', 'FAILED')
+            "#,
+        )
+        .bind(review_note)
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(subsession_id)
+        .bind(expected_item_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() == 1 {
+            crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id)
+                .await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(res.rows_affected() == 1)
+    }
+
     pub async fn mark_managed_subsession_reviewing(
         &self,
         workspace_id: &str,
