@@ -28168,6 +28168,7 @@ mod tests {
         let state_ids: Vec<&str> = res.repo_states.iter().map(|s| s.repo_id.as_str()).collect();
         assert_eq!(state_ids, vec!["repo-a", "repo-b", "repo-c"]);
 
+        let _ = (&log_a, &log_b, &log_c);
         #[cfg(unix)]
         {
             assert!(
