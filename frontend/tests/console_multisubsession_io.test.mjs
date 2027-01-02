@@ -35,6 +35,12 @@ function loadAppHooks() {
   resolveReviewCycleOwnerMeta,
   saveConsoleSessionDraft,
   restoreConsoleSessionDraft,
+  restorePromptIntoSessionDraft,
+  collectWorkspaceSubSessions,
+  triggerConsoleMainReclaimAction,
+  confirmCancelManagedSubsessionAction,
+  clearDestroyedConsoleSessionState,
+  syncConsoleJumpBottomBtn,
   ensureSessionBucket,
 };`;
 }
@@ -89,6 +95,8 @@ function createEl(tag = 'div', id = '', domById = null, toasts = null) {
     appendChild(c) {
       if (c.parentNode && c.parentNode !== this) {
         c.parentNode.children = c.parentNode.children.filter(x => x !== c);
+      } else if (c.parentNode === this) {
+        this.children = this.children.filter(x => x !== c);
       }
       c.parentNode = this;
       this.children.push(c);
@@ -96,6 +104,24 @@ function createEl(tag = 'div', id = '', domById = null, toasts = null) {
         toasts.push(String(c.textContent || ''));
       }
       return c;
+    },
+    insertBefore(c, ref = null) {
+      if (c.parentNode) {
+        c.parentNode.children = c.parentNode.children.filter(x => x !== c);
+      }
+      c.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, c);
+      else this.children.push(c);
+      return c;
+    },
+    get firstElementChild() {
+      return this.children[0] || null;
+    },
+    get nextElementSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.children.indexOf(this);
+      return idx >= 0 ? this.parentNode.children[idx + 1] || null : null;
     },
     remove() {
       if (this.parentNode) {
@@ -151,6 +177,10 @@ function createHarness() {
     'wc-acp-model-effort-pill',
     'wc-stop-turn-btn',
     'wc-primary-viewport',
+    'wc-jump-bottom-btn',
+    'wc-new-session-box',
+    'wc-new-session-input',
+    'wc-new-session-ok',
     'wc-banner',
     'wc-interaction-bar',
     'wc-composer-form',
@@ -176,6 +206,7 @@ function createHarness() {
     createEl(id === 'wc-composer-input' ? 'textarea' : 'div', id, domById, toasts);
   }
 
+  const reviewCardEls = [];
   const doc = {
     body: createEl('body', '', domById, toasts),
     documentElement: createEl('html', '', domById, toasts),
@@ -186,6 +217,7 @@ function createHarness() {
     querySelectorAll: sel => {
       if (sel === '.wc-ts-btn') return tsBtns;
       if (sel === '.wc-tf-btn') return tfBtns;
+      if (sel === '[data-review-card]') return reviewCardEls;
       return [];
     },
     addEventListener(type, fn) {
@@ -275,7 +307,7 @@ function createHarness() {
     }
   };
 
-  return { mio: sandbox.__mio, domById, toasts, tsBtns, tfBtns, dispatchDocClick };
+  return { mio: sandbox.__mio, domById, toasts, tsBtns, tfBtns, reviewCardEls, dispatchDocClick };
 }
 
 function seedMultiSubsessionState(mio) {
@@ -522,4 +554,227 @@ test('zero-inline CSP invariant holds across updated index.html and app.js', () 
     const hits = src.match(re);
     assert.equal(hits, null, `Found inline event handlers in ${rel}: ${JSON.stringify(hits)}`);
   }
+});
+
+test('F-01 cross-session queue withdraw-to-edit saves text and capped attachments into target draft', async () => {
+  const { mio, domById, toasts } = createHarness();
+  seedMultiSubsessionState(mio);
+
+  const mkRef = (n, sizeBytes = 1024) => ({
+    attachment_id: `att-${n}`,
+    filename: `f${n}.txt`,
+    mime_type: 'text/plain',
+    size_bytes: sizeBytes,
+    relative_path: `uploads/f${n}.txt`,
+  });
+
+  // Currently viewing sub-a2a with unsent draft; main already has 2 draft attachments.
+  mio.state.liveConsole.sessionKey = 'sub-a2a';
+  mio.state.liveConsole.draftBySession = {
+    main: {
+      text: 'existing main draft',
+      attachments: [
+        { id: 'd1', file: null, uploadedRef: mkRef('d1'), isImg: false, previewUrl: null },
+        { id: 'd2', file: null, uploadedRef: mkRef('d2'), isImg: false, previewUrl: null },
+      ],
+    },
+  };
+  mio.state.liveConsole.queuedPrompts = [
+    {
+      queue_id: 'QTN-M1',
+      session_key: 'main',
+      prompt: 'restored main turn',
+      status: 'QUEUED',
+      attachments: [mkRef(1), mkRef(2), mkRef(3), mkRef(4)],
+    },
+  ];
+  domById.get('wc-composer-input').value = 'sub-a2a draft untouched';
+
+  let deletedArgs = null;
+  mio.api.deleteWorkspaceQueuedTurn = async (wsId, qid) => {
+    deletedArgs = { wsId, qid };
+    return { queued_turns: [] };
+  };
+
+  await mio.handleConsoleQueueWithdrawAction(
+    { dataset: { queueId: 'QTN-M1', idx: '0' } },
+    true
+  );
+
+  assert.deepEqual(deletedArgs, { wsId: 'WS-MIO-1', qid: 'QTN-M1' });
+  assert.equal(domById.get('wc-composer-input').value, 'sub-a2a draft untouched');
+  assert.equal(mio.state.liveConsole.draftBySession.main.text, 'restored main turn\nexisting main draft');
+  assert.equal(mio.state.liveConsole.draftBySession.main.attachments.length, 5);
+  assert.ok(toasts.some(t => t.includes('已撤回到 main 会话草稿')));
+  assert.ok(toasts.some(t => t.includes('超过 5 个或 20MB')));
+  assert.ok(domById.get('wc-session-strip').innerHTML.includes('✎'));
+
+  // Switching back to main restores the merged text & 5 attachments.
+  await mio.switchConsoleSession('main');
+  assert.equal(domById.get('wc-composer-input').value, 'restored main turn\nexisting main draft');
+  assert.equal(mio.state.liveConsole.pendingAttachments.length, 5);
+
+  // Local-only queue entry path also restores into target session draft instead of dropping.
+  await mio.switchConsoleSession('sub-a2a');
+  mio.state.liveConsole.draftBySession = {};
+  mio.state.liveConsole.queuedPrompts = [
+    { session_key: 'main', text: 'local queued main text', _localOnly: true, attachments: [] },
+  ];
+  await mio.handleConsoleQueueWithdrawAction({ dataset: { idx: '0' } }, true);
+  assert.equal(mio.state.liveConsole.draftBySession.main.text, 'local queued main text');
+  assert.equal(mio.state.liveConsole.queuedPrompts.length, 0);
+});
+
+test('F-02 free session stays active in strip with draft/queued turn and skips reclaim-all without live process', async () => {
+  const { mio, domById } = createHarness();
+  seedMultiSubsessionState(mio);
+
+  // Create new free session via #wc-new-session-ok.
+  const newInput = domById.get('wc-new-session-input');
+  newInput.value = 'debug-1';
+  const okListeners = domById.get('wc-new-session-ok').listeners.get('click') || [];
+  for (const fn of okListeners) await fn({});
+  assert.equal(mio.state.liveConsole.sessionKey, 'debug-1');
+
+  const debugRow = mio.collectWorkspaceSubSessions().find(r => r.sessionKey === 'debug-1');
+  assert.ok(debugRow);
+  assert.equal(debugRow.stateCode, 'idle_live');
+  assert.equal(debugRow.hasLiveProcess, false);
+
+  mio.renderConsoleSessionStrip();
+  let stripHtml = domById.get('wc-session-strip').innerHTML;
+  assert.match(stripHtml, /debug-1/);
+  assert.match(stripHtml, /空闲/);
+  assert.equal(stripHtml.includes('已回收'), false);
+
+  // Write draft in debug-1, switch back to main -> debug-1 stays visible with ✎.
+  domById.get('wc-composer-input').value = 'inspect retry bug';
+  await mio.switchConsoleSession('main');
+  stripHtml = domById.get('wc-session-strip').innerHTML;
+  assert.match(stripHtml, /debug-1/);
+  assert.match(stripHtml, /✎/);
+
+  // Closed free session with queued turn remains retained in active strip rows with 排队中 badge.
+  mio.state.liveConsole.draftBySession = {};
+  mio.ensureSessionBucket('old-free').closed = true;
+  mio.state.liveConsole.queuedPrompts = [
+    { queue_id: 'QTN-OF', session_key: 'old-free', prompt: 'queued on closed free', status: 'QUEUED' },
+  ];
+  mio.renderConsoleSessionStrip();
+  stripHtml = domById.get('wc-session-strip').innerHTML;
+  assert.match(stripHtml, /old-free/);
+  assert.match(stripHtml, /排队中/);
+
+  // Reclaim-all skips debug-1 (hasLiveProcess=false) and only targets live idle processes.
+  const closedKeys = [];
+  mio.api.sendWorkspaceInput = async (_wsId, body) => {
+    closedKeys.push(body?.payload?.session_key);
+    return { accepted: true };
+  };
+  mio.state.liveConsole.snapshot.sessions.push({ session_key: 'live-free', status: 'SESSION_IDLE', turn_count: 1 });
+  mio.state.liveConsole._subSessionsCollapsed = false;
+  mio.renderConsoleSubSessionsBar();
+  const barListeners = domById.get('wc-subsessions-bar').listeners.get('click') || [];
+  const reclaimAllBtn = {
+    disabled: false,
+    getAttribute: k => (k === 'data-subsess-act' ? 'reclaim-all' : null),
+    closest: sel => (sel === '[data-subsess-act]' ? reclaimAllBtn : null),
+  };
+  for (const fn of barListeners) await fn({ target: reclaimAllBtn });
+  assert.deepEqual(closedKeys, ['live-free']);
+});
+
+test('F-04 cross-workspace isolation, cancel-managed destroyed=false & draft cleanup, and drawer strip sync', async () => {
+  const { mio, domById, toasts } = createHarness();
+  seedMultiSubsessionState(mio);
+
+  // 1. Cross-workspace switch while trigger-main-reclaim is in flight must not touch new workspace.
+  let resolveReclaim;
+  mio.api.reclaimWorkspaceSubsessions = () =>
+    new Promise(resolve => {
+      resolveReclaim = resolve;
+    });
+  const reclaimPromise = mio.triggerConsoleMainReclaimAction({ disabled: false });
+  mio.state.liveConsole.wsId = 'WS-OTHER';
+  mio.state.liveConsole.sessionKey = 'sub-other';
+  resolveReclaim({ status: 'MANAGED_SUBSESSION_REVIEW_TRIGGERED' });
+  await reclaimPromise;
+  assert.equal(mio.state.liveConsole.wsId, 'WS-OTHER');
+  assert.equal(mio.state.liveConsole.sessionKey, 'sub-other');
+
+  // 2. cancel-managed with destroyed=false keeps local caches & draftBySession intact.
+  seedMultiSubsessionState(mio);
+  mio.state.liveConsole.sessionKey = 'sub-a2a';
+  mio.ensureSessionBucket('sub-a2a');
+  mio.state.liveConsole.draftBySession = { 'sub-a2a': { text: 'keep me', attachments: [] } };
+  mio.api.reviewManagedSubsession = async () => ({ destroyed: false });
+  mio.confirmCancelManagedSubsessionAction('SUB-A2A', 'sub-a2a', { disabled: false });
+  await mio.state.confirmCallback();
+  assert.ok(mio.state.liveConsole.turnsBySession['sub-a2a']);
+  assert.equal(mio.state.liveConsole.draftBySession['sub-a2a'].text, 'keep me');
+  assert.ok(toasts.some(t => t.includes('稍后自动销毁')));
+
+  // 3. cancel-managed with destroyed=true cleans turns, keys, snapshot, draft and switches to main.
+  mio.api.reviewManagedSubsession = async () => ({ destroyed: true });
+  mio.confirmCancelManagedSubsessionAction('SUB-A2A', 'sub-a2a', { disabled: false });
+  await mio.state.confirmCallback();
+  assert.equal(mio.state.liveConsole.turnsBySession['sub-a2a'], undefined);
+  assert.equal(mio.state.liveConsole.sessionKeys.includes('sub-a2a'), false);
+  assert.equal(mio.state.liveConsole.draftBySession['sub-a2a'], undefined);
+  assert.equal(mio.state.liveConsole.sessionKey, 'main');
+
+  // 4. toggle-bar in #wc-subsessions-bar syncs #wc-session-strip drawer button label.
+  seedMultiSubsessionState(mio);
+  mio.state.liveConsole._subSessionsCollapsed = false;
+  mio.renderConsoleSessionStrip();
+  mio.renderConsoleSubSessionsBar();
+  const barListeners = domById.get('wc-subsessions-bar').listeners.get('click') || [];
+  const toggleBtn = {
+    getAttribute: k => (k === 'data-subsess-act' ? 'toggle-bar' : null),
+    closest: sel => (sel === '[data-subsess-act]' ? toggleBtn : null),
+  };
+  for (const fn of barListeners) await fn({ target: toggleBtn });
+  assert.equal(mio.state.liveConsole._subSessionsCollapsed, true);
+  assert.match(domById.get('wc-session-strip').innerHTML, /▾/);
+});
+
+test('F-05 per-session autoFollow syncs scrollTop restoration and review card jump', async () => {
+  const { mio, domById, reviewCardEls } = createHarness();
+  seedMultiSubsessionState(mio);
+
+  const vp = domById.get('wc-primary-viewport');
+  const jumpBtn = domById.get('wc-jump-bottom-btn');
+  vp.scrollHeight = 1000;
+  vp.clientHeight = 300;
+  vp.scrollTop = 100;
+  mio.state.liveConsole.autoFollow = false;
+
+  // Scenario A: main scrolled up -> first switch to unvisited sub-a2a sticks to bottom with autoFollow=true.
+  await mio.switchConsoleSession('sub-a2a');
+  assert.equal(mio.state.liveConsole.autoFollow, true);
+  assert.equal(mio.state.liveConsole.autoFollowBySession.main, false);
+  assert.equal(mio.state.liveConsole.scrollBySession.main, 100);
+  assert.equal(vp.scrollTop, vp.scrollHeight);
+
+  // Scenario B: switch back to main -> restores scrollTop=100, autoFollow=false, jump-bottom visible.
+  await mio.switchConsoleSession('main');
+  assert.equal(vp.scrollTop, 100);
+  assert.equal(mio.state.liveConsole.autoFollow, false);
+  assert.equal(jumpBtn.classList.contains('hidden'), false);
+  mio.renderConsoleOutput();
+  assert.equal(vp.scrollTop, 100);
+
+  // Scenario C: jumping to a review card disables autoFollow for the target session and calls scrollIntoView.
+  let scrolledIntoView = false;
+  reviewCardEls.push({
+    getAttribute: k => (k === 'data-review-card' ? 'RCY-7218' : null),
+    scrollIntoView: () => {
+      scrolledIntoView = true;
+    },
+  });
+  mio.state.liveConsole._pendingScrollToReviewCycleId = 'RCY-7218';
+  await mio.switchConsoleSession('sub-a2a');
+  assert.equal(scrolledIntoView, true);
+  assert.equal(mio.state.liveConsole.autoFollow, false);
+  assert.equal(mio.state.liveConsole.autoFollowBySession['sub-a2a'], false);
 });

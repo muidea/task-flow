@@ -11100,6 +11100,58 @@ async fn v212_e2e_controlled_subsession_turn_guardrail_blocks_ordinary_turns_and
         .status();
     assert_eq!(app_st, StatusCode::CONFLICT);
 
+    // Direct /input SendTurn and AppendTurn against a controlled sub-* MUST also return 409.
+    let input_send_st = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/input",
+            ws.workspace_id
+        ))
+        .json(&WorkspaceInputCommand {
+            expected_epoch: ws_bound.workspace.current_epoch,
+            idempotency_key: "bad-input-send-sub-1a".into(),
+            payload: WorkspaceInputPayload::SendTurn {
+                session_key: sub_sk.clone(),
+                item_id: Some(sub_item_id.clone()),
+                prompt: "bypass via /input SendTurn".into(),
+                model: None,
+                thought_level: None,
+                attachments: vec![],
+                system_context: None,
+                turn_id: None,
+                guard_auto_fix: None,
+                review_auto_fix: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(input_send_st, StatusCode::CONFLICT);
+
+    let input_append_st = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/input",
+            ws.workspace_id
+        ))
+        .json(&WorkspaceInputCommand {
+            expected_epoch: ws_bound.workspace.current_epoch,
+            idempotency_key: "bad-input-append-sub-1a".into(),
+            payload: WorkspaceInputPayload::AppendTurn {
+                session_key: sub_sk.clone(),
+                item_id: Some(sub_item_id.clone()),
+                prompt: "bypass via /input AppendTurn".into(),
+                attachments: vec![],
+                turn_id: None,
+                allow_review_context: false,
+                review_cycle_id: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(input_append_st, StatusCode::CONFLICT);
+
     // 3. Seed blocking AWAITING_HUMAN review owned by this controlled subsession.
     let sub_it = repo.get_task_item(&sub_item_id).await.unwrap();
     let now_rfc = chrono::Utc::now().to_rfc3339();

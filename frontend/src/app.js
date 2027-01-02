@@ -761,6 +761,7 @@ const state = {
     toolsScope: 'current',
     draftBySession: {},
     scrollBySession: {},
+    autoFollowBySession: {},
     _uiFoldBySession: {},
     _unreadSessions: {},
     _pendingScrollToReviewCycleId: null,
@@ -9979,6 +9980,62 @@ function uploadedRefsToPendingAtts(refs) {
   }));
 }
 
+function mergeComposerAttachmentsWithCap(
+  existingAtts,
+  incomingAtts,
+  overflowPrefix = '已恢复文本'
+) {
+  const existing = Array.isArray(existingAtts) ? existingAtts.filter(Boolean) : [];
+  const incoming = Array.isArray(incomingAtts) ? incomingAtts.filter(Boolean) : [];
+  if (incoming.length === 0) return existing;
+  const merged = [...existing];
+  let totalBytes = merged.reduce(
+    (sum, a) => sum + (Number(a?.file?.size ?? a?.uploadedRef?.size_bytes ?? 0) || 0),
+    0
+  );
+  const overflow = [];
+  for (const item of incoming) {
+    const itemBytes = Number(item?.file?.size ?? item?.uploadedRef?.size_bytes ?? 0) || 0;
+    if (merged.length < 5 && totalBytes + itemBytes <= 20 * 1024 * 1024) {
+      merged.push(item);
+      totalBytes += itemBytes;
+    } else {
+      overflow.push(item);
+    }
+  }
+  if (overflow.length > 0) {
+    revokeAttachmentPreviewUrls(overflow);
+    toast(
+      `${overflowPrefix}，但有 ${overflow.length} 个附件因超过 5 个或 20MB 总大小上限未合并`,
+      true
+    );
+  }
+  return merged;
+}
+
+function restorePromptIntoSessionDraft(lc, sessionKey, text, pendingAtts = []) {
+  if (!lc) return;
+  const sk = String(sessionKey || 'main').trim() || 'main';
+  lc.draftBySession =
+    lc.draftBySession && typeof lc.draftBySession === 'object' ? lc.draftBySession : {};
+  const prev = lc.draftBySession[sk] || null;
+  const nextText = String(text || '');
+  const prevText = String(prev?.text || '');
+  const mergedText =
+    nextText && prevText.trim() ? `${nextText}\n${prevText}` : nextText || prevText;
+  const mergedAtts = mergeComposerAttachmentsWithCap(
+    prev?.attachments,
+    pendingAtts,
+    `已恢复文本到 ${sk} 会话草稿`
+  );
+  if (!mergedText && mergedAtts.length === 0) {
+    delete lc.draftBySession[sk];
+  } else {
+    lc.draftBySession[sk] = { text: mergedText, attachments: mergedAtts };
+  }
+  if (typeof renderConsoleSessionStrip === 'function') renderConsoleSessionStrip();
+}
+
 function restorePromptIntoComposer(text, pendingAtts = [], opts = {}) {
   const lc = state.liveConsole;
   const inp = document.getElementById('wc-composer-input');
@@ -9996,27 +10053,11 @@ function restorePromptIntoComposer(text, pendingAtts = [], opts = {}) {
   }
   const incoming = Array.isArray(pendingAtts) ? pendingAtts.filter(Boolean) : [];
   if (incoming.length > 0 && lc) {
-    const existing = Array.isArray(lc.pendingAttachments) ? lc.pendingAttachments : [];
-    const merged = [...existing];
-    let totalBytes = merged.reduce(
-      (sum, a) => sum + (Number(a?.file?.size ?? a?.uploadedRef?.size_bytes ?? 0) || 0),
-      0
+    lc.pendingAttachments = mergeComposerAttachmentsWithCap(
+      lc.pendingAttachments,
+      incoming,
+      '已恢复文本'
     );
-    const overflow = [];
-    for (const item of incoming) {
-      const itemBytes = Number(item?.file?.size ?? item?.uploadedRef?.size_bytes ?? 0) || 0;
-      if (merged.length < 5 && totalBytes + itemBytes <= 20 * 1024 * 1024) {
-        merged.push(item);
-        totalBytes += itemBytes;
-      } else {
-        overflow.push(item);
-      }
-    }
-    if (overflow.length > 0) {
-      revokeAttachmentPreviewUrls(overflow);
-      toast(`已恢复文本，但有 ${overflow.length} 个附件因超过 5 个或 20MB 总大小上限未合并`, true);
-    }
-    lc.pendingAttachments = merged;
   }
   renderConsoleComposerAttachments();
 }
@@ -10764,23 +10805,32 @@ async function handleConsoleQueueWithdrawAction(btn, restoreToComposer = false) 
     try {
       const res = await api.deleteWorkspaceQueuedTurn(wsId, norm.queueId);
       syncConsoleQueuedTurnsFromServer(wsId, Array.isArray(res?.queued_turns) ? res.queued_turns : []);
-      let restored = false;
+      let restoredTarget = '';
       if (
         restoreToComposer &&
         state.liveConsole === lc &&
         lc.open &&
         lc.wsId === wsId &&
-        lc.channel === 'acp' &&
-        lc.sessionKey === norm.sessionKey
+        lc.channel === 'acp'
       ) {
-        restorePromptIntoComposer(norm.text, uploadedRefsToPendingAtts(norm.attachments));
-        restored = true;
+        if (lc.sessionKey === norm.sessionKey) {
+          restorePromptIntoComposer(norm.text, uploadedRefsToPendingAtts(norm.attachments));
+          restoredTarget = 'composer';
+        } else {
+          restorePromptIntoSessionDraft(
+            lc,
+            norm.sessionKey,
+            norm.text,
+            uploadedRefsToPendingAtts(norm.attachments)
+          );
+          restoredTarget = 'draft';
+        }
       }
       toast(
-        restored
+        restoredTarget === 'composer'
           ? `已撤回该排队指令到 ${norm.sessionKey} 输入框`
-          : restoreToComposer && lc.sessionKey !== norm.sessionKey
-            ? `已撤销 ${norm.sessionKey} 的排队指令（保留当前输入框草稿）`
+          : restoredTarget === 'draft'
+            ? `已撤回到 ${norm.sessionKey} 会话草稿`
             : '已撤销该排队指令'
       );
     } catch (err) {
@@ -10815,24 +10865,33 @@ async function handleConsoleQueueWithdrawAction(btn, restoreToComposer = false) 
     lc._urgentSeq = (lc._urgentSeq || 0) + 1;
   }
   lc.selectedQueueIdx = Math.min(lc.selectedQueueIdx || 0, Math.max(0, q.length - 1));
-  let restored = false;
+  let restoredTarget = '';
   if (
     restoreToComposer &&
     state.liveConsole === lc &&
     lc.open &&
     lc.wsId === wsId &&
-    lc.channel === 'acp' &&
-    lc.sessionKey === norm.sessionKey
+    lc.channel === 'acp'
   ) {
-    restorePromptIntoComposer(norm.text, uploadedRefsToPendingAtts(norm.attachments));
-    restored = true;
+    if (lc.sessionKey === norm.sessionKey) {
+      restorePromptIntoComposer(norm.text, uploadedRefsToPendingAtts(norm.attachments));
+      restoredTarget = 'composer';
+    } else {
+      restorePromptIntoSessionDraft(
+        lc,
+        norm.sessionKey,
+        norm.text,
+        uploadedRefsToPendingAtts(norm.attachments)
+      );
+      restoredTarget = 'draft';
+    }
   }
   renderConsoleOutput();
   toast(
-    restored
+    restoredTarget === 'composer'
       ? `已撤回该排队指令到 ${norm.sessionKey} 输入框`
-      : restoreToComposer && lc.sessionKey !== norm.sessionKey
-        ? `已撤销 ${norm.sessionKey} 的排队指令（保留当前输入框草稿）`
+      : restoredTarget === 'draft'
+        ? `已撤回到 ${norm.sessionKey} 会话草稿`
         : '已撤销该排队指令'
   );
 }
@@ -19281,12 +19340,14 @@ async function switchConsoleSession(sessionKey) {
           pendingBeforeCancel.pendingAtts.length > 0))
   );
   cancelPendingAcpSubmit({ restore: true, silent: false });
+  lc.scrollBySession = lc.scrollBySession && typeof lc.scrollBySession === 'object' ? lc.scrollBySession : {};
+  lc.autoFollowBySession = lc.autoFollowBySession && typeof lc.autoFollowBySession === 'object' ? lc.autoFollowBySession : {};
   if (oldKey !== key) {
     const curVp = document.getElementById('wc-primary-viewport');
     if (curVp) {
-      lc.scrollBySession = lc.scrollBySession && typeof lc.scrollBySession === 'object' ? lc.scrollBySession : {};
       lc.scrollBySession[oldKey] = curVp.scrollTop;
     }
+    lc.autoFollowBySession[oldKey] = lc.autoFollow !== false;
     lc._uiFoldBySession = lc._uiFoldBySession && typeof lc._uiFoldBySession === 'object' ? lc._uiFoldBySession : {};
     lc._uiFoldBySession[oldKey] = {
       _openThoughts: { ...(lc._openThoughts || {}) },
@@ -19300,6 +19361,9 @@ async function switchConsoleSession(sessionKey) {
       saveConsoleSessionDraft(lc, oldKey);
     }
   }
+  const savedTargetAutoFollow = lc.autoFollowBySession[key];
+  lc.autoFollow = typeof savedTargetAutoFollow === 'boolean' ? savedTargetAutoFollow : true;
+  lc.hasUnreadBelow = false;
   resetAcpTurnTimingState();
   const restoredFold = lc._uiFoldBySession?.[key] || {};
   lc._openThoughts = { ...(restoredFold._openThoughts || {}) };
@@ -19372,8 +19436,23 @@ async function switchConsoleSession(sessionKey) {
     if (card && typeof card.scrollIntoView === 'function') {
       card.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
-  } else if (afterVp && typeof lc.scrollBySession?.[key] === 'number') {
+    lc.autoFollow = false;
+    lc.autoFollowBySession[key] = false;
+    syncConsoleJumpBottomBtn();
+  } else if (afterVp && typeof lc.scrollBySession?.[key] === 'number' && savedTargetAutoFollow !== true) {
     afterVp.scrollTop = lc.scrollBySession[key];
+    const dist = afterVp.scrollHeight - afterVp.scrollTop - afterVp.clientHeight;
+    const nearBottom = dist < 48;
+    lc.autoFollow = nearBottom;
+    lc.autoFollowBySession[key] = nearBottom;
+    syncConsoleJumpBottomBtn();
+  } else {
+    lc.autoFollow = true;
+    lc.autoFollowBySession[key] = true;
+    if (afterVp) {
+      afterVp.scrollTop = afterVp.scrollHeight;
+    }
+    syncConsoleJumpBottomBtn();
   }
   if (targetWsId && lc.channel === 'acp' && lc.agentProfile) {
     void fetchWorkspaceAcpProfileOptionsAsync(targetWsId, lc.agentProfile);
@@ -19416,6 +19495,26 @@ function isDestroyedEphemeralSubSession(
   if (!linkedDraft) return true;
   if (['COMPLETED', 'ARCHIVED', 'MERGED'].includes(linkedDraft.status)) return true;
   return false;
+}
+
+function clearDestroyedConsoleSessionState(lc, sessionKey) {
+  const sk = String(sessionKey || '').trim();
+  if (!lc || !sk) return;
+  if (lc.turnsBySession && lc.turnsBySession[sk]) delete lc.turnsBySession[sk];
+  if (Array.isArray(lc.sessionKeys)) lc.sessionKeys = lc.sessionKeys.filter(k => k !== sk);
+  if (Array.isArray(lc.snapshot?.sessions)) {
+    lc.snapshot.sessions = lc.snapshot.sessions.filter(s => s?.session_key !== sk);
+  }
+  if (lc.draftBySession && lc.draftBySession[sk]) {
+    if (Array.isArray(lc.draftBySession[sk]?.attachments)) {
+      revokeAttachmentPreviewUrls(lc.draftBySession[sk].attachments);
+    }
+    delete lc.draftBySession[sk];
+  }
+  if (lc.scrollBySession) delete lc.scrollBySession[sk];
+  if (lc.autoFollowBySession) delete lc.autoFollowBySession[sk];
+  if (lc._uiFoldBySession) delete lc._uiFoldBySession[sk];
+  if (lc._unreadSessions) delete lc._unreadSessions[sk];
 }
 
 function pruneDestroyedEphemeralSubSessions(lc) {
@@ -19519,9 +19618,7 @@ function pruneDestroyedEphemeralSubSessions(lc) {
         blockingReviewCycle
       )
     ) {
-      if (lc.turnsBySession && lc.turnsBySession[sk]) {
-        delete lc.turnsBySession[sk];
-      }
+      clearDestroyedConsoleSessionState(lc, sk);
       if (lc.sessionKey === sk) {
         activeWasDestroyed = true;
       }
@@ -19589,6 +19686,12 @@ function collectWorkspaceSubSessions() {
       itemsByKey.get(sk).push(it);
     });
 
+  const queuedKeys = new Set();
+  (Array.isArray(lc.queuedPrompts) ? lc.queuedPrompts : []).forEach(q => {
+    const sk = String(normalizeQueuedPromptItem(q).sessionKey || 'main').trim() || 'main';
+    if (sk !== 'main' && !isReviewSubsessionKey(sk)) queuedKeys.add(sk);
+  });
+
   const allKeys = new Set();
   itemsByKey.forEach((_, sk) => {
     if (!isReviewSubsessionKey(sk)) allKeys.add(sk);
@@ -19602,6 +19705,14 @@ function collectWorkspaceSubSessions() {
   managedSubByKey.forEach((_, sk) => {
     if (sk !== 'main' && !isReviewSubsessionKey(sk)) allKeys.add(sk);
   });
+  queuedKeys.forEach(sk => {
+    allKeys.add(sk);
+  });
+  Object.keys(lc.draftBySession || {}).forEach(sk => {
+    if (sk && sk !== 'main' && !isReviewSubsessionKey(sk) && sessionHasUnsavedDraft(lc, sk)) {
+      allKeys.add(sk);
+    }
+  });
   (Array.isArray(lc.sessionKeys) ? lc.sessionKeys : []).forEach(sk => {
     if (sk && sk !== 'main' && !isReviewSubsessionKey(sk)) allKeys.add(sk);
   });
@@ -19612,6 +19723,7 @@ function collectWorkspaceSubSessions() {
     const latestItem = list.length ? list[list.length - 1] : null;
     const liveSess = liveByKey.get(sk) || null;
     const bucket = lc.turnsBySession?.[sk] || null;
+    const hasQueuedForKey = queuedKeys.has(sk);
     const linkedDraft =
       (latestItem && draftByItemObj.get(latestItem.item_id)) ||
       draftBySessionKey.get(sk) ||
@@ -19628,7 +19740,7 @@ function collectWorkspaceSubSessions() {
         liveSess,
         list,
         bucket,
-        false,
+        hasQueuedForKey,
         managedSub,
         blockingReviewCycle
       )
@@ -19667,7 +19779,14 @@ function collectWorkspaceSubSessions() {
           linkedDraft?.status === 'DISPATCHED' &&
           (itemSt === 'COMPLETED' || itemSt === 'SESSION_IDLE' || !liveSess)));
     const hasLiveSession = Boolean(liveSess && !isRunning);
-    const isIdleLive = !isAwaitingReview && !blockingReviewCycle && (hasLiveSession || itemSt === 'SESSION_IDLE');
+    const hasLiveProcess = Boolean(hasLiveSession || itemSt === 'SESSION_IDLE');
+    const isFreeActiveSession =
+      !isDraft &&
+      !isManagedSub &&
+      !bucket?.closed &&
+      (list.length === 0 || hasQueuedForKey || sessionHasUnsavedDraft(lc, sk));
+    const isIdleLive =
+      !isAwaitingReview && !blockingReviewCycle && (hasLiveProcess || isFreeActiveSession);
 
     let stateCode = 'closed';
     let sortRank = 60;
@@ -19748,6 +19867,7 @@ function collectWorkspaceSubSessions() {
       itemStatus: itemSt,
       liveSess,
       hasLiveSession,
+      hasLiveProcess,
       turnCount,
       modelName,
       outcomePreview,
@@ -19892,12 +20012,17 @@ function renderConsoleSessionStrip() {
   strip.classList.remove('hidden');
 
   const curSk = String(lc.sessionKey || 'main').trim() || 'main';
-  const activeRows = rows.filter(r => r.stateCode !== 'closed');
   const queuedCountBySk = new Map();
   (Array.isArray(lc.queuedPrompts) ? lc.queuedPrompts : []).forEach(q => {
     const sk = String(normalizeQueuedPromptItem(q).sessionKey || 'main').trim() || 'main';
     queuedCountBySk.set(sk, (queuedCountBySk.get(sk) || 0) + 1);
   });
+  const activeRows = rows.filter(
+    r =>
+      r.stateCode !== 'closed' ||
+      sessionHasUnsavedDraft(lc, r.sessionKey) ||
+      (queuedCountBySk.get(r.sessionKey) || 0) > 0
+  );
   const unreadMap = lc._unreadSessions || {};
   const mainTurns = resolveSessionDisplayTurnCount('main');
   const mainQ = queuedCountBySk.get('main') || 0;
@@ -19958,38 +20083,49 @@ function renderConsoleSessionStrip() {
   ];
 
   activeRows.forEach(r => {
+    const rowQ = queuedCountBySk.get(r.sessionKey) || 0;
+    const rowDraft = sessionHasUnsavedDraft(lc, r.sessionKey);
     const isRevAh = r.stateCode === 'reviewing' && r.reviewCycleStatus === 'AWAITING_HUMAN';
     const dotCls =
-      r.stateCode === 'running'
-        ? 'bg-emerald-500 acp-pulse-dot'
-        : r.stateCode === 'awaiting_input'
-          ? 'bg-violet-500'
-          : isRevAh
-            ? 'bg-rose-500'
-            : r.stateCode === 'reviewing'
-              ? 'bg-amber-500'
-              : r.stateCode === 'awaiting_review'
-                ? 'bg-indigo-500'
-                : r.stateCode === 'failed'
-                  ? 'bg-rose-500'
-                  : r.stateCode === 'queued'
-                    ? 'bg-sky-500'
-                    : 'bg-cyan-500';
-    const miniBadge = isRevAh
-      ? '<span class="px-1 py-0 rounded-full bg-rose-100 border border-rose-200 text-rose-800 text-[9.5px] font-bold">评审待决</span>'
-      : r.stateCode === 'reviewing'
-        ? '<span class="px-1 py-0 rounded-full bg-amber-100 border border-amber-200 text-amber-900 text-[9.5px] font-bold">评审中</span>'
+      r.stateCode === 'closed'
+        ? 'bg-slate-400'
         : r.stateCode === 'running'
-          ? '<span class="px-1 py-0 rounded-full bg-emerald-100 border border-emerald-200 text-emerald-800 text-[9.5px] font-bold">运行中</span>'
+          ? 'bg-emerald-500 acp-pulse-dot'
           : r.stateCode === 'awaiting_input'
-            ? '<span class="px-1 py-0 rounded-full bg-violet-100 border border-violet-200 text-violet-800 text-[9.5px] font-bold">待审批</span>'
-            : r.stateCode === 'awaiting_review'
-              ? '<span class="px-1 py-0 rounded-full bg-indigo-100 border border-indigo-200 text-indigo-800 text-[9.5px] font-bold">待验收</span>'
-              : r.stateCode === 'failed'
-                ? '<span class="px-1 py-0 rounded-full bg-rose-100 border border-rose-200 text-rose-800 text-[9.5px] font-bold">失败</span>'
-                : r.stateCode === 'queued'
-                  ? '<span class="px-1 py-0 rounded-full bg-sky-100 border border-sky-200 text-sky-800 text-[9.5px] font-bold">待执行</span>'
-                  : '<span class="px-1 py-0 rounded-full bg-cyan-100 border border-cyan-200 text-cyan-800 text-[9.5px] font-bold">空闲</span>';
+            ? 'bg-violet-500'
+            : isRevAh
+              ? 'bg-rose-500'
+              : r.stateCode === 'reviewing'
+                ? 'bg-amber-500'
+                : r.stateCode === 'awaiting_review'
+                  ? 'bg-indigo-500'
+                  : r.stateCode === 'failed'
+                    ? 'bg-rose-500'
+                    : r.stateCode === 'queued'
+                      ? 'bg-sky-500'
+                      : 'bg-cyan-500';
+    const miniBadge =
+      r.stateCode === 'closed'
+        ? rowDraft
+          ? '<span class="px-1 py-0 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[9.5px] font-semibold">有草稿</span>'
+          : rowQ > 0
+            ? '<span class="px-1 py-0 rounded-full bg-sky-50 border border-sky-200 text-sky-800 text-[9.5px] font-semibold">排队中</span>'
+            : '<span class="px-1 py-0 rounded-full bg-slate-100 border border-slate-200 text-slate-600 text-[9.5px] font-semibold">已回收</span>'
+        : isRevAh
+          ? '<span class="px-1 py-0 rounded-full bg-rose-100 border border-rose-200 text-rose-800 text-[9.5px] font-bold">评审待决</span>'
+          : r.stateCode === 'reviewing'
+            ? '<span class="px-1 py-0 rounded-full bg-amber-100 border border-amber-200 text-amber-900 text-[9.5px] font-bold">评审中</span>'
+            : r.stateCode === 'running'
+              ? '<span class="px-1 py-0 rounded-full bg-emerald-100 border border-emerald-200 text-emerald-800 text-[9.5px] font-bold">运行中</span>'
+              : r.stateCode === 'awaiting_input'
+                ? '<span class="px-1 py-0 rounded-full bg-violet-100 border border-violet-200 text-violet-800 text-[9.5px] font-bold">待审批</span>'
+                : r.stateCode === 'awaiting_review'
+                  ? '<span class="px-1 py-0 rounded-full bg-indigo-100 border border-indigo-200 text-indigo-800 text-[9.5px] font-bold">待验收</span>'
+                  : r.stateCode === 'failed'
+                    ? '<span class="px-1 py-0 rounded-full bg-rose-100 border border-rose-200 text-rose-800 text-[9.5px] font-bold">失败</span>'
+                    : r.stateCode === 'queued'
+                      ? '<span class="px-1 py-0 rounded-full bg-sky-100 border border-sky-200 text-sky-800 text-[9.5px] font-bold">待执行</span>'
+                      : '<span class="px-1 py-0 rounded-full bg-cyan-100 border border-cyan-200 text-cyan-800 text-[9.5px] font-bold">空闲</span>';
     tabs.push(
       mkPill({
         sk: r.sessionKey,
@@ -19997,8 +20133,8 @@ function renderConsoleSessionStrip() {
         subLabel: r.title || '',
         dotCls,
         miniBadge,
-        qCnt: queuedCountBySk.get(r.sessionKey) || 0,
-        hasDraft: sessionHasUnsavedDraft(lc, r.sessionKey),
+        qCnt: rowQ,
+        hasDraft: rowDraft,
         unread: Boolean(unreadMap[r.sessionKey] && curSk !== r.sessionKey),
       })
     );
@@ -20093,7 +20229,9 @@ function renderConsoleSubSessionsBar() {
           ? '<span class="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-semibold" title="关联独立只读评审已暂停等待人工处理">评审待人工处理</span>'
           : '<span class="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-semibold" title="独立只读评审子会话正在核查改动">只读评审中</span>';
       case 'idle_live':
-        return '<span class="px-1.5 py-0.5 rounded-full bg-cyan-100 text-cyan-900 border border-cyan-300 font-semibold" title="子会话进程驻留中，可继续对话或立即回收">驻留空闲</span>';
+        return r.hasLiveProcess
+          ? '<span class="px-1.5 py-0.5 rounded-full bg-cyan-100 text-cyan-900 border border-cyan-300 font-semibold" title="子会话进程驻留中，可继续对话或立即回收">驻留空闲</span>'
+          : '<span class="px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200 font-semibold" title="自由会话尚未启动进程，可随时发送消息">空闲</span>';
       case 'queued':
         return `<span class="px-1.5 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-200 font-semibold">${r.itemStatus === 'PAUSED' ? '已暂停' : '待执行'}</span>`;
       case 'failed':
@@ -20158,7 +20296,10 @@ function renderConsoleSubSessionsBar() {
         Boolean(r.managedSubsessionId) &&
         !['ACCEPTED', 'CANCELLED', 'DESTROYED'].includes(r.managedStatus) &&
         !['MIGRATING', 'COMPLETED'].includes(wsStatus);
-      const canReclaim = (r.stateCode === 'idle_live' || (r.stateCode === 'awaiting_review' && r.hasLiveSession)) && lc.interactive;
+      const canReclaim =
+        ((r.stateCode === 'idle_live' && r.hasLiveProcess) ||
+          (r.stateCode === 'awaiting_review' && r.hasLiveSession)) &&
+        lc.interactive;
       const liveActivityLabel = (() => {
         if (r.stateCode !== 'running' && r.stateCode !== 'awaiting_input') return '';
         const age = r.lastActivityAt ? formatTodoAgeLabel(r.lastActivityAt) : '';
@@ -22830,6 +22971,7 @@ async function openLiveConsole(wsId, opts = {}) {
     toolsScope: 'current',
     draftBySession: {},
     scrollBySession: {},
+    autoFollowBySession: {},
     _uiFoldBySession: {},
     _unreadSessions: {},
     _pendingScrollToReviewCycleId: null,
@@ -23152,6 +23294,7 @@ function closeLiveConsole(opts = {}) {
   state.liveConsole.toolsScope = 'current';
   state.liveConsole.draftBySession = {};
   state.liveConsole.scrollBySession = {};
+  state.liveConsole.autoFollowBySession = {};
   state.liveConsole._uiFoldBySession = {};
   state.liveConsole._unreadSessions = {};
   state.liveConsole._pendingScrollToReviewCycleId = null;
@@ -27482,6 +27625,88 @@ document.getElementById('wc-session-select')?.addEventListener('change', async e
   }
   await switchConsoleSession(val);
 });
+async function triggerConsoleMainReclaimAction(btn = null) {
+  const lc = state.liveConsole;
+  const wsId = lc?.wsId;
+  if (!lc?.open || !wsId) return;
+  if (!canTriggerConsoleMainReclaim()) {
+    ensureLiveConsoleInteractive();
+    return;
+  }
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await api.reclaimWorkspaceSubsessions(wsId, {
+      include_idle_acp_sessions: true,
+      sweep_legacy_closed: true,
+    });
+    const triggered = Array.isArray(resp?.triggered_main_reclaim_draft_ids)
+      ? resp.triggered_main_reclaim_draft_ids.length
+      : 0;
+    const swept = Array.isArray(resp?.swept_destroyed_session_keys)
+      ? resp.swept_destroyed_session_keys.length
+      : 0;
+    toast(
+      resp?.status === 'MANAGED_SUBSESSION_REVIEW_TRIGGERED'
+        ? '已触发 main 主会话验收受控子会话'
+        : triggered > 0 || swept > 0
+          ? `已触发 main 验收 ${triggered} 项，清理临时子会话 ${swept} 个`
+          : `子会话回收检查完成（${resp?.status || 'NOOP'}）`
+    );
+    if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
+      refreshConsoleDetailAsync(wsId);
+      renderConsoleSessionStrip();
+      renderConsoleSubSessionsBar();
+    }
+  } catch (err) {
+    toast(`触发 main 验收回收失败：${err.message}`, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function confirmCancelManagedSubsessionAction(subId, sk, btn = null) {
+  const lc = state.liveConsole;
+  const wsId = lc?.wsId;
+  if (!lc?.open || !wsId || !subId) return;
+  openConfirm({
+    title: '作废受控子会话',
+    sub: subId,
+    message: '确认作废并销毁该受控子会话？若仍在运行将尝试中止当前执行并跳过其任务项，此操作不可撤销。',
+    target: sk ? `${subId} (${sk})` : subId,
+    confirmText: '确认作废',
+    danger: true,
+    onConfirm: async () => {
+      if (btn) btn.disabled = true;
+      try {
+        const resp = await api.reviewManagedSubsession(wsId, subId, {
+          decision: 'CANCEL',
+          note: '控制台人工触发作废关闭',
+        });
+        const stillSameWs = state.liveConsole === lc && lc.open && lc.wsId === wsId;
+        if (resp?.destroyed === false) {
+          toast(`已标记作废 ${subId}，底层会话正在中止退出，稍后自动销毁`);
+        } else {
+          if (stillSameWs && sk) {
+            clearDestroyedConsoleSessionState(lc, sk);
+            if (lc.sessionKey === sk) await switchConsoleSession('main');
+          }
+          toast(`已作废并销毁受控子会话 ${subId}`);
+        }
+        if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
+          refreshConsoleDetailAsync(wsId);
+          renderConsoleSessionStrip();
+          renderConsoleSubSessionsBar();
+          loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true });
+        }
+      } catch (err) {
+        toast(`作废受控子会话失败：${err.message}`, true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    },
+  });
+}
+
 document.getElementById('wc-session-strip')?.addEventListener('click', async e => {
   const btn = e.target.closest('[data-strip-act]');
   if (!btn) return;
@@ -27508,38 +27733,7 @@ document.getElementById('wc-session-strip')?.addEventListener('click', async e =
     return;
   }
   if (act === 'trigger-main-reclaim') {
-    const subBar = document.getElementById('wc-subsessions-bar');
-    if (!lc.wsId || !canTriggerConsoleMainReclaim()) {
-      ensureLiveConsoleInteractive();
-      return;
-    }
-    btn.disabled = true;
-    try {
-      const resp = await api.reclaimWorkspaceSubsessions(lc.wsId, {
-        include_idle_acp_sessions: true,
-        sweep_legacy_closed: true,
-      });
-      const triggered = Array.isArray(resp?.triggered_main_reclaim_draft_ids)
-        ? resp.triggered_main_reclaim_draft_ids.length
-        : 0;
-      const swept = Array.isArray(resp?.swept_destroyed_session_keys)
-        ? resp.swept_destroyed_session_keys.length
-        : 0;
-      toast(
-        resp?.status === 'MANAGED_SUBSESSION_REVIEW_TRIGGERED'
-          ? '已触发 main 主会话验收受控子会话'
-          : triggered > 0 || swept > 0
-            ? `已触发 main 验收 ${triggered} 项，清理临时子会话 ${swept} 个`
-            : `子会话回收检查完成（${resp?.status || 'NOOP'}）`
-      );
-      refreshConsoleDetailAsync(lc.wsId);
-      renderConsoleSessionStrip();
-      if (subBar) renderConsoleSubSessionsBar();
-    } catch (err) {
-      toast(`触发 main 验收回收失败：${err.message}`, true);
-    } finally {
-      btn.disabled = false;
-    }
+    await triggerConsoleMainReclaimAction(btn);
   }
 });
 document.getElementById('wc-composer-guardrail')?.addEventListener('click', async e => {
@@ -27554,65 +27748,13 @@ document.getElementById('wc-composer-guardrail')?.addEventListener('click', asyn
     return;
   }
   if (act === 'trigger-main-reclaim') {
-    if (!canTriggerConsoleMainReclaim()) {
-      ensureLiveConsoleInteractive();
-      return;
-    }
-    btn.disabled = true;
-    try {
-      const resp = await api.reclaimWorkspaceSubsessions(lc.wsId, {
-        include_idle_acp_sessions: true,
-        sweep_legacy_closed: true,
-      });
-      toast(
-        resp?.status === 'MANAGED_SUBSESSION_REVIEW_TRIGGERED'
-          ? '已触发 main 主会话验收受控子会话'
-          : `子会话回收检查完成（${resp?.status || 'NOOP'}）`
-      );
-      refreshConsoleDetailAsync(lc.wsId);
-      renderConsoleSessionStrip();
-      renderConsoleSubSessionsBar();
-    } catch (err) {
-      toast(`触发 main 验收回收失败：${err.message}`, true);
-    } finally {
-      btn.disabled = false;
-    }
+    await triggerConsoleMainReclaimAction(btn);
     return;
   }
   if (act === 'cancel-managed') {
     const subId = btn.getAttribute('data-subsession-id') || '';
     const sk = btn.getAttribute('data-session-key') || '';
-    if (!subId) return;
-    const cancelBtn = document
-      .getElementById('wc-subsessions-bar')
-      ?.querySelector(`[data-subsess-act="cancel-managed"][data-subsession-id="${subId}"]`);
-    if (cancelBtn) {
-      cancelBtn.click();
-    } else {
-      openConfirm({
-        title: '作废受控子会话',
-        sub: subId,
-        message: '确认作废并销毁该受控子会话？若仍在运行将尝试中止当前执行并跳过其任务项，此操作不可撤销。',
-        target: sk ? `${subId} (${sk})` : subId,
-        confirmText: '确认作废',
-        danger: true,
-        onConfirm: async () => {
-          try {
-            await api.reviewManagedSubsession(lc.wsId, subId, {
-              decision: 'CANCEL',
-              note: '控制台人工触发作废关闭',
-            });
-            if (sk && lc.sessionKey === sk) await switchConsoleSession('main');
-            refreshConsoleDetailAsync(lc.wsId);
-            renderConsoleSessionStrip();
-            renderConsoleSubSessionsBar();
-            toast(`已作废受控子会话 ${subId}`);
-          } catch (err) {
-            toast(`作废受控子会话失败：${err.message}`, true);
-          }
-        },
-      });
-    }
+    confirmCancelManagedSubsessionAction(subId, sk, btn);
   }
 });
 document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e => {
@@ -27634,6 +27776,7 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
   }
   if (act === 'toggle-bar') {
     lc._subSessionsCollapsed = !lc._subSessionsCollapsed;
+    renderConsoleSessionStrip();
     renderConsoleSubSessionsBar();
     return;
   }
@@ -27689,47 +27832,7 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
   if (act === 'cancel-managed') {
     const subId = btn.getAttribute('data-subsession-id') || '';
     const sk = btn.getAttribute('data-session-key') || '';
-    const wsId = lc.wsId;
-    if (!subId || !wsId) return;
-    openConfirm({
-      title: '作废受控子会话',
-      sub: subId,
-      message: '确认作废并销毁该受控子会话？若仍在运行将尝试中止当前执行并跳过其任务项，此操作不可撤销。',
-      target: sk ? `${subId} (${sk})` : subId,
-      confirmText: '确认作废',
-      danger: true,
-      onConfirm: async () => {
-        btn.disabled = true;
-        try {
-          const resp = await api.reviewManagedSubsession(wsId, subId, {
-            decision: 'CANCEL',
-            note: '控制台人工触发作废关闭',
-          });
-          if (resp?.destroyed === false) {
-            toast(`已标记作废 ${subId}，底层会话正在中止退出，稍后自动销毁`);
-          } else {
-            if (sk) {
-              if (lc.turnsBySession && lc.turnsBySession[sk]) delete lc.turnsBySession[sk];
-              if (Array.isArray(lc.sessionKeys)) lc.sessionKeys = lc.sessionKeys.filter(k => k !== sk);
-              if (Array.isArray(lc.snapshot?.sessions)) {
-                lc.snapshot.sessions = lc.snapshot.sessions.filter(s => s.session_key !== sk);
-              }
-              if (lc.sessionKey === sk) await switchConsoleSession('main');
-            }
-            toast(`已作废并销毁受控子会话 ${subId}`);
-          }
-          if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
-            refreshConsoleDetailAsync(wsId);
-            renderConsoleSubSessionsBar();
-            loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true });
-          }
-        } catch (err) {
-          toast(`作废受控子会话失败：${err.message}`, true);
-        } finally {
-          btn.disabled = false;
-        }
-      },
-    });
+    confirmCancelManagedSubsessionAction(subId, sk, btn);
     return;
   }
   if (act === 'skip') {
@@ -27754,12 +27857,15 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
     return;
   }
   if (act === 'interrupt') {
+    const wsId = lc.wsId;
     if (!ensureLiveConsoleInteractive()) return;
     btn.disabled = true;
     try {
       await sendConsoleCommand({ action: 'INTERRUPT', item_id: lc.activeItemId || null });
       toast('已发送中止指令');
-      scheduleSubSessionDetailRefresh(lc.wsId);
+      if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
+        scheduleSubSessionDetailRefresh(wsId);
+      }
     } catch (err) {
       toast(`中止失败：${err.message}`, true);
     } finally {
@@ -27768,62 +27874,36 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
     return;
   }
   if (act === 'trigger-main-reclaim') {
-    if (!lc.wsId) return;
-    if (!canTriggerConsoleMainReclaim()) {
-      ensureLiveConsoleInteractive();
-      return;
-    }
-    btn.disabled = true;
-    try {
-      const resp = await api.reclaimWorkspaceSubsessions(lc.wsId, {
-        include_idle_acp_sessions: true,
-        sweep_legacy_closed: true,
-      });
-      const triggered = Array.isArray(resp?.triggered_main_reclaim_draft_ids)
-        ? resp.triggered_main_reclaim_draft_ids.length
-        : 0;
-      const swept = Array.isArray(resp?.swept_destroyed_session_keys)
-        ? resp.swept_destroyed_session_keys.length
-        : 0;
-      toast(
-        resp?.status === 'MANAGED_SUBSESSION_REVIEW_TRIGGERED'
-          ? '已触发 main 主会话验收受控子会话'
-          : triggered > 0 || swept > 0
-            ? `已触发 main 验收 ${triggered} 项，清理临时子会话 ${swept} 个`
-            : `子会话回收检查完成（${resp?.status || 'NOOP'}）`
-      );
-      refreshConsoleDetailAsync(lc.wsId);
-      renderConsoleSubSessionsBar();
-    } catch (err) {
-      toast(`触发 main 验收回收失败：${err.message}`, true);
-    } finally {
-      btn.disabled = false;
-    }
+    await triggerConsoleMainReclaimAction(btn);
     return;
   }
   if (act === 'reclaim') {
     const sk = btn.getAttribute('data-session-key') || '';
+    const wsId = lc.wsId;
     if (!sk || !ensureLiveConsoleInteractive()) return;
     const isEphemeral = isEphemeralDraftSessionKey(sk);
     btn.disabled = true;
     try {
       await sendConsoleCommand({ action: 'CLOSE_SESSION', session_key: sk, purge: isEphemeral });
+      if (state.liveConsole !== lc || !lc.open || lc.wsId !== wsId) {
+        toast(isEphemeral ? `已销毁临时子会话 ${sk}` : `已回收子会话 ${sk} 的运行进程`);
+        return;
+      }
       const b = lc.turnsBySession?.[sk];
       if (b) b.closed = true;
       if (isEphemeral) {
-        if (lc.turnsBySession && lc.turnsBySession[sk]) delete lc.turnsBySession[sk];
-        if (Array.isArray(lc.sessionKeys)) lc.sessionKeys = lc.sessionKeys.filter(k => k !== sk);
+        clearDestroyedConsoleSessionState(lc, sk);
         if (lc.sessionKey === sk) await switchConsoleSession('main');
-      }
-      if (Array.isArray(lc.snapshot?.sessions)) {
+      } else if (Array.isArray(lc.snapshot?.sessions)) {
         lc.snapshot.sessions = lc.snapshot.sessions.filter(s => s.session_key !== sk);
       }
       toast(isEphemeral ? `已销毁临时子会话 ${sk}` : `已回收子会话 ${sk} 的运行进程`);
       renderWorkspaceConsoleControls();
+      renderConsoleSessionStrip();
       renderConsoleSubSessionsBar();
-      scheduleSubSessionDetailRefresh(lc.wsId);
+      scheduleSubSessionDetailRefresh(wsId);
       draftsMod?.refreshDraftsBadge?.();
-      loadWorkspaceHarvestAudit(lc.wsId, { refresh: true, silent: true });
+      loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true });
     } catch (err) {
       toast(`回收子会话失败：${err.message}`, true);
     } finally {
@@ -27832,39 +27912,46 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
     return;
   }
   if (act === 'reclaim-all') {
+    const wsId = lc.wsId;
     if (!ensureLiveConsoleInteractive()) return;
-    const idleRows = collectWorkspaceSubSessions().filter(r => r.stateCode === 'idle_live');
+    const idleRows = collectWorkspaceSubSessions().filter(
+      r => r.stateCode === 'idle_live' && r.hasLiveProcess
+    );
     if (!idleRows.length) return;
     btn.disabled = true;
     let okCount = 0;
     let activeRemoved = false;
     for (const r of idleRows) {
+      if (state.liveConsole !== lc || !lc.open || lc.wsId !== wsId) break;
       const isEphemeral = isEphemeralDraftSessionKey(r.sessionKey);
       try {
         await sendConsoleCommand({ action: 'CLOSE_SESSION', session_key: r.sessionKey, purge: isEphemeral });
+        if (state.liveConsole !== lc || !lc.open || lc.wsId !== wsId) break;
         const b = lc.turnsBySession?.[r.sessionKey];
         if (b) b.closed = true;
         if (isEphemeral) {
-          if (lc.turnsBySession && lc.turnsBySession[r.sessionKey]) delete lc.turnsBySession[r.sessionKey];
-          if (Array.isArray(lc.sessionKeys)) lc.sessionKeys = lc.sessionKeys.filter(k => k !== r.sessionKey);
+          clearDestroyedConsoleSessionState(lc, r.sessionKey);
           if (lc.sessionKey === r.sessionKey) activeRemoved = true;
-        }
-        if (Array.isArray(lc.snapshot?.sessions)) {
+        } else if (Array.isArray(lc.snapshot?.sessions)) {
           lc.snapshot.sessions = lc.snapshot.sessions.filter(s => s.session_key !== r.sessionKey);
         }
         okCount++;
       } catch (_) {}
     }
-    if (activeRemoved) await switchConsoleSession('main');
+    if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
+      if (activeRemoved) await switchConsoleSession('main');
+      renderWorkspaceConsoleControls();
+      renderConsoleSessionStrip();
+      renderConsoleSubSessionsBar();
+      scheduleSubSessionDetailRefresh(wsId);
+    }
     toast(okCount > 0 ? `已回收 ${okCount} 个空闲子会话进程` : '无可回收的空闲子会话', okCount === 0);
-    renderWorkspaceConsoleControls();
-    renderConsoleSubSessionsBar();
-    scheduleSubSessionDetailRefresh(lc.wsId);
     btn.disabled = false;
     return;
   }
   if (act === 'followup') {
     const draftId = btn.getAttribute('data-draft-id') || '';
+    const wsId = lc.wsId;
     if (!draftId) return;
     const instruction = window.prompt('输入对该派生草案的补充执行要求：', '');
     if (instruction === null) return;
@@ -27875,11 +27962,14 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
         include_unchecked_action_items: true,
         trigger_immediately: true,
       });
-      if (resp?.session_key) ensureSessionBucket(resp.session_key);
+      if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
+        if (resp?.session_key) ensureSessionBucket(resp.session_key);
+        renderConsoleSessionStrip();
+        scheduleSubSessionDetailRefresh(wsId);
+        loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true });
+      }
       toast(`已发起补充执行${resp?.session_key ? `（子会话 ${resp.session_key}）` : ''}`);
-      scheduleSubSessionDetailRefresh(lc.wsId);
       draftsMod?.refreshDraftsBadge?.();
-      loadWorkspaceHarvestAudit(lc.wsId, { refresh: true, silent: true });
     } catch (err) {
       toast(`发起补充执行失败：${err.message}`, true);
     } finally {
@@ -27890,6 +27980,7 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
   if (act === 'complete-draft') {
     const draftId = btn.getAttribute('data-draft-id') || '';
     const sk = btn.getAttribute('data-session-key') || '';
+    const wsId = lc.wsId;
     if (!draftId) return;
     btn.disabled = true;
     try {
@@ -27897,24 +27988,28 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
         resolution_summary: '在工作区控制台验收通过',
         complete_acp_session: true,
       });
+      if (state.liveConsole !== lc || !lc.open || lc.wsId !== wsId) {
+        toast(`草案 ${draftId} 已验收完成并回收关联子会话`);
+        draftsMod?.refreshDraftsBadge?.();
+        return;
+      }
       if (sk) {
         const b = lc.turnsBySession?.[sk];
         if (b) b.closed = true;
         if (isEphemeralDraftSessionKey(sk)) {
-          if (lc.turnsBySession && lc.turnsBySession[sk]) delete lc.turnsBySession[sk];
-          if (Array.isArray(lc.sessionKeys)) lc.sessionKeys = lc.sessionKeys.filter(k => k !== sk);
+          clearDestroyedConsoleSessionState(lc, sk);
           if (lc.sessionKey === sk) await switchConsoleSession('main');
-        }
-        if (Array.isArray(lc.snapshot?.sessions)) {
+        } else if (Array.isArray(lc.snapshot?.sessions)) {
           lc.snapshot.sessions = lc.snapshot.sessions.filter(s => s.session_key !== sk);
         }
       }
       toast(`草案 ${draftId} 已验收完成并回收关联子会话`);
       renderWorkspaceConsoleControls();
+      renderConsoleSessionStrip();
       renderConsoleSubSessionsBar();
-      scheduleSubSessionDetailRefresh(lc.wsId);
+      scheduleSubSessionDetailRefresh(wsId);
       draftsMod?.refreshDraftsBadge?.();
-      loadWorkspaceHarvestAudit(lc.wsId, { refresh: true, silent: true });
+      loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true });
     } catch (err) {
       toast(`验收失败：${err.message}`, true);
     } finally {
@@ -30033,7 +30128,11 @@ document.addEventListener('click', async e => {
         const mergedText = prev?.text && prev.text.trim()
           ? `${prev.text}\n${curText}`
           : curText;
-        const mergedAtts = [...(Array.isArray(prev?.attachments) ? prev.attachments : []), ...curAtts];
+        const mergedAtts = mergeComposerAttachmentsWithCap(
+          prev?.attachments,
+          curAtts,
+          `已携带文本切至 ${targetSk}`
+        );
         lc.draftBySession[targetSk] = { text: mergedText, attachments: mergedAtts };
         if (inpEl) {
           inpEl.value = '';

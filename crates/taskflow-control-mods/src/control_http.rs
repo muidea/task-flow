@@ -11935,6 +11935,26 @@ async fn post_workspace_input(
         }
         _ => {}
     }
+    if let WorkspaceInputPayload::SendTurn { session_key, .. }
+    | WorkspaceInputPayload::AppendTurn { session_key, .. } = &cmd.payload
+    {
+        let clean_sk = sanitize_session_key(session_key);
+        let is_controlled = {
+            let lease = s
+                .repo_handle
+                .acquire()
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            find_active_controlled_subsession(&lease, &ws_id, &clean_sk)
+                .await?
+                .is_some()
+        };
+        if is_controlled {
+            return Err(
+                TaskFlowError::Conflict(controlled_subsession_turn_conflict_message(&clean_sk))
+                    .into(),
+            );
+        }
+    }
     let close_session_info = match &cmd.payload {
         WorkspaceInputPayload::CloseSession {
             session_key, purge, ..
@@ -16703,6 +16723,35 @@ async fn execute_append_active_turn_for_submit(
     .await
 }
 
+async fn find_active_controlled_subsession(
+    repo: &TaskFlowRepo,
+    ws_id: &str,
+    session_key: &str,
+) -> Result<Option<taskflow_proto::WorkspaceManagedSubsession>, TaskFlowError> {
+    let clean_sk = sanitize_session_key(session_key);
+    if clean_sk == "main" {
+        return Ok(None);
+    }
+    Ok(repo
+        .list_workspace_managed_subsessions(ws_id)
+        .await?
+        .into_iter()
+        .find(|sub| {
+            sanitize_session_key(&sub.session_key) == clean_sk
+                && !matches!(
+                    sub.status,
+                    taskflow_proto::ManagedSubsessionStatus::Destroyed
+                        | taskflow_proto::ManagedSubsessionStatus::Cancelled
+                )
+        }))
+}
+
+fn controlled_subsession_turn_conflict_message(session_key: &str) -> String {
+    format!(
+        "受控子会话「{session_key}」由 main 主会话统一编排与验收，禁止直接发起普通对话或排入执行队列；请切回 main 发送指令或通过子会话验收/返工流转"
+    )
+}
+
 async fn submit_workspace_turn_inner(
     s: &HttpState,
     ws_id: String,
@@ -16775,22 +16824,9 @@ async fn submit_workspace_turn_inner(
         ))
         .into());
     }
-    let controlled_subsession = lease
-        .list_workspace_managed_subsessions(&ws_id)
-        .await?
-        .into_iter()
-        .find(|sub| {
-            sanitize_session_key(&sub.session_key) == params.session_key
-                && !matches!(
-                    sub.status,
-                    taskflow_proto::ManagedSubsessionStatus::Destroyed
-                        | taskflow_proto::ManagedSubsessionStatus::Cancelled
-                )
-        });
-    let controlled_err = format!(
-        "受控子会话「{}」由 main 主会话统一编排与验收，禁止直接发起普通对话或排入执行队列；请切回 main 发送指令或通过子会话验收/返工流转",
-        params.session_key
-    );
+    let controlled_subsession =
+        find_active_controlled_subsession(&lease, &ws_id, &params.session_key).await?;
+    let controlled_err = controlled_subsession_turn_conflict_message(&params.session_key);
     if controlled_subsession.is_some() && !req.append_if_active {
         return Err(TaskFlowError::Conflict(controlled_err).into());
     }
