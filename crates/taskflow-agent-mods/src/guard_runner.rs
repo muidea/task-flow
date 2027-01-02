@@ -11660,17 +11660,20 @@ members = [
             GuardLaneKind::Node
         );
 
-        // Verify fe-csp-inline-scan actually runs concurrently with a Node lane rule in the same CWD.
+        // Verify fe-csp-inline-scan actually runs concurrently with a Node lane rule in the same CWD
+        // using a two-way rendezvous barrier so serialized execution deterministically times out.
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
-        let marker = ws.join("started_a.flag");
-        let marker_s = marker.to_string_lossy().replace('\\', "/");
+        let marker_a = ws.join("started_a.flag");
+        let marker_b = ws.join("started_b.flag");
+        let marker_a_s = marker_a.to_string_lossy().replace('\\', "/");
+        let marker_b_s = marker_b.to_string_lossy().replace('\\', "/");
         let cmd_a = format!(
-            "node -e \"const fs=require('fs');fs.writeFileSync('{marker_s}','1');setTimeout(()=>{{}},250);\""
+            "node -e \"const fs=require('fs'),buf=new Int32Array(new SharedArrayBuffer(4));fs.writeFileSync('{marker_a_s}','1');const dl=Date.now()+5000;while(!fs.existsSync('{marker_b_s}')&&Date.now()<dl){{Atomics.wait(buf,0,0,20);}}if(!fs.existsSync('{marker_b_s}'))process.exit(1);\""
         );
         let cmd_b = format!(
-            "node -e \"const fs=require('fs');const dl=Date.now()+200;while(!fs.existsSync('{marker_s}')&&Date.now()<dl){{}}if(!fs.existsSync('{marker_s}'))process.exit(1);\""
+            "node -e \"const fs=require('fs'),buf=new Int32Array(new SharedArrayBuffer(4));fs.writeFileSync('{marker_b_s}','1');const dl=Date.now()+5000;while(!fs.existsSync('{marker_a_s}')&&Date.now()<dl){{Atomics.wait(buf,0,0,20);}}if(!fs.existsSync('{marker_a_s}'))process.exit(1);\""
         );
         let policy = mk_policy(vec![
             mk_rule(

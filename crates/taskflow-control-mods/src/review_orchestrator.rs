@@ -5745,6 +5745,14 @@ async fn handle_remediate_finished_lifecycle(
     {
         return ReviewCommitDisposition::BarrierHolding;
     }
+    if ctx.req_commit_reason == CommitReason::NodeQuiesce
+        || matches!(
+            ws.status,
+            WorkspaceStatus::Paused | WorkspaceStatus::Blocked
+        )
+    {
+        return ReviewCommitDisposition::BarrierHolding;
+    }
     if ctx.req_item_status.is_some_and(|st| st != rem_item.status) {
         return ReviewCommitDisposition::BarrierHolding;
     }
@@ -7480,6 +7488,13 @@ async fn escalate_stalled_review_cycle_with_options(
         let Ok(fresh_ws) = lease.get_workspace(ws_id).await else {
             return false;
         };
+        if fresh_ws
+            .assigned_node_id
+            .as_deref()
+            .is_some_and(|nid| lease.is_workspace_pause_quiescing_any(nid, ws_id))
+        {
+            return false;
+        }
         if fresh_ws.current_epoch != ws.current_epoch || fresh_ws.status != ws.status {
             return false;
         }
@@ -7600,6 +7615,44 @@ fn item_outcome_matches_active_remediation(item: &TaskItem, cycle: &WorkspaceRev
     meta.cycle_id == cycle.cycle_id && meta.round == cycle.remediate_round
 }
 
+fn is_remediation_item_completed_for_cycle(item: &TaskItem, cycle: &WorkspaceReviewCycle) -> bool {
+    (item.status == TaskItemStatus::Completed
+        || (item.is_multiturn_acp() && item.status == TaskItemStatus::SessionIdle))
+        && item_outcome_matches_active_remediation(item, cycle)
+}
+
+fn is_fresh_node_quiesce_for_cycle(
+    latest: Option<&taskflow_storage::LatestWorkspaceStateCommit>,
+    current_epoch: i64,
+    cycle_updated_at: &str,
+) -> bool {
+    let Some(meta) = latest else {
+        return false;
+    };
+    if meta.commit_reason != CommitReason::NodeQuiesce || meta.epoch != current_epoch {
+        return false;
+    }
+    let Ok(committed_dt) = chrono::DateTime::parse_from_rfc3339(&meta.committed_at) else {
+        return false;
+    };
+    let Ok(cycle_updated_dt) = chrono::DateTime::parse_from_rfc3339(cycle_updated_at) else {
+        return false;
+    };
+    let committed_utc = committed_dt.with_timezone(&Utc);
+    let cycle_updated_utc = cycle_updated_dt.with_timezone(&Utc);
+    // `authoritative_workspace_states.committed_at` is written with whole-second precision
+    // (`now_utc_str()`), while `cycle.updated_at` may carry sub-second precision from
+    // `Utc::now().to_rfc3339()`. Normalize to whole seconds in that mixed-precision case
+    // so a NodeQuiesce committed in the same second as `cycle.updated_at` is not misclassified
+    // as stale due to sub-second truncation.
+    if committed_utc.timestamp_subsec_nanos() == 0 && cycle_updated_utc.timestamp_subsec_nanos() > 0
+    {
+        committed_utc.timestamp() >= cycle_updated_utc.timestamp()
+    } else {
+        committed_utc >= cycle_updated_utc
+    }
+}
+
 /// Crash / restart self-healing sweep for `WorkspaceReviewCycle` barriers.
 pub async fn recover_stalled_review_cycles(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
@@ -7640,6 +7693,13 @@ pub async fn recover_stalled_review_cycles(
                     .await;
                 continue;
             };
+            if ws
+                .assigned_node_id
+                .as_deref()
+                .is_some_and(|nid| lease.is_workspace_pause_quiescing_any(nid, ws_id))
+            {
+                continue;
+            }
             let tracked_id = match cycle.status {
                 WorkspaceReviewCycleStatus::Reviewing | WorkspaceReviewCycleStatus::Reverifying => {
                     cycle.current_review_item_id.as_deref()
@@ -7672,12 +7732,16 @@ pub async fn recover_stalled_review_cycles(
             let is_node_quiesce_pause = if ws_opt.status == WorkspaceStatus::Paused
                 && let Ok(lease) = repo_handle.acquire()
             {
-                lease
-                    .get_latest_workspace_state_commit_reason(ws_id)
+                let latest = lease
+                    .get_latest_workspace_state_commit_meta(ws_id)
                     .await
                     .ok()
-                    .flatten()
-                    == Some(CommitReason::NodeQuiesce)
+                    .flatten();
+                is_fresh_node_quiesce_for_cycle(
+                    latest.as_ref(),
+                    ws_opt.current_epoch,
+                    &cycle.updated_at,
+                )
             } else {
                 false
             };
@@ -7687,10 +7751,9 @@ pub async fn recover_stalled_review_cycles(
                     WorkspaceReviewCycleStatus::PendingRemediate
                         | WorkspaceReviewCycleStatus::Remediating
                 );
-            let rem_completed_matching = active_item_opt.as_ref().is_some_and(|it| {
-                it.status == TaskItemStatus::Completed
-                    && item_outcome_matches_active_remediation(it, &cycle)
-            });
+            let rem_completed_matching = active_item_opt
+                .as_ref()
+                .is_some_and(|it| is_remediation_item_completed_for_cycle(it, &cycle));
             let rollback_rounds = if is_node_quiesce_pause
                 && cycle.status == WorkspaceReviewCycleStatus::Remediating
                 && !rem_completed_matching
@@ -12203,5 +12266,400 @@ line2 with \s escape",
         assert!(
             f03_buf.contains("[F-KEEP-DIS] keep dis — **DISMISS** (round 1, rev 1): still waived")
         );
+    }
+
+    #[test]
+    fn is_fresh_node_quiesce_for_cycle_validates_reason_epoch_and_timestamp() {
+        use taskflow_storage::LatestWorkspaceStateCommit;
+
+        let mk = |commit_reason: CommitReason, epoch: i64, committed_at: &str| {
+            LatestWorkspaceStateCommit {
+                commit_reason,
+                epoch,
+                committed_at: committed_at.to_string(),
+            }
+        };
+
+        assert!(!is_fresh_node_quiesce_for_cycle(
+            None,
+            2,
+            "2027-01-02T08:00:05Z"
+        ));
+        assert!(!is_fresh_node_quiesce_for_cycle(
+            Some(&mk(CommitReason::ManualEdit, 2, "2027-01-02T08:00:06Z")),
+            2,
+            "2027-01-02T08:00:05Z"
+        ));
+        assert!(!is_fresh_node_quiesce_for_cycle(
+            Some(&mk(CommitReason::NodeQuiesce, 1, "2027-01-02T08:00:06Z")),
+            2,
+            "2027-01-02T08:00:05Z"
+        ));
+        assert!(!is_fresh_node_quiesce_for_cycle(
+            Some(&mk(CommitReason::NodeQuiesce, 2, "2027-01-02T08:00:00Z")),
+            2,
+            "2027-01-02T08:00:05Z"
+        ));
+        assert!(!is_fresh_node_quiesce_for_cycle(
+            Some(&mk(CommitReason::NodeQuiesce, 2, "not-a-timestamp")),
+            2,
+            "2027-01-02T08:00:05Z"
+        ));
+        assert!(is_fresh_node_quiesce_for_cycle(
+            Some(&mk(CommitReason::NodeQuiesce, 2, "2027-01-02T08:00:05Z")),
+            2,
+            "2027-01-02T08:00:05Z"
+        ));
+        // Whole-second committed_at from now_utc_str() vs sub-second cycle.updated_at in same second.
+        assert!(is_fresh_node_quiesce_for_cycle(
+            Some(&mk(CommitReason::NodeQuiesce, 2, "2027-01-02T08:00:05Z")),
+            2,
+            "2027-01-02T08:00:05.850Z"
+        ));
+        // When both carry sub-second precision, compare exact instants.
+        assert!(!is_fresh_node_quiesce_for_cycle(
+            Some(&mk(
+                CommitReason::NodeQuiesce,
+                2,
+                "2027-01-02T08:00:05.100Z"
+            )),
+            2,
+            "2027-01-02T08:00:05.500Z"
+        ));
+    }
+
+    #[test]
+    fn is_remediation_item_completed_for_cycle_handles_single_turn_and_multiturn_session_idle() {
+        let cycle = WorkspaceReviewCycle {
+            cycle_id: "RCY-1".into(),
+            workspace_id: "WS-UNIT-1".into(),
+            source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+            source_task_id: "TSK-1".into(),
+            source_item_id: "ITM-1".into(),
+            source_session_key: "main".into(),
+            source_draft_id: None,
+            status: WorkspaceReviewCycleStatus::Remediating,
+            trigger_tier: ReviewTriggerTier::Tier2,
+            trigger_reasons: vec!["unit".into()],
+            review_base_commits: BTreeMap::new(),
+            review_target_commits: BTreeMap::new(),
+            dirty_fingerprint_before: None,
+            current_review_item_id: None,
+            current_review_session_key: Some("review-1".into()),
+            current_remediate_item_id: Some("ITM-1".into()),
+            remediate_round: 1,
+            max_remediate_rounds: 2,
+            total_auto_rounds_used: 1,
+            max_total_auto_rounds: 3,
+            last_verdict: Some(ReviewVerdict::NeedsFix),
+            last_p0_count: 0,
+            last_p1_count: 1,
+            last_p2_count: 0,
+            initial_p0_count: 0,
+            initial_p1_count: 1,
+            initial_p2_count: 0,
+            round_metrics: vec![],
+            findings: vec![],
+            escalation_reason: None,
+            last_summary: None,
+            supplemental_notes: vec![],
+            finding_decisions: vec![],
+            barrier_released: false,
+            expected_epoch: 1,
+            context_revision: 1,
+            created_at: "2027-01-02T08:00:00Z".into(),
+            updated_at: "2027-01-02T08:00:00Z".into(),
+            finished_at: None,
+        };
+        let matching_outcome = Some(serde_json::json!({
+            "review_auto_fix": { "cycle_id": "RCY-1", "round": 1, "max_rounds": 2 }
+        }));
+        let wrong_round_outcome = Some(serde_json::json!({
+            "review_auto_fix": { "cycle_id": "RCY-1", "round": 0, "max_rounds": 2 }
+        }));
+
+        let mut single_turn = test_item("rem-1");
+        single_turn.driver_config = Some(serde_json::json!({
+            "agent_profile": "default",
+            "session_key": "rem-1",
+            "session_mode": "SINGLE_TURN"
+        }));
+        assert!(!single_turn.is_multiturn_acp());
+        single_turn.structured_outcome = matching_outcome.clone();
+        single_turn.status = TaskItemStatus::Completed;
+        assert!(is_remediation_item_completed_for_cycle(
+            &single_turn,
+            &cycle
+        ));
+        single_turn.status = TaskItemStatus::SessionIdle;
+        assert!(!is_remediation_item_completed_for_cycle(
+            &single_turn,
+            &cycle
+        ));
+
+        let mut multiturn = test_item("main");
+        assert!(multiturn.is_multiturn_acp());
+        multiturn.structured_outcome = matching_outcome.clone();
+        multiturn.status = TaskItemStatus::SessionIdle;
+        assert!(is_remediation_item_completed_for_cycle(&multiturn, &cycle));
+        multiturn.structured_outcome = wrong_round_outcome;
+        assert!(!is_remediation_item_completed_for_cycle(&multiturn, &cycle));
+        multiturn.structured_outcome = matching_outcome;
+        multiturn.status = TaskItemStatus::Running;
+        assert!(!is_remediation_item_completed_for_cycle(&multiturn, &cycle));
+    }
+
+    #[tokio::test]
+    async fn recover_and_escalate_yield_while_pause_quiescing_is_in_flight() {
+        use modorch::{prelude::*, *};
+        use std::sync::{Arc, OnceLock};
+        use taskflow_proto::{MigrateWorkspaceRequest, MigrationMode};
+        use taskflow_storage::TaskFlowRepo;
+
+        struct RepoInit(Arc<TaskFlowRepo>);
+        struct RepoInitFactory(Arc<TaskFlowRepo>);
+        impl InitiatorFactory for RepoInitFactory {
+            fn descriptor(&self) -> ComponentDescriptor {
+                ComponentDescriptor::new(ComponentRef::initiator("rev-pq-init"))
+            }
+            fn create(&self, _cfg: &ComponentConfig) -> FrameworkResult<Box<dyn Initiator>> {
+                Ok(Box::new(RepoInit(self.0.clone())))
+            }
+        }
+        #[async_trait]
+        impl Lifecycle for RepoInit {}
+        #[async_trait]
+        impl Initiator for RepoInit {
+            fn descriptor(&self) -> ComponentDescriptor {
+                RepoInitFactory(self.0.clone()).descriptor()
+            }
+            fn export_services(&self, publisher: &mut ServicePublisher) -> FrameworkResult<()> {
+                publisher.publish("repo", self.0.clone())
+            }
+        }
+
+        type RepoSlot = Arc<OnceLock<ServiceHandle<TaskFlowRepo>>>;
+        struct RepoCap(RepoSlot);
+        struct RepoCapFactory(RepoSlot);
+        impl ModuleFactory for RepoCapFactory {
+            fn descriptor(&self) -> ComponentDescriptor {
+                let mut d = ComponentDescriptor::new(ComponentRef::module("rev-pq-cap"));
+                d.requires = vec![ComponentRef::initiator("rev-pq-init")];
+                d
+            }
+            fn create(&self, _cfg: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
+                Ok(Box::new(RepoCap(self.0.clone())))
+            }
+        }
+        #[async_trait]
+        impl Lifecycle for RepoCap {
+            async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
+                let r = ctx
+                    .services
+                    .get::<TaskFlowRepo>(&ComponentRef::initiator("rev-pq-init"), "repo")?;
+                let _ = self.0.set(r);
+                Ok(())
+            }
+        }
+        #[async_trait]
+        impl Module for RepoCap {
+            fn descriptor(&self) -> ComponentDescriptor {
+                RepoCapFactory(self.0.clone()).descriptor()
+            }
+        }
+
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let slot: RepoSlot = Arc::new(OnceLock::new());
+        let mut builder = ApplicationBuilder::new("rev-pq-yield-test");
+        builder
+            .register_initiator(RepoInitFactory(Arc::new(repo.clone())))
+            .unwrap()
+            .register_module(RepoCapFactory(slot.clone()))
+            .unwrap();
+        let mut sel = ComponentSelection::new();
+        sel.configure(
+            ComponentRef::initiator("rev-pq-init"),
+            serde_json::json!({}),
+        );
+        sel.configure(ComponentRef::module("rev-pq-cap"), serde_json::json!({}));
+        let app = builder
+            .selection(sel)
+            .resolve_dependencies(DependencyResolution::RequireSelected)
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        let repo_handle = slot.get().unwrap().clone();
+        let dispatch_locks = WorkspaceDispatchLocks::default();
+        let transport = AgentTransport::disconnected(String::new());
+
+        repo.upsert_node(taskflow_proto::CreateNodeRequest {
+            node_id: Some("node-pq-1".into()),
+            name: "PQ Yield Node".into(),
+            endpoint: "tunnel://node-pq-1".into(),
+            zone: "AZ-1".into(),
+            capability_tags: vec![],
+            max_slots: 4,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            host_info: Some(taskflow_proto::HostInfo {
+                os_family: "linux".into(),
+                arch: "x86_64".into(),
+                agent_version: "0.2.0-rc.139".into(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+
+        let (ws, _) = repo
+            .create_workspace(
+                taskflow_proto::CreateWorkspaceRequest {
+                    workspace_id: None,
+                    name: "pq-yield-ws".into(),
+                    owner_group: "qa".into(),
+                    common_goal: "yield while pause quiescing".into(),
+                    retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "main".into(),
+                    },
+                    default_input_timeout: Default::default(),
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 128,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: Some("node-pq-1".into()),
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    governance_bindings: vec![],
+                    default_acp_profile: None,
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                    acp_llm_endpoint_resource_id: None,
+                    acp_llm_extra_endpoint_resource_ids: vec![],
+                    context_manifest: None,
+                    auto_review_override: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let ord = repo
+            .create_migration_order(
+                &ws.workspace_id,
+                &MigrateWorkspaceRequest {
+                    target_node_id: Some("node-pq-1".into()),
+                    mode: MigrationMode::ColdTakeover,
+                    operator: "test".into(),
+                    reason: "bind node-pq-1".into(),
+                    force_takeover: false,
+                },
+            )
+            .await
+            .unwrap();
+        let (ws_bound, _) = repo
+            .atomic_handover_epoch(
+                &ws.workspace_id,
+                &ord.order_id,
+                Some("node-pq-1"),
+                WorkspaceStatus::Idle,
+            )
+            .await
+            .unwrap();
+        let ws_paused = repo
+            .set_workspace_status(&ws.workspace_id, WorkspaceStatus::Paused, None)
+            .await
+            .unwrap();
+        assert_eq!(ws_paused.assigned_node_id.as_deref(), Some("node-pq-1"));
+        let now_rfc = Utc::now().to_rfc3339();
+        let cycle = WorkspaceReviewCycle {
+            cycle_id: "RCY-PQ-YIELD".into(),
+            workspace_id: ws.workspace_id.clone(),
+            source_kind: WorkspaceReviewSourceKind::WorkTask,
+            source_task_id: "TSK-PQ".into(),
+            source_item_id: "ITM-PQ".into(),
+            source_session_key: "sub-pq".into(),
+            source_draft_id: None,
+            status: WorkspaceReviewCycleStatus::Remediating,
+            trigger_tier: ReviewTriggerTier::Tier2,
+            trigger_reasons: vec!["pq yield test".into()],
+            review_base_commits: BTreeMap::new(),
+            review_target_commits: BTreeMap::new(),
+            dirty_fingerprint_before: None,
+            current_review_item_id: None,
+            current_review_session_key: Some("review-pq".into()),
+            current_remediate_item_id: None,
+            remediate_round: 1,
+            max_remediate_rounds: 2,
+            total_auto_rounds_used: 1,
+            max_total_auto_rounds: 3,
+            last_verdict: Some(ReviewVerdict::NeedsFix),
+            last_p0_count: 0,
+            last_p1_count: 1,
+            last_p2_count: 0,
+            initial_p0_count: 0,
+            initial_p1_count: 1,
+            initial_p2_count: 0,
+            round_metrics: vec![],
+            findings: vec![],
+            escalation_reason: None,
+            last_summary: None,
+            supplemental_notes: vec![],
+            finding_decisions: vec![],
+            barrier_released: false,
+            expected_epoch: ws_bound.current_epoch,
+            context_revision: ws_bound.context_revision,
+            created_at: now_rfc.clone(),
+            updated_at: now_rfc,
+            finished_at: None,
+        };
+        repo.create_review_cycle_if_clear(&cycle).await.unwrap();
+
+        let pq_guard = repo_handle
+            .acquire()
+            .unwrap()
+            .enter_workspace_pause_quiescing("node-pq-1", &ws.workspace_id);
+        recover_stalled_review_cycles(&repo_handle, None, &dispatch_locks, &transport, None, None)
+            .await;
+        assert_eq!(
+            repo.get_review_cycle(&ws.workspace_id, "RCY-PQ-YIELD")
+                .await
+                .unwrap()
+                .status,
+            WorkspaceReviewCycleStatus::Remediating
+        );
+        assert!(
+            !escalate_stalled_review_cycle_with_options(
+                &repo_handle,
+                &dispatch_locks,
+                &transport,
+                &ws_paused,
+                &cycle,
+                "should yield while quiescing",
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+        );
+
+        drop(pq_guard);
+        recover_stalled_review_cycles(&repo_handle, None, &dispatch_locks, &transport, None, None)
+            .await;
+        assert_eq!(
+            repo.get_review_cycle(&ws.workspace_id, "RCY-PQ-YIELD")
+                .await
+                .unwrap()
+                .status,
+            WorkspaceReviewCycleStatus::AwaitingHuman
+        );
+
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }

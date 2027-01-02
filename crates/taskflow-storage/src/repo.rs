@@ -44,6 +44,13 @@ pub struct CompletedMigrationGc {
     pub from_epoch: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatestWorkspaceStateCommit {
+    pub commit_reason: CommitReason,
+    pub epoch: i64,
+    pub committed_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct HeartbeatOutcome {
     pub response: NodeHeartbeatResponse,
@@ -10361,13 +10368,13 @@ impl TaskFlowRepo {
         Ok(rows.into_iter().map(StateRow::into_model).collect())
     }
 
-    pub async fn get_latest_workspace_state_commit_reason(
+    pub async fn get_latest_workspace_state_commit_meta(
         &self,
         workspace_id: &str,
-    ) -> TaskFlowResult<Option<CommitReason>> {
-        let row: Option<(String,)> = sqlx::query_as(
+    ) -> TaskFlowResult<Option<LatestWorkspaceStateCommit>> {
+        let row: Option<(String, i64, String)> = sqlx::query_as(
             r#"
-            SELECT commit_reason
+            SELECT commit_reason, epoch, committed_at
             FROM authoritative_workspace_states
             WHERE workspace_id = ?
             ORDER BY epoch DESC, context_revision DESC, committed_at DESC
@@ -10379,11 +10386,18 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
         match row {
-            Some((raw,)) => CommitReason::parse(&raw).map(Some).ok_or_else(|| {
-                TaskFlowError::Internal(format!(
-                    "corrupt authoritative_workspace_states commit_reason '{raw}' for {workspace_id}"
-                ))
-            }),
+            Some((raw, epoch, committed_at)) => {
+                let commit_reason = CommitReason::parse(&raw).ok_or_else(|| {
+                    TaskFlowError::Internal(format!(
+                        "corrupt authoritative_workspace_states commit_reason '{raw}' for {workspace_id}"
+                    ))
+                })?;
+                Ok(Some(LatestWorkspaceStateCommit {
+                    commit_reason,
+                    epoch,
+                    committed_at,
+                }))
+            }
             None => Ok(None),
         }
     }

@@ -33492,11 +33492,17 @@ async fn commit_authoritative_state_upgrades_control_reconcile_placeholder_witho
     )
     .await
     .unwrap();
-    assert_eq!(
-        repo.get_latest_workspace_state_commit_reason(&ws.workspace_id)
-            .await
-            .unwrap(),
-        Some(CommitReason::NodeQuiesce)
+    let latest_nq = repo
+        .get_latest_workspace_state_commit_meta(&ws.workspace_id)
+        .await
+        .unwrap()
+        .expect("latest state commit meta after NodeQuiesce");
+    assert_eq!(latest_nq.commit_reason, CommitReason::NodeQuiesce);
+    assert_eq!(latest_nq.epoch, ws_act.current_epoch);
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&latest_nq.committed_at).is_ok(),
+        "expected valid RFC3339 committed_at, got {}",
+        latest_nq.committed_at
     );
     let ws_rev4 = repo
         .record_workspace_file_commit(
@@ -33512,14 +33518,20 @@ async fn commit_authoritative_state_upgrades_control_reconcile_placeholder_witho
         .await
         .unwrap();
     assert_eq!(ws_rev4.context_revision, 4);
-    assert_eq!(
-        repo.get_latest_workspace_state_commit_reason(&ws.workspace_id)
-            .await
-            .unwrap(),
-        Some(CommitReason::ManualEdit)
+    let latest_manual = repo
+        .get_latest_workspace_state_commit_meta(&ws.workspace_id)
+        .await
+        .unwrap()
+        .expect("latest state commit meta after ManualEdit");
+    assert_eq!(latest_manual.commit_reason, CommitReason::ManualEdit);
+    assert_eq!(latest_manual.epoch, ws_act.current_epoch);
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&latest_manual.committed_at).is_ok(),
+        "expected valid RFC3339 committed_at, got {}",
+        latest_manual.committed_at
     );
     assert_eq!(
-        repo.get_latest_workspace_state_commit_reason("WS-NO-SUCH-STATES")
+        repo.get_latest_workspace_state_commit_meta("WS-NO-SUCH-STATES")
             .await
             .unwrap(),
         None

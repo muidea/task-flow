@@ -41,9 +41,9 @@ pub use portability_repo::{
 pub use repo::{
     BusyWorkspaceSummary, CompletedMigrationGc, ControlActivatingGuard, ControlPauseQuiescingGuard,
     EnqueueWorkspaceQueuedTurnInput, GovernanceRevRollbackGuard, HealthTransition,
-    HeartbeatOutcome, MAX_QUEUED_TURNS_PER_WORKSPACE, PostCommitClosureGateGuard,
-    QueuedTurnItemPrevState, ReviewCycleChangeNotice, ReviewEvalGateGuard,
-    SessionIdleAutofixPrepareSnapshot, TaskFlowRepo, TaskItemRollbackSnapshot,
+    HeartbeatOutcome, LatestWorkspaceStateCommit, MAX_QUEUED_TURNS_PER_WORKSPACE,
+    PostCommitClosureGateGuard, QueuedTurnItemPrevState, ReviewCycleChangeNotice,
+    ReviewEvalGateGuard, SessionIdleAutofixPrepareSnapshot, TaskFlowRepo, TaskItemRollbackSnapshot,
     WorkspaceTransitionGuard, WorkspaceTransitionNotice, node_satisfies_process_data_store,
     validate_context_manifest,
 };

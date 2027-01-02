@@ -10612,7 +10612,12 @@ async fn v212_e2e_node_quiesce_pause_during_remediating_rolls_back_round_and_pre
         "expected NODE_QUIESCE reason, got: {:?}",
         ah.escalation_reason
     );
-    let rem_after = repo.get_task_item(&rem_item.item_id).await.unwrap();
+    let rem_dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut rem_after = repo.get_task_item(&rem_item.item_id).await.unwrap();
+    while rem_after.status != TaskItemStatus::Skipped && tokio::time::Instant::now() < rem_dl {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        rem_after = repo.get_task_item(&rem_item.item_id).await.unwrap();
+    }
     assert_eq!(rem_after.status, TaskItemStatus::Skipped);
     assert!(
         !st.close_sessions
@@ -10621,6 +10626,337 @@ async fn v212_e2e_node_quiesce_pause_during_remediating_rolls_back_round_and_pre
             .iter()
             .any(|(sk, purge)| sk == "review-nq-rcy" && *purge),
         "NODE_QUIESCE pause during Remediating must preserve warm review session"
+    );
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v212_e2e_stale_node_quiesce_rejected_and_multiturn_session_idle_no_rollback() {
+    Box::pin(v212_e2e_stale_node_quiesce_rejected_and_multiturn_session_idle_no_rollback_inner())
+        .await;
+}
+
+async fn v212_e2e_stale_node_quiesce_rejected_and_multiturn_session_idle_no_rollback_inner() {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, db_url) = start_control(tmp.path(), 2).await;
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let client = no_proxy_client();
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-nq-f02").await;
+    let wait_for_purge = |st: &MockAgentState, expected_sk: String| {
+        let close_sessions = st.close_sessions.clone();
+        async move {
+            let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < dl {
+                if close_sessions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(sk, purge)| sk == &expected_sk && *purge)
+                {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            false
+        }
+    };
+
+    // Subcase 1: Stale NODE_QUIESCE committed strictly before cycle.updated_at MUST NOT be treated
+    // as a NODE_QUIESCE pause — regular PAUSE must purge the review session and keep non-rolled-back round.
+    let ws1 = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "v212-stale-nq",
+        AutoReviewMode::Off,
+        vec![],
+    )
+    .await;
+    let sha1 = "c".repeat(40);
+    st.set_git(&sha1, "fp-stale-nq", None);
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws1.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "seed stale nq".into(),
+            target_node_id: Some("node-v212-nq-f02".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (ws1_bound, main1) =
+        wait_for_running_item(&client, &ctrl_url, &ws1.workspace_id, None).await;
+    let rem1 = repo
+        .create_task_item(
+            &ws1.workspace_id,
+            &main1.task_id,
+            taskflow_proto::CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(9),
+                depends_on: vec![],
+                name: "评审自动收口 r1".into(),
+                exec_type: "ACP_REVIEW_REMEDIATE".into(),
+                driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "mock-acp",
+                    "session_key": "sub-stale-nq",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": "fix p1"
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    repo.apply_task_item_action(&rem1.item_id, taskflow_proto::TaskItemAction::Start, None)
+        .await
+        .unwrap();
+    // Commit an older NODE_QUIESCE state before creating the cycle with a strictly newer updated_at.
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws1.workspace_id,
+        &rem1.item_id,
+        &rem1.task_id,
+        CommitReason::NodeQuiesce,
+        TaskItemStatus::Paused,
+        &sha1,
+        None,
+        vec![],
+    )
+    .await;
+    let future_rfc = (chrono::Utc::now() + chrono::Duration::seconds(10)).to_rfc3339();
+    repo.create_review_cycle_if_clear(&WorkspaceReviewCycle {
+        cycle_id: "RCY-STALE-NQ".into(),
+        workspace_id: ws1.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::WorkTask,
+        source_task_id: main1.task_id.clone(),
+        source_item_id: main1.item_id.clone(),
+        source_session_key: "sub-stale-nq".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::Remediating,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["stale nq test".into()],
+        review_base_commits: BTreeMap::from([("workspace".to_string(), sha1.clone())]),
+        review_target_commits: BTreeMap::from([("workspace".to_string(), sha1.clone())]),
+        dirty_fingerprint_before: Some("fp-stale-nq".into()),
+        current_review_item_id: None,
+        current_review_session_key: Some("review-stale-nq".into()),
+        current_remediate_item_id: Some(rem1.item_id.clone()),
+        remediate_round: 1,
+        max_remediate_rounds: 1,
+        total_auto_rounds_used: 1,
+        max_total_auto_rounds: 0,
+        last_verdict: Some(ReviewVerdict::NeedsFix),
+        last_p0_count: 0,
+        last_p1_count: 1,
+        last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 1,
+        initial_p2_count: 0,
+        round_metrics: Vec::new(),
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: None,
+        supplemental_notes: vec![],
+        finding_decisions: vec![],
+        barrier_released: false,
+        expected_epoch: ws1_bound.workspace.current_epoch,
+        context_revision: ws1_bound.workspace.context_revision,
+        created_at: future_rfc.clone(),
+        updated_at: future_rfc,
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws1.workspace_id
+        ))
+        .json(&json!({ "action": "PAUSE", "reason": "manual pause after stale quiesce" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let ah1 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws1.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert_eq!(ah1.cycle_id, "RCY-STALE-NQ");
+    assert_eq!(ah1.remediate_round, 1);
+    assert_eq!(ah1.total_auto_rounds_used, 1);
+    assert!(
+        ah1.escalation_reason
+            .as_deref()
+            .is_some_and(|r| !r.contains("NODE_QUIESCE")),
+        "stale NODE_QUIESCE must not trigger quiesce pause path, got: {:?}",
+        ah1.escalation_reason
+    );
+    assert!(
+        wait_for_purge(&st, "review-stale-nq".into()).await,
+        "stale NODE_QUIESCE must allow regular PAUSE to purge warm review session"
+    );
+
+    // Subcase 2: ConsoleMultiturn remediation already settled to SessionIdle with matching
+    // review_auto_fix metadata + fresh NODE_QUIESCE pause -> preserve review session AND do NOT
+    // roll back remediate_round / total_auto_rounds_used, nor skip the persistent multiturn item.
+    let ws2 = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "v212-mt-nq-completed",
+        AutoReviewMode::Off,
+        vec![],
+    )
+    .await;
+    let sha2 = "d".repeat(40);
+    st.set_git(&sha2, "fp-mt-nq", None);
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws2.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "seed multiturn nq".into(),
+            target_node_id: Some("node-v212-nq-f02".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (ws2_bound, main2) =
+        wait_for_running_item(&client, &ctrl_url, &ws2.workspace_id, None).await;
+    assert!(main2.is_multiturn_acp());
+    let now_rfc2 = chrono::Utc::now().to_rfc3339();
+    repo.create_review_cycle_if_clear(&WorkspaceReviewCycle {
+        cycle_id: "RCY-MT-NQ".into(),
+        workspace_id: ws2.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::ConsoleMultiturn,
+        source_task_id: main2.task_id.clone(),
+        source_item_id: main2.item_id.clone(),
+        source_session_key: "main".into(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::Remediating,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["multiturn nq completed test".into()],
+        review_base_commits: BTreeMap::from([("workspace".to_string(), sha2.clone())]),
+        review_target_commits: BTreeMap::from([("workspace".to_string(), sha2.clone())]),
+        dirty_fingerprint_before: Some("fp-mt-nq".into()),
+        current_review_item_id: None,
+        current_review_session_key: Some("review-mt-nq".into()),
+        current_remediate_item_id: Some(main2.item_id.clone()),
+        remediate_round: 1,
+        max_remediate_rounds: 2,
+        total_auto_rounds_used: 1,
+        max_total_auto_rounds: 3,
+        last_verdict: Some(ReviewVerdict::NeedsFix),
+        last_p0_count: 0,
+        last_p1_count: 1,
+        last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 1,
+        initial_p2_count: 0,
+        round_metrics: Vec::new(),
+        findings: vec![],
+        escalation_reason: None,
+        last_summary: None,
+        supplemental_notes: vec![],
+        finding_decisions: vec![],
+        barrier_released: false,
+        expected_epoch: ws2_bound.workspace.current_epoch,
+        context_revision: ws2_bound.workspace.context_revision,
+        created_at: now_rfc2.clone(),
+        updated_at: now_rfc2,
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws2.workspace_id,
+        &main2.item_id,
+        &main2.task_id,
+        CommitReason::NodeQuiesce,
+        TaskItemStatus::SessionIdle,
+        &sha2,
+        Some(json!({
+            "driver": "ACP_AGENT",
+            "turn_count": 1,
+            "review_auto_fix": {
+                "cycle_id": "RCY-MT-NQ",
+                "round": 1,
+                "max_rounds": 2
+            }
+        })),
+        vec![],
+    )
+    .await;
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws2.workspace_id
+        ))
+        .json(&json!({ "action": "PAUSE", "reason": "node upgrade quiesce after idle" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let ah2 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws2.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert_eq!(ah2.cycle_id, "RCY-MT-NQ");
+    assert_eq!(ah2.remediate_round, 1);
+    assert_eq!(ah2.total_auto_rounds_used, 1);
+    assert_eq!(
+        ah2.current_review_session_key.as_deref(),
+        Some("review-mt-nq")
+    );
+    assert!(
+        ah2.escalation_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("NODE_QUIESCE")),
+        "expected fresh NODE_QUIESCE reason, got: {:?}",
+        ah2.escalation_reason
+    );
+    let main2_after = repo.get_task_item(&main2.item_id).await.unwrap();
+    assert_eq!(main2_after.status, TaskItemStatus::SessionIdle);
+    assert!(
+        !st.close_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(sk, purge)| sk == "review-mt-nq" && *purge),
+        "fresh NODE_QUIESCE pause must preserve warm review session for completed multiturn remediation"
     );
 
     tunnel_guard.shutdown().await;
