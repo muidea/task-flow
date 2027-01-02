@@ -1100,6 +1100,10 @@ test('v2.12 modals hydrate and submit review_policy + auto_review_override (incl
   domById.get('gp-rp-auto-review-mode').value = 'ADAPTIVE';
   domById.get('gp-rp-review-model').value = 'gemini-pro-orchestrator-neon';
   domById.get('gp-rp-review-thought').value = 'high'; // orchestrator clears thought level
+  domById.get('gp-rp-review-tier1-model').value = 'gemini-4-carbon';
+  domById.get('gp-rp-review-tier1-thought').value = 'medium';
+  domById.get('gp-rp-review-reverify-model').value = 'claude-sonnet-5-5';
+  domById.get('gp-rp-review-reverify-thought').value = 'low';
   domById.get('gp-rp-sensitive-globs').value = '';
   const gpForm = domById.get('gov-profile-form');
   await gpForm.dispatchEvent({ type: 'submit' });
@@ -1108,6 +1112,10 @@ test('v2.12 modals hydrate and submit review_policy + auto_review_override (incl
   assert.equal(createdRp.auto_review_mode, 'ADAPTIVE');
   assert.equal(createdRp.review_model, 'gemini-pro-orchestrator-neon');
   assert.equal(Object.prototype.hasOwnProperty.call(createdRp, 'review_thought_level'), false);
+  assert.equal(createdRp.review_tier1_model, 'gemini-4-carbon');
+  assert.equal(createdRp.review_tier1_thought_level, 'medium');
+  assert.equal(createdRp.review_reverify_model, 'claude-sonnet-5-5');
+  assert.equal(createdRp.review_reverify_thought_level, 'low');
   assert.equal(Object.prototype.hasOwnProperty.call(createdRp, 'sensitive_path_globs'), false);
 
   // Invalid diff_lines_threshold < 10 rejected with toast
@@ -1150,18 +1158,38 @@ test('v2.12 modals hydrate and submit review_policy + auto_review_override (incl
     false
   );
 
-  // Re-open modal and clear all 4 UI override fields -> sends auto_review_override: {}
+  // Re-open modal and clear all override fields -> sends auto_review_override: {}
   await hooks.openPatchWorkspaceModal(wsId);
   domById.get('pm-ar-mode').value = '';
   domById.get('pm-ar-remediate').value = '';
   domById.get('pm-ar-model').value = '';
   domById.get('pm-ar-thought').value = '';
+  domById.get('pm-ar-tier1-model').value = '';
+  domById.get('pm-ar-tier1-thought').value = '';
+  domById.get('pm-ar-reverify-model').value = '';
+  domById.get('pm-ar-reverify-thought').value = '';
   await pmForm.dispatchEvent({ type: 'submit' });
   assert.equal(calls.patchWorkspace.length, 2);
   assert.deepEqual(
     JSON.parse(JSON.stringify(calls.patchWorkspace[1].payload.auto_review_override)),
     {}
   );
+
+  // Set tiered model override with Orchestrator model (clears thought level) and verify payload
+  await hooks.openPatchWorkspaceModal(wsId);
+  domById.get('pm-ar-tier1-model').value = 'gemini-pro-orchestrator-neon';
+  domById.get('pm-ar-tier1-thought').value = 'high';
+  domById.get('pm-ar-reverify-model').value = 'claude-sonnet-5-5';
+  domById.get('pm-ar-reverify-thought').value = 'low';
+  await pmForm.dispatchEvent({ type: 'submit' });
+  assert.equal(calls.patchWorkspace.length, 3);
+  const tieredOv = JSON.parse(
+    JSON.stringify(calls.patchWorkspace[2].payload.auto_review_override)
+  );
+  assert.equal(tieredOv.review_tier1_model, 'gemini-pro-orchestrator-neon');
+  assert.equal(Object.prototype.hasOwnProperty.call(tieredOv, 'review_tier1_thought_level'), false);
+  assert.equal(tieredOv.review_reverify_model, 'claude-sonnet-5-5');
+  assert.equal(tieredOv.review_reverify_thought_level, 'low');
 });
 
 test('v2.12 Option A hardening: review-* isolation, SSE state_changed, empty-findings UX, queue barrier submit, glob & modal reset', async () => {

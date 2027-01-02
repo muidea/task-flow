@@ -8295,6 +8295,7 @@ impl TaskFlowRepo {
             turn_id: turn_id.map(str::to_string),
             guard_auto_fix: None,
             review_auto_fix: None,
+            review_format_repair: false,
         };
         let cfg_json = serde_json::to_string(&cfg).map_err(|e| {
             TaskFlowError::Internal(format!("serialize ACP driver_config failed: {e}"))

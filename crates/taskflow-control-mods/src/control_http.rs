@@ -13708,6 +13708,9 @@ async fn create_managed_subsession(
     if !req.context_files.is_empty() {
         sub_prompt.push_str(&format!("\n- 参考文件：{}", req.context_files.join(", ")));
     }
+    sub_prompt.push_str(
+        "\n- 门禁与测试效率：工作区已启用的 AgentManagedGuards 会在本轮结束后自动执行；开发期请优先对直接修改的包/测试文件运行定向测试，避免在轮末重复执行全仓自动门禁命令（除非定位失败）。",
+    );
     sub_prompt.push_str(&format!("\n\n[具体执行指令]\n{prompt_body}"));
 
     let trigger_now = req.trigger_immediately.unwrap_or(true);

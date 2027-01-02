@@ -8774,6 +8774,29 @@ async fn v212_e2e_retry_review_from_aborted_awaiting_human_converges_to_lgtm_and
     )
     .await;
 
+    // First unparseable output triggers exactly one warm format-repair ACP_REVIEW attempt.
+    let rev_it1_repair = wait_for_new_review_exec(&st, 1).await.item;
+    assert_ne!(rev_it1_repair.item_id, rev_item_1);
+    assert!(
+        rev_it1_repair
+            .acp_driver_config()
+            .is_some_and(|c| c.review_format_repair),
+        "second review item must be tagged review_format_repair=true"
+    );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev_it1_repair.item_id,
+        &rev_it1_repair.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({ "review_response_text": "still unparseable after repair" })),
+        vec![],
+    )
+    .await;
+
     let ah_cyc = wait_for_cycle_status(
         &client,
         &ctrl_url,
@@ -8820,6 +8843,7 @@ async fn v212_e2e_retry_review_from_aborted_awaiting_human_converges_to_lgtm_and
     assert_eq!(retry_resp.cycle.supplemental_notes.len(), 1);
     let rev_item_2 = retry_resp.cycle.current_review_item_id.clone().unwrap();
     assert_ne!(rev_item_2, rev_item_1);
+    assert_ne!(rev_item_2, rev_it1_repair.item_id);
 
     let (_, rev_it2) =
         wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
@@ -8956,6 +8980,7 @@ async fn v212_e2e_retry_review_from_aborted_awaiting_human_converges_to_lgtm_and
         Some("ACP_REVIEW"),
     )
     .await;
+    let rev_b_before = st.executed_review_items().len();
     commit_item_state(
         &client,
         &ctrl_url,
@@ -8966,6 +8991,25 @@ async fn v212_e2e_retry_review_from_aborted_awaiting_human_converges_to_lgtm_and
         TaskItemStatus::Completed,
         &sha2,
         Some(json!({ "review_response_text": "aborted" })),
+        vec![],
+    )
+    .await;
+    let rev_b_repair = wait_for_new_review_exec(&st, rev_b_before).await.item;
+    assert!(
+        rev_b_repair
+            .acp_driver_config()
+            .is_some_and(|c| c.review_format_repair)
+    );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws_busy.workspace_id,
+        &rev_b_repair.item_id,
+        &rev_b_repair.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha2,
+        Some(json!({ "review_response_text": "still aborted" })),
         vec![],
     )
     .await;
@@ -9117,6 +9161,28 @@ async fn v212_e2e_retry_review_f01_toctou_pause_and_f02_snapshot_failure_guards_
     )
     .await;
 
+    // First unparseable output triggers one warm format-repair attempt; second unparseable caps at AWAITING_HUMAN.
+    let rev_it1_repair = wait_for_new_review_exec(&st, 1).await.item;
+    assert!(
+        rev_it1_repair
+            .acp_driver_config()
+            .is_some_and(|c| c.review_format_repair),
+        "second review item must be tagged review_format_repair=true"
+    );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev_it1_repair.item_id,
+        &rev_it1_repair.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({ "review_response_text": "still aborted mid-stream" })),
+        vec![],
+    )
+    .await;
+
     let ah_cyc = wait_for_cycle_status(
         &client,
         &ctrl_url,
@@ -9126,7 +9192,7 @@ async fn v212_e2e_retry_review_f01_toctou_pause_and_f02_snapshot_failure_guards_
     .await;
     let orig_fp = ah_cyc.dirty_fingerprint_before.clone();
     assert!(orig_fp.is_some());
-    assert_eq!(st.executed_review_items().len(), 1);
+    assert_eq!(st.executed_review_items().len(), 2);
 
     let fetch_cycle = || async {
         let listed: ListWorkspaceReviewCyclesResponse = client
@@ -9167,7 +9233,7 @@ async fn v212_e2e_retry_review_f01_toctou_pause_and_f02_snapshot_failure_guards_
     assert_eq!(c_after_a.status, WorkspaceReviewCycleStatus::AwaitingHuman);
     assert_eq!(c_after_a.dirty_fingerprint_before, orig_fp);
     assert!(c_after_a.supplemental_notes.is_empty());
-    assert_eq!(st.executed_review_items().len(), 1);
+    assert_eq!(st.executed_review_items().len(), 2);
 
     // F-02b: Live git snapshot missing dirty_fingerprint returns 409 with zero side effects.
     *st.git_status_omit_fingerprint_once.lock().unwrap() = true;
@@ -9187,7 +9253,7 @@ async fn v212_e2e_retry_review_f01_toctou_pause_and_f02_snapshot_failure_guards_
     assert_eq!(c_after_b.status, WorkspaceReviewCycleStatus::AwaitingHuman);
     assert_eq!(c_after_b.dirty_fingerprint_before, orig_fp);
     assert!(c_after_b.supplemental_notes.is_empty());
-    assert_eq!(st.executed_review_items().len(), 1);
+    assert_eq!(st.executed_review_items().len(), 2);
 
     // F-01: Concurrent Pause while live git snapshot RPC is in flight makes retry return 409 cleanly.
     let started = Arc::new(tokio::sync::Notify::new());
@@ -9234,7 +9300,7 @@ async fn v212_e2e_retry_review_f01_toctou_pause_and_f02_snapshot_failure_guards_
     assert_eq!(c_after_c.status, WorkspaceReviewCycleStatus::AwaitingHuman);
     assert_eq!(c_after_c.dirty_fingerprint_before, orig_fp);
     assert!(c_after_c.supplemental_notes.is_empty());
-    assert_eq!(st.executed_review_items().len(), 1);
+    assert_eq!(st.executed_review_items().len(), 2);
 
     tunnel_guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;

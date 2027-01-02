@@ -334,6 +334,11 @@ pub fn is_review_subsession_key(session_key: &str) -> bool {
         .starts_with("review-")
 }
 
+/// Returns true when `session_key` identifies a managed isolated sub-session (`sub-*`).
+pub fn is_managed_subsession_key(session_key: &str) -> bool {
+    session_key.trim().to_ascii_lowercase().starts_with("sub-")
+}
+
 /// Returns true when `session_key` identifies any ephemeral isolated sub-session (`sub-*`,
 /// legacy `draft-*`, or `review-*`) managed separately from `"main"`.
 pub fn is_ephemeral_subsession_key(session_key: &str) -> bool {

@@ -326,6 +326,140 @@ fn truncate_str_tail_utf8(text: &str, max_bytes: usize) -> String {
     format!("{marker}{}", &text[start..])
 }
 
+/// Returns true when a redacted guard output line likely names a real test/build failure.
+///
+/// Guards against benign summary lines such as `0 failed` or `failed=0`.
+fn is_guard_failure_signal_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.starts_with("--- FAIL:")
+        || trimmed.starts_with("FAIL\t")
+        || trimmed.starts_with("FAIL ")
+        || trimmed == "FAIL"
+        || trimmed.starts_with("panic:")
+        || lower.starts_with("fatal error:")
+        || trimmed.starts_with("error[E")
+        || trimmed.starts_with("AssertionError")
+        || trimmed.starts_with("SyntaxError:")
+        || trimmed.starts_with("TypeError:")
+        || trimmed.starts_with("Traceback (most recent")
+        || trimmed.starts_with("make: ***")
+        || trimmed.starts_with("✖")
+        || trimmed.starts_with("× ")
+        || trimmed.contains("cannot use ")
+        || trimmed.contains("undefined:")
+    {
+        return true;
+    }
+    if trimmed.contains("FAILED") {
+        if lower.contains("0 failed") || lower.contains("failed=0") {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+/// Truncates `text` to `max_bytes`, preserving high-signal failure lines that occurred before the
+/// pure tail window when `prioritize_failures` is enabled (so noisy trailing `ok` lines from
+/// `go test ./...` or test runners never bury the failing test name).
+fn truncate_str_with_failure_priority(
+    text: &str,
+    max_bytes: usize,
+    prioritize_failures: bool,
+) -> String {
+    if !prioritize_failures || text.len() <= max_bytes {
+        return truncate_str_tail_utf8(text, max_bytes);
+    }
+    let tail_marker = "…[truncated]\n";
+    let approx_tail_remain = max_bytes.saturating_sub(tail_marker.len());
+    let mut tail_start = text.len().saturating_sub(approx_tail_remain);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+
+    let lines: Vec<(usize, &str)> = {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        for part in text.split('\n') {
+            out.push((offset, part));
+            offset = offset.saturating_add(part.len() + 1);
+        }
+        out
+    };
+    let mut keep_indices = Vec::new();
+    let mut seen_idx = std::collections::HashSet::new();
+    for (idx, (off, line)) in lines.iter().enumerate() {
+        if *off >= tail_start {
+            break;
+        }
+        if is_guard_failure_signal_line(line) {
+            for (ctx_idx, (ctx_off, _)) in lines.iter().enumerate().skip(idx).take(3) {
+                if *ctx_off >= tail_start {
+                    break;
+                }
+                if seen_idx.insert(ctx_idx) {
+                    keep_indices.push(ctx_idx);
+                }
+            }
+        }
+    }
+    if keep_indices.is_empty() {
+        return truncate_str_tail_utf8(text, max_bytes);
+    }
+
+    let hl_hdr = "[failure-highlights]\n";
+    let tail_hdr = "\n[tail]\n";
+    let overhead = hl_hdr.len() + tail_hdr.len();
+    if max_bytes <= overhead + 64 {
+        return truncate_str_tail_utf8(text, max_bytes);
+    }
+    let avail = max_bytes - overhead;
+    let hl_budget = (avail * 3) / 5;
+    let tail_budget = avail - hl_budget;
+
+    let mut highlights = String::new();
+    let mut omitted = false;
+    for idx in keep_indices {
+        let raw_line = lines[idx].1;
+        let sep = if highlights.is_empty() { "" } else { "\n" };
+        let needed = sep.len() + raw_line.len();
+        if highlights.len() + needed <= hl_budget {
+            highlights.push_str(sep);
+            highlights.push_str(raw_line);
+        } else if highlights.is_empty() {
+            let mut end = hl_budget;
+            while end > 0 && !raw_line.is_char_boundary(end) {
+                end -= 1;
+            }
+            highlights.push_str(&raw_line[..end]);
+            omitted = true;
+            break;
+        } else {
+            omitted = true;
+            break;
+        }
+    }
+    if omitted {
+        let ellipsis = "\n…";
+        if highlights.len() + ellipsis.len() <= hl_budget {
+            highlights.push_str(ellipsis);
+        }
+    }
+
+    let tail_budget_eff = tail_budget.saturating_add(hl_budget.saturating_sub(highlights.len()));
+    let tail = truncate_str_tail_utf8(text, tail_budget_eff);
+    let combined = format!("{hl_hdr}{highlights}{tail_hdr}{tail}");
+    if combined.len() <= max_bytes {
+        combined
+    } else {
+        truncate_str_tail_utf8(text, max_bytes)
+    }
+}
+
 /// Formats and redacts guard `stdout` and `stderr` tails within `GUARD_OUTPUT_TAIL_MAX_BYTES`.
 ///
 /// Keeps bounded tails of both streams when combined output exceeds the cap so noisy `stderr`
@@ -335,6 +469,7 @@ fn format_guard_streams_tail_redacted(
     stderr_raw: &[u8],
     redactor: &SecretRedactor,
     notice_prefix: Option<&str>,
+    prioritize_failures: bool,
 ) -> String {
     let stdout_lossy = String::from_utf8_lossy(stdout_raw);
     let stderr_lossy = String::from_utf8_lossy(stderr_raw);
@@ -344,10 +479,64 @@ fn format_guard_streams_tail_redacted(
     let stderr_str = redactor.redact_str(stderr_clean.as_ref());
 
     if stderr_str.is_empty() {
-        return truncate_utf8_tail_and_redact_with_prefix(stdout_raw, redactor, notice_prefix);
+        if !prioritize_failures {
+            return truncate_utf8_tail_and_redact_with_prefix(stdout_raw, redactor, notice_prefix);
+        }
+        let redacted_notice = notice_prefix
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let clean = strip_ansi_escape_sequences(s);
+                redactor.redact_str(clean.as_ref())
+            });
+        let prefix_with_nl = match redacted_notice {
+            Some(n) if !stdout_str.is_empty() => format!("{n}\n"),
+            Some(n) => n,
+            None => String::new(),
+        };
+        if prefix_with_nl.len() >= GUARD_OUTPUT_TAIL_MAX_BYTES {
+            let mut end = GUARD_OUTPUT_TAIL_MAX_BYTES;
+            while end > 0 && !prefix_with_nl.is_char_boundary(end) {
+                end -= 1;
+            }
+            return prefix_with_nl[..end].to_string();
+        }
+        let body = truncate_str_with_failure_priority(
+            &stdout_str,
+            GUARD_OUTPUT_TAIL_MAX_BYTES - prefix_with_nl.len(),
+            true,
+        );
+        return format!("{prefix_with_nl}{body}");
     }
     if stdout_str.is_empty() {
-        return truncate_utf8_tail_and_redact_with_prefix(stderr_raw, redactor, notice_prefix);
+        if !prioritize_failures {
+            return truncate_utf8_tail_and_redact_with_prefix(stderr_raw, redactor, notice_prefix);
+        }
+        let redacted_notice = notice_prefix
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let clean = strip_ansi_escape_sequences(s);
+                redactor.redact_str(clean.as_ref())
+            });
+        let prefix_with_nl = match redacted_notice {
+            Some(n) if !stderr_str.is_empty() => format!("{n}\n"),
+            Some(n) => n,
+            None => String::new(),
+        };
+        if prefix_with_nl.len() >= GUARD_OUTPUT_TAIL_MAX_BYTES {
+            let mut end = GUARD_OUTPUT_TAIL_MAX_BYTES;
+            while end > 0 && !prefix_with_nl.is_char_boundary(end) {
+                end -= 1;
+            }
+            return prefix_with_nl[..end].to_string();
+        }
+        let body = truncate_str_with_failure_priority(
+            &stderr_str,
+            GUARD_OUTPUT_TAIL_MAX_BYTES - prefix_with_nl.len(),
+            true,
+        );
+        return format!("{prefix_with_nl}{body}");
     }
 
     let redacted_notice = notice_prefix
@@ -399,8 +588,10 @@ fn format_guard_streams_tail_redacted(
         stdout_budget = stdout_budget.saturating_add(extra);
     }
 
-    let stdout_tail = truncate_str_tail_utf8(&stdout_str, stdout_budget);
-    let stderr_tail = truncate_str_tail_utf8(&stderr_str, stderr_budget);
+    let stdout_tail =
+        truncate_str_with_failure_priority(&stdout_str, stdout_budget, prioritize_failures);
+    let stderr_tail =
+        truncate_str_with_failure_priority(&stderr_str, stderr_budget, prioritize_failures);
     format!("{prefix_with_nl}{stdout_hdr}{stdout_tail}{stderr_hdr}{stderr_tail}")
 }
 
@@ -5062,11 +5253,16 @@ async fn execute_guard_lane(
             }
             _ => None,
         };
+        let prioritize_failures = matches!(
+            status,
+            GuardRunStatus::Failed | GuardRunStatus::Error | GuardRunStatus::TimedOut
+        );
         let tail = format_guard_streams_tail_redacted(
             &stdout_bytes,
             &stderr_bytes,
             ctx.secret_redactor,
             notice_str.as_deref(),
+            prioritize_failures,
         );
         let dur = run_started.elapsed().as_millis() as u64;
         let should_try_cache = cache_key.is_some()
@@ -6508,6 +6704,7 @@ mod tests {
             stderr_noise.as_bytes(),
             &redactor,
             Some("[NOTICE] diagnostic header"),
+            true,
         );
         assert!(
             formatted.len() <= GUARD_OUTPUT_TAIL_MAX_BYTES,
@@ -6522,6 +6719,56 @@ mod tests {
         assert!(formatted.contains("error: test failed"));
         assert!(!formatted.contains(secret));
         assert!(formatted.contains("[REDACTED:dual_tok]"));
+    }
+
+    #[test]
+    fn failure_priority_preserves_buried_go_test_fail_lines_and_redacts_secrets() {
+        let secret = "sk-guard-secret-999888";
+        let redactor = SecretRedactor::from_entries(&[ResolvedSecretEntry {
+            alias: "g_tok".into(),
+            value: secret.into(),
+        }]);
+        let mut stdout = String::new();
+        stdout.push_str("ok  \texample.com/pkg/alpha\t0.012s\n");
+        stdout.push_str("--- FAIL: TestStandaloneIngressReconciler (0.14s)\n");
+        stdout.push_str(&format!(
+            "    reconciler_test.go:42: token={secret} mismatch\n"
+        ));
+        stdout.push_str("FAIL\texample.com/pkg/compose\t0.150s\n");
+        for i in 0..160 {
+            stdout.push_str(&format!(
+                "ok  \texample.com/pkg/noise/subpackage_{i:03}/deep_path\t0.025s\n"
+            ));
+        }
+        stdout.push_str("FAIL\n");
+        assert!(stdout.len() > GUARD_OUTPUT_TAIL_MAX_BYTES + 2000);
+
+        let out = format_guard_streams_tail_redacted(
+            stdout.as_bytes(),
+            b"make: *** [Makefile:75: test] Error 1\n",
+            &redactor,
+            None,
+            true,
+        );
+        assert!(
+            out.len() <= GUARD_OUTPUT_TAIL_MAX_BYTES,
+            "out len={} exceeded {}",
+            out.len(),
+            GUARD_OUTPUT_TAIL_MAX_BYTES
+        );
+        assert!(out.contains("[failure-highlights]"), "got: {out}");
+        assert!(
+            out.contains("--- FAIL: TestStandaloneIngressReconciler"),
+            "buried FAIL line must survive truncation: {out}"
+        );
+        assert!(out.contains("[REDACTED:g_tok]"), "secret must be redacted");
+        assert!(!out.contains(secret), "raw secret must never leak");
+        assert!(out.contains("FAIL\n"), "tail FAIL summary must survive");
+
+        // Non-failure runs keep plain tail formatting without failure highlights header.
+        let passed_out =
+            format_guard_streams_tail_redacted(stdout.as_bytes(), b"", &redactor, None, false);
+        assert!(!passed_out.contains("[failure-highlights]"));
     }
 
     #[tokio::test]
@@ -9902,7 +10149,7 @@ members = [
             value: "sk-supersecretvalue123".into(),
         }]);
         let dirty_stdout = b"tok=\x1b[31msk-super\x1b[0msecretvalue123 \x1b[32mdone\x1b[39m";
-        let cleaned = format_guard_streams_tail_redacted(dirty_stdout, b"", &redactor, None);
+        let cleaned = format_guard_streams_tail_redacted(dirty_stdout, b"", &redactor, None, false);
         assert!(
             !cleaned.contains('\x1b'),
             "ANSI ESC must be stripped: {cleaned:?}"

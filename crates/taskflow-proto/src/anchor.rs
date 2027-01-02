@@ -381,7 +381,10 @@ where
             .iter()
             .map(|r| r.rule_id.as_str())
             .collect();
-        guards.push(format!("AgentManagedGuards({})", auto_rule_ids.join(",")));
+        guards.push(format!(
+            "AgentManagedGuards({}) [auto-run post-turn; prefer targeted tests in-turn]",
+            auto_rule_ids.join(",")
+        ));
     }
     let guard_desc = (!guards.is_empty()).then(|| guards.join("; "));
     (feat_desc, guard_desc)

@@ -1330,7 +1330,20 @@ function closeModal(id) {
     state.patchInitialTier2List = [];
     state.patchInitialAutoReviewOverride = null;
     state.patchInitialAutoReviewOverrideJson = '';
-    for (const arId of ['pm-ar-mode', 'pm-ar-remediate', 'pm-ar-profile', 'pm-ar-llm-endpoint', 'pm-ar-model', 'pm-ar-thought', 'pm-default-acp-profile', 'pm-acp-llm-endpoint']) {
+    for (const arId of [
+      'pm-ar-mode',
+      'pm-ar-remediate',
+      'pm-ar-profile',
+      'pm-ar-llm-endpoint',
+      'pm-ar-model',
+      'pm-ar-thought',
+      'pm-ar-tier1-model',
+      'pm-ar-tier1-thought',
+      'pm-ar-reverify-model',
+      'pm-ar-reverify-thought',
+      'pm-default-acp-profile',
+      'pm-acp-llm-endpoint',
+    ]) {
       const el = document.getElementById(arId);
       if (el) el.value = '';
     }
@@ -1354,6 +1367,15 @@ function closeModal(id) {
     resetPdsFormState('pm');
   } else if (id === 'gov-profile-modal') {
     state.govEditorState.reqSeq = (state.govEditorState.reqSeq || 0) + 1;
+    for (const gpId of [
+      'gp-rp-review-tier1-model',
+      'gp-rp-review-tier1-thought',
+      'gp-rp-review-reverify-model',
+      'gp-rp-review-reverify-thought',
+    ]) {
+      const el = document.getElementById(gpId);
+      if (el) el.value = '';
+    }
   } else if (id === 'gov-promote-modal') {
     state.govPromoteState.previewSeq = (state.govPromoteState.previewSeq || 0) + 1;
     state.govPromoteState.preview = null;
@@ -4640,6 +4662,18 @@ function openPatchWorkspaceModal(wsId) {
     'pm-ar-thought',
     arOverride.review_model || '',
     arOverride.review_thought_level || ''
+  );
+  syncAcpDefaultSelectPair(
+    'pm-ar-tier1-model',
+    'pm-ar-tier1-thought',
+    arOverride.review_tier1_model || '',
+    arOverride.review_tier1_thought_level || ''
+  );
+  syncAcpDefaultSelectPair(
+    'pm-ar-reverify-model',
+    'pm-ar-reverify-thought',
+    arOverride.review_reverify_model || '',
+    arOverride.review_reverify_thought_level || ''
   );
   state.patchInitialAutoReviewOverride = arOverride;
   state.patchInitialAutoReviewOverrideJson = JSON.stringify(
@@ -26272,12 +26306,37 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
   const pmArLlmEpEl = document.getElementById('pm-ar-llm-endpoint');
   const pmArModelEl = document.getElementById('pm-ar-model');
   const pmArThoughtEl = document.getElementById('pm-ar-thought');
-  const hasArOverrideUi = Boolean(pmArModeEl || pmArRemEl || pmArProfileEl || pmArLlmEpEl || pmArModelEl || pmArThoughtEl);
+  const pmArTier1ModelEl = document.getElementById('pm-ar-tier1-model');
+  const pmArTier1ThoughtEl = document.getElementById('pm-ar-tier1-thought');
+  const pmArReverifyModelEl = document.getElementById('pm-ar-reverify-model');
+  const pmArReverifyThoughtEl = document.getElementById('pm-ar-reverify-thought');
+  const hasArOverrideUi = Boolean(
+    pmArModeEl ||
+      pmArRemEl ||
+      pmArProfileEl ||
+      pmArLlmEpEl ||
+      pmArModelEl ||
+      pmArThoughtEl ||
+      pmArTier1ModelEl ||
+      pmArTier1ThoughtEl ||
+      pmArReverifyModelEl ||
+      pmArReverifyThoughtEl
+  );
   const arUiProfile = pmArProfileEl ? pmArProfileEl.value.trim() : '';
   const arUiLlmEp = pmArLlmEpEl ? pmArLlmEpEl.value.trim() : '';
   const arUiModel = pmArModelEl ? pmArModelEl.value.trim() : '';
   const arUiThought =
     pmArThoughtEl && !isOrchestratorModel(arUiModel, '') ? pmArThoughtEl.value.trim() : '';
+  const arUiTier1Model = pmArTier1ModelEl ? pmArTier1ModelEl.value.trim() : '';
+  const arUiTier1Thought =
+    pmArTier1ThoughtEl && !isOrchestratorModel(arUiTier1Model, '')
+      ? pmArTier1ThoughtEl.value.trim()
+      : '';
+  const arUiReverifyModel = pmArReverifyModelEl ? pmArReverifyModelEl.value.trim() : '';
+  const arUiReverifyThought =
+    pmArReverifyThoughtEl && !isOrchestratorModel(arUiReverifyModel, '')
+      ? pmArReverifyThoughtEl.value.trim()
+      : '';
   if (arUiModel.length > 128) {
     toast('独立评审模型名称不可超过 128 字符', true);
     pmArModelEl?.focus?.();
@@ -26286,6 +26345,16 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
   if (arUiThought.length > 128) {
     toast('独立评审思考强度不可超过 128 字符', true);
     pmArThoughtEl?.focus?.();
+    return;
+  }
+  if (arUiTier1Model.length > 128 || arUiReverifyModel.length > 128) {
+    toast('分层评审模型名称不可超过 128 字符', true);
+    (arUiTier1Model.length > 128 ? pmArTier1ModelEl : pmArReverifyModelEl)?.focus?.();
+    return;
+  }
+  if (arUiTier1Thought.length > 128 || arUiReverifyThought.length > 128) {
+    toast('分层评审思考强度不可超过 128 字符', true);
+    (arUiTier1Thought.length > 128 ? pmArTier1ThoughtEl : pmArReverifyThoughtEl)?.focus?.();
     return;
   }
   const arPayload = hasArOverrideUi
@@ -26297,6 +26366,10 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
         review_llm_endpoint_resource_id: arUiLlmEp,
         review_model: arUiModel,
         review_thought_level: arUiThought,
+        review_tier1_model: arUiTier1Model,
+        review_tier1_thought_level: arUiTier1Thought,
+        review_reverify_model: arUiReverifyModel,
+        review_reverify_thought_level: arUiReverifyThought,
       })
     : null;
   const nextArJson = arPayload ? JSON.stringify(arPayload) : state.patchInitialAutoReviewOverrideJson;
@@ -45839,6 +45912,18 @@ async function openGovernanceProfileModal(profileId = null) {
     rp.review_model || '',
     rp.review_thought_level || ''
   );
+  syncAcpDefaultSelectPair(
+    'gp-rp-review-tier1-model',
+    'gp-rp-review-tier1-thought',
+    rp.review_tier1_model || '',
+    rp.review_tier1_thought_level || ''
+  );
+  syncAcpDefaultSelectPair(
+    'gp-rp-review-reverify-model',
+    'gp-rp-review-reverify-thought',
+    rp.review_reverify_model || '',
+    rp.review_reverify_thought_level || ''
+  );
   document.getElementById('gp-playbook').value = spec.playbook_markdown || '';
   document.getElementById('gp-change-note').value = '';
   document.getElementById('gp-auto-sync').checked = true;
@@ -47091,6 +47176,14 @@ function normalizeAutoReviewOverridePayload(ov) {
   if (rm) out.review_model = rm;
   const rt = isOrchestratorModel(rm, '') ? '' : String(ov.review_thought_level || '').trim();
   if (rt) out.review_thought_level = rt;
+  const r1m = String(ov.review_tier1_model || '').trim();
+  if (r1m) out.review_tier1_model = r1m;
+  const r1t = isOrchestratorModel(r1m, '') ? '' : String(ov.review_tier1_thought_level || '').trim();
+  if (r1t) out.review_tier1_thought_level = r1t;
+  const rvm = String(ov.review_reverify_model || '').trim();
+  if (rvm) out.review_reverify_model = rvm;
+  const rvt = isOrchestratorModel(rvm, '') ? '' : String(ov.review_reverify_thought_level || '').trim();
+  if (rvt) out.review_reverify_thought_level = rvt;
   for (const key of [
     'max_review_fix_rounds',
     'max_total_auto_rounds',
@@ -47969,12 +48062,32 @@ document.getElementById('gov-profile-form')?.addEventListener('submit', async e 
   const reviewThoughtRaw = isOrchestratorModel(reviewModelRaw, '')
     ? ''
     : String(document.getElementById('gp-rp-review-thought')?.value ?? '').trim();
+  const reviewTier1ModelRaw = String(
+    document.getElementById('gp-rp-review-tier1-model')?.value ?? ''
+  ).trim();
+  const reviewTier1ThoughtRaw = isOrchestratorModel(reviewTier1ModelRaw, '')
+    ? ''
+    : String(document.getElementById('gp-rp-review-tier1-thought')?.value ?? '').trim();
+  const reviewReverifyModelRaw = String(
+    document.getElementById('gp-rp-review-reverify-model')?.value ?? ''
+  ).trim();
+  const reviewReverifyThoughtRaw = isOrchestratorModel(reviewReverifyModelRaw, '')
+    ? ''
+    : String(document.getElementById('gp-rp-review-reverify-thought')?.value ?? '').trim();
   if (reviewModelRaw.length > 128) {
     toast('独立评审模型名称不可超过 128 字符', true);
     return;
   }
   if (reviewThoughtRaw.length > 128) {
     toast('独立评审思考强度不可超过 128 字符', true);
+    return;
+  }
+  if (reviewTier1ModelRaw.length > 128 || reviewReverifyModelRaw.length > 128) {
+    toast('分层评审模型名称不可超过 128 字符', true);
+    return;
+  }
+  if (reviewTier1ThoughtRaw.length > 128 || reviewReverifyThoughtRaw.length > 128) {
+    toast('分层评审思考强度不可超过 128 字符', true);
     return;
   }
   const normalizedGuards = [];
@@ -48037,6 +48150,10 @@ document.getElementById('gov-profile-form')?.addEventListener('submit', async e 
       ...(reviewLlmEpRaw ? { review_llm_endpoint_resource_id: reviewLlmEpRaw } : {}),
       ...(reviewModelRaw ? { review_model: reviewModelRaw } : {}),
       ...(reviewThoughtRaw ? { review_thought_level: reviewThoughtRaw } : {}),
+      ...(reviewTier1ModelRaw ? { review_tier1_model: reviewTier1ModelRaw } : {}),
+      ...(reviewTier1ThoughtRaw ? { review_tier1_thought_level: reviewTier1ThoughtRaw } : {}),
+      ...(reviewReverifyModelRaw ? { review_reverify_model: reviewReverifyModelRaw } : {}),
+      ...(reviewReverifyThoughtRaw ? { review_reverify_thought_level: reviewReverifyThoughtRaw } : {}),
       diff_lines_threshold: diffLinesParsed,
       diff_files_threshold: diffFilesParsed,
       ...(sensitiveGlobs.length > 0

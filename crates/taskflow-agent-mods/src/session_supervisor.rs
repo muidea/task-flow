@@ -4222,10 +4222,7 @@ async fn refresh_live_data_anchor_for_checkpoint(
     }
 
     let repos = pds.effective_repos();
-    let mut anchors = Vec::with_capacity(repos.len());
-    let mut states = Vec::with_capacity(repos.len());
-    let mut primary_anchor: Option<ProcessDataAnchor> = None;
-    let mut total_dirty = 0u32;
+    let mut prepared = Vec::with_capacity(repos.len());
     for (idx, repo) in repos.iter().enumerate() {
         let Ok((clean_mount, sub_dir)) = GitWorkspaceService::resolve_safe_subrepo_dir(
             &data_dir,
@@ -4237,10 +4234,27 @@ async fn refresh_live_data_anchor_for_checkpoint(
         if !sub_dir.is_dir() {
             continue;
         }
-        let fb = repo.effective_branch();
-        let (br, sha, dirty, _) = git_lease
-            .inspect_data_repo_status(&sub_dir, fb.as_deref())
-            .await;
+        prepared.push((repo.clone(), clean_mount, sub_dir));
+    }
+    let inspected: Vec<_> = {
+        use futures_util::stream::{self, StreamExt};
+        stream::iter(prepared)
+            .map(|(repo, clean_mount, sub_dir)| async move {
+                let fb = repo.effective_branch();
+                let (br, sha, dirty, _) = git_lease
+                    .inspect_data_repo_status(&sub_dir, fb.as_deref())
+                    .await;
+                (repo, clean_mount, br, sha, dirty)
+            })
+            .buffered(6)
+            .collect()
+            .await
+    };
+    let mut anchors = Vec::with_capacity(inspected.len());
+    let mut states = Vec::with_capacity(inspected.len());
+    let mut primary_anchor: Option<ProcessDataAnchor> = None;
+    let mut total_dirty = 0u32;
+    for (repo, clean_mount, br, sha, dirty) in inspected {
         total_dirty = total_dirty.saturating_add(dirty);
         let clean_url = sanitize_git_url_for_display(&repo.git_repo_url);
         if repo.role == DataRepoRole::Primary || primary_anchor.is_none() {
@@ -21292,20 +21306,23 @@ async fn launch_acp_turn(
             // or the idle reaper) never races with a stale `closed: false` overwrite.
             // Persistent MultiTurn sessions that hit process exit/timeout keep `closed: false` so
             // the next turn can cleanly respawn and resume via `acp_session_id`.
-            // Keep a succeeded `review-*` SingleTurn session's persisted metadata open (`closed=false`)
-            // while still terminating its subprocess and releasing runtime slot so REVERIFYING can
-            // resume context within the same review cycle.
-            let keep_review_session_resumable = is_review_session
+            // Keep succeeded `review-*` AND managed `sub-*` SingleTurn sessions' persisted metadata open
+            // (`closed=false`) while still terminating the child process and releasing the runtime slot,
+            // so REVERIFYING / auto-remediation (`评审自动收口`) / CONTINUE turns resume warm context
+            // instead of cold-starting from scratch. Both are purged/closed explicitly when destroyed.
+            let post_guard_now_str = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let keep_single_turn_resumable = (is_review_session
+                || taskflow_proto::is_managed_subsession_key(&session_key))
                 && close_single_turn_session
                 && acp_turn_succeeded
                 && item_err.is_none();
-            let persisted_closed = close_single_turn_session && !keep_review_session_resumable;
+            let persisted_closed = close_single_turn_session && !keep_single_turn_resumable;
             let meta = PersistedSessionMeta {
                 session_key: session_key.clone(),
                 acp_session_id: acp_session_id.clone(),
                 agent_profile: agent_profile.clone(),
                 turn_count,
-                updated_at: now_str.clone(),
+                updated_at: post_guard_now_str.clone(),
                 current_model: current_runtime_meta.model_id.clone(),
                 current_model_name: current_runtime_meta.model_name.clone(),
                 current_thought_level: current_runtime_meta.thought_level.clone(),
@@ -21388,7 +21405,7 @@ async fn launch_acp_turn(
                     &session_key,
                     turn_index,
                     done_payload,
-                    &now_str,
+                    &post_guard_now_str,
                 )
                 .await;
             }
@@ -21406,7 +21423,7 @@ async fn launch_acp_turn(
                         "reason": "single_turn_completed",
                         "turn_count": turn_count,
                     }),
-                    timestamp: now_str.clone(),
+                    timestamp: post_guard_now_str.clone(),
                 };
                 let seq = ring.lock().unwrap().push_session_update(closed_rec.clone());
                 closed_rec.seq = seq;

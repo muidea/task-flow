@@ -2378,6 +2378,86 @@ fn format_review_report_parse_failure_reason(
     }
 }
 
+/// Repairs common invalid escape sequences and raw control characters inside JSON string literals
+/// emitted by LLM reviewers (e.g. `\'`, unescaped regex backslashes like `\d`, or raw newlines),
+/// leaving valid RFC 8259 escapes and structural JSON tokens untouched.
+fn repair_invalid_json_string_escapes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut chars = raw.chars().peekable();
+    let mut in_string = false;
+    while let Some(ch) = chars.next() {
+        if !in_string {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = false;
+                out.push('"');
+            }
+            '\\' => match chars.peek().copied() {
+                Some('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't') => {
+                    out.push('\\');
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
+                    }
+                }
+                Some('u') => {
+                    let mut clone_it = chars.clone();
+                    let _ = clone_it.next(); // 'u'
+                    let valid_hex =
+                        (0..4).all(|_| clone_it.next().is_some_and(|h| h.is_ascii_hexdigit()));
+                    if valid_hex {
+                        out.push('\\');
+                        out.push(chars.next().unwrap()); // 'u'
+                        for _ in 0..4 {
+                            out.push(chars.next().unwrap());
+                        }
+                    } else {
+                        out.push_str("\\\\");
+                        out.push(chars.next().unwrap()); // 'u'
+                    }
+                }
+                Some('\'') => {
+                    let _ = chars.next();
+                    out.push('\'');
+                }
+                Some(other) => {
+                    let _ = chars.next();
+                    out.push_str("\\\\");
+                    out.push(other);
+                }
+                None => out.push_str("\\\\"),
+            },
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn build_review_format_repair_prompt(cycle: &WorkspaceReviewCycle, parse_err: &str) -> String {
+    let compact_err = truncate_utf8_bytes_with_suffix(parse_err.trim(), 320, "…");
+    format!(
+        "# [TaskFlow 评审结论格式修复 {}]\n\n\
+         上一轮你已在该只读会话中完成代码核查，但输出的 ```` ```taskflow-review ```` JSON 未通过 RFC 8259 校验：\n\
+         - 解析错误：`{compact_err}`\n\n\
+         严格要求：\n\
+         1. **直接复用当前会话已掌握的评审结论**，严禁重新扫描仓库、重新执行 diff 或重做全量评审；\n\
+         2. 仅输出一个合法的 ```` ```taskflow-review ```` JSON 代码块（字符串内单引号不要加反斜杠 `\\'`，反斜杠本身请写为 `\\\\`，换行请写为 `\\n`）；\n\
+         3. 保持只读约束，严禁修改任何文件。",
+        cycle.cycle_id
+    )
+}
+
 pub fn parse_taskflow_review_report(
     outcome: Option<&Value>,
     extra_secrets: &[String],
@@ -2410,8 +2490,14 @@ pub fn parse_taskflow_review_report(
         ));
     }
 
-    let raw: RawReviewBlock = serde_json::from_str(&candidate_json)
-        .map_err(|e| format!("invalid taskflow-review JSON: {e}"))?;
+    let raw: RawReviewBlock = match serde_json::from_str(&candidate_json) {
+        Ok(parsed) => parsed,
+        Err(first_err) => {
+            let repaired = repair_invalid_json_string_escapes(&candidate_json);
+            serde_json::from_str(&repaired)
+                .map_err(|_| format!("invalid taskflow-review JSON: {first_err}"))?
+        }
+    };
     let mut verdict = ReviewVerdict::parse(&raw.verdict)
         .ok_or_else(|| format!("unknown review verdict '{}'", raw.verdict))?;
 
@@ -3064,6 +3150,8 @@ fn resolve_review_profile_model_and_thought(
     ws: &Workspace,
     src_cfg: Option<&AcpDriverConfig>,
     fallback_profile: String,
+    trigger_tier: ReviewTriggerTier,
+    is_reverify: bool,
 ) -> (String, Option<String>, Option<String>) {
     let ws_default_profile = ws
         .default_acp_profile
@@ -3090,40 +3178,63 @@ fn resolve_review_profile_model_and_thought(
         .as_deref()
         .map(|wp| wp.eq_ignore_ascii_case(&agent_profile))
         .unwrap_or_else(|| inherit_from_src || src_profile.is_none());
-    let model = policy
-        .review_model
-        .clone()
-        .or_else(|| {
-            if inherit_from_src {
-                src_cfg.and_then(|c| c.model.clone())
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            if inherit_from_ws {
-                ws.default_acp_model.clone()
-            } else {
-                None
-            }
-        });
-    let thought_level = policy
-        .review_thought_level
-        .clone()
-        .or_else(|| {
-            if policy.review_model.is_none() && inherit_from_src {
-                src_cfg.and_then(|c| c.thought_level.clone())
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            if policy.review_model.is_none() && inherit_from_ws {
-                ws.default_acp_thought_level.clone()
-            } else {
-                None
-            }
-        });
+
+    let (model, thought_level) = if is_reverify && policy.review_reverify_model.is_some() {
+        (
+            policy.review_reverify_model.clone(),
+            policy.review_reverify_thought_level.clone(),
+        )
+    } else if !is_reverify
+        && trigger_tier == ReviewTriggerTier::Tier1
+        && policy.review_tier1_model.is_some()
+    {
+        (
+            policy.review_tier1_model.clone(),
+            policy.review_tier1_thought_level.clone(),
+        )
+    } else {
+        let model = policy
+            .review_model
+            .clone()
+            .or_else(|| {
+                if inherit_from_src {
+                    src_cfg.and_then(|c| c.model.clone())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if inherit_from_ws {
+                    ws.default_acp_model.clone()
+                } else {
+                    None
+                }
+            });
+        let stage_thought = if is_reverify {
+            policy.review_reverify_thought_level.clone()
+        } else if trigger_tier == ReviewTriggerTier::Tier1 {
+            policy.review_tier1_thought_level.clone()
+        } else {
+            None
+        };
+        let thought_level = stage_thought
+            .or_else(|| policy.review_thought_level.clone())
+            .or_else(|| {
+                if policy.review_model.is_none() && inherit_from_src {
+                    src_cfg.and_then(|c| c.thought_level.clone())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if policy.review_model.is_none() && inherit_from_ws {
+                    ws.default_acp_thought_level.clone()
+                } else {
+                    None
+                }
+            });
+        (model, thought_level)
+    };
     (agent_profile, model, thought_level)
 }
 
@@ -3141,6 +3252,7 @@ async fn prepare_review_item_for_dispatch(
     dirty_fp: Option<String>,
     target_commits: BTreeMap<String, String>,
     pending_note: Option<ReviewSupplementalNote>,
+    is_format_repair: bool,
 ) -> TaskFlowResult<(String, Box<Workspace>)> {
     let _dispatch_guard =
         acquire_repo_dispatch_lock(repo_handle, dispatch_locks, workspace_id).await;
@@ -3256,8 +3368,15 @@ async fn prepare_review_item_for_dispatch(
         )
         .await
     };
-    let (agent_profile, model, thought_level) =
-        resolve_review_profile_model_and_thought(&policy, &ws, src_cfg.as_ref(), fallback_profile);
+    let is_reverify_stage = target_cycle_status == WorkspaceReviewCycleStatus::Reverifying;
+    let (agent_profile, model, thought_level) = resolve_review_profile_model_and_thought(
+        &policy,
+        &ws,
+        src_cfg.as_ref(),
+        fallback_profile,
+        cycle.trigger_tier,
+        is_reverify_stage,
+    );
 
     let mut final_prompt = build_prompt(&cycle);
     let missing_notes: Vec<ReviewSupplementalNote> = cycle
@@ -3287,6 +3406,7 @@ async fn prepare_review_item_for_dispatch(
         turn_id: None,
         guard_auto_fix: None,
         review_auto_fix: None,
+        review_format_repair: is_format_repair,
     };
     let task = ensure_cycle_review_work_task(&lease, workspace_id, cycle_id).await?;
     let item = lease
@@ -3297,7 +3417,11 @@ async fn prepare_review_item_for_dispatch(
                 item_id: None,
                 step_index: None,
                 depends_on: Vec::new(),
-                name: format!("独立只读评审 r{}", round.max(1)),
+                name: if is_format_repair {
+                    format!("评审结论格式修复 r{}", round.max(1))
+                } else {
+                    format!("独立只读评审 r{}", round.max(1))
+                },
                 exec_type: "ACP_REVIEW".to_string(),
                 driver_mode: ExecutionDriverMode::AcpAgent,
                 driver_config: serde_json::to_value(&drv_cfg).ok(),
@@ -3376,6 +3500,7 @@ async fn create_and_dispatch_review_item(
     build_prompt: impl FnOnce(&WorkspaceReviewCycle) -> String,
     snapshots: &[WritableRepoSnapshot],
     pending_note: Option<ReviewSupplementalNote>,
+    is_format_repair: bool,
 ) -> TaskFlowResult<bool> {
     let review_session_key = format!("review-{}", short_cycle_prefix(cycle_id));
     let dirty_fp = combine_dirty_fingerprint(snapshots);
@@ -3394,6 +3519,7 @@ async fn create_and_dispatch_review_item(
         dirty_fp,
         target_commits,
         pending_note,
+        is_format_repair,
     ))
     .await?;
 
@@ -5216,6 +5342,60 @@ async fn handle_review_finished_lifecycle(
     let report = match parse_taskflow_review_report(outcome, &secrets) {
         Ok(r) => r,
         Err(parse_err) => {
+            let already_format_repair = if let Some(tid) = ctx
+                .trigger_item_id
+                .or(cycle.current_review_item_id.as_deref())
+                && let Ok(lease) = repo_handle.acquire()
+            {
+                lease
+                    .get_task_item(tid)
+                    .await
+                    .ok()
+                    .and_then(|it| it.acp_driver_config())
+                    .is_some_and(|c| c.review_format_repair)
+            } else {
+                false
+            };
+            if !already_format_repair
+                && review_sk_opt.is_some()
+                && matches!(
+                    cycle.status,
+                    WorkspaceReviewCycleStatus::Reviewing | WorkspaceReviewCycleStatus::Reverifying
+                )
+            {
+                let repair_round = cycle.remediate_round.saturating_add(1);
+                let repair_prompt = build_review_format_repair_prompt(&cycle, &parse_err);
+                match Box::pin(create_and_dispatch_review_item(
+                    repo_handle,
+                    git_handle,
+                    dispatch_locks,
+                    transport,
+                    control_advertise_url,
+                    ctx.workspace_id,
+                    &cycle.cycle_id,
+                    &[cycle.status],
+                    cycle.status,
+                    repair_round,
+                    |_| repair_prompt,
+                    snaps,
+                    None,
+                    true,
+                ))
+                .await
+                {
+                    Ok(_) => {
+                        return ReviewFinishedStep::Done(ReviewCommitDisposition::BarrierHolding);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            workspace_id = %ctx.workspace_id,
+                            cycle_id = %cycle.cycle_id,
+                            error = %err,
+                            "review format-repair dispatch failed; escalating to AWAITING_HUMAN"
+                        );
+                    }
+                }
+            }
             let reason = format_review_report_parse_failure_reason(&parse_err, outcome, &secrets);
             let transitioned = {
                 let _dispatch_guard =
@@ -5773,6 +5953,7 @@ async fn handle_remediate_finished_lifecycle(
         },
         &snapshots,
         None,
+        false,
     ))
     .await
     {
@@ -6366,6 +6547,7 @@ async fn handle_evaluate_new_review_trigger(
         },
         &snapshots,
         None,
+        false,
     ))
     .await
     {
@@ -7091,6 +7273,7 @@ pub async fn manual_retry_review_cycle(
         },
         &snapshots,
         pending_note_opt,
+        false,
     ))
     .await?;
 
@@ -10940,6 +11123,8 @@ mod tests {
                 &ws,
                 Some(&src_cfg),
                 "fallback".into(),
+                ReviewTriggerTier::Tier2,
+                false,
             ),
             ("workorch".into(), None, None)
         );
@@ -10955,6 +11140,8 @@ mod tests {
                 &ws,
                 Some(&src_cfg),
                 "fallback".into(),
+                ReviewTriggerTier::Tier2,
+                false,
             ),
             (
                 "agy".into(),
@@ -10975,9 +11162,133 @@ mod tests {
                 &ws,
                 Some(&src_cfg),
                 "fallback".into(),
+                ReviewTriggerTier::Tier2,
+                false,
             ),
             ("workorch".into(), Some("deepseek-r1".into()), None)
         );
+    }
+
+    #[test]
+    fn tiered_review_model_routes_tier1_tier2_and_reverify() {
+        let mut ws = test_ws();
+        ws.default_acp_profile = Some("agy".into());
+        ws.default_acp_model = Some("gemini-pro-orchestrator-neon".into());
+        let policy = GovernanceReviewPolicy {
+            review_agent_profile: Some("agy".into()),
+            review_model: Some("gemini-pro-orchestrator-neon".into()),
+            review_thought_level: Some("high".into()),
+            review_tier1_model: Some("gemini-4-carbon".into()),
+            review_tier1_thought_level: Some("medium".into()),
+            review_reverify_model: Some("claude-sonnet-5-5".into()),
+            review_reverify_thought_level: Some("low".into()),
+            ..GovernanceReviewPolicy::default()
+        };
+        // Tier 2 initial review -> main review_model.
+        assert_eq!(
+            resolve_review_profile_model_and_thought(
+                &policy,
+                &ws,
+                None,
+                "agy".into(),
+                ReviewTriggerTier::Tier2,
+                false,
+            ),
+            (
+                "agy".into(),
+                Some("gemini-pro-orchestrator-neon".into()),
+                Some("high".into())
+            )
+        );
+        // Tier 1 initial review -> review_tier1_model.
+        assert_eq!(
+            resolve_review_profile_model_and_thought(
+                &policy,
+                &ws,
+                None,
+                "agy".into(),
+                ReviewTriggerTier::Tier1,
+                false,
+            ),
+            (
+                "agy".into(),
+                Some("gemini-4-carbon".into()),
+                Some("medium".into())
+            )
+        );
+        // Reverify (even on Tier 1) -> review_reverify_model wins.
+        assert_eq!(
+            resolve_review_profile_model_and_thought(
+                &policy,
+                &ws,
+                None,
+                "agy".into(),
+                ReviewTriggerTier::Tier1,
+                true,
+            ),
+            (
+                "agy".into(),
+                Some("claude-sonnet-5-5".into()),
+                Some("low".into())
+            )
+        );
+        // Fallback when stage model is empty -> uses main review_model (and stage thought override if set).
+        let thought_only = GovernanceReviewPolicy {
+            review_agent_profile: Some("agy".into()),
+            review_model: Some("gemini-4-neon".into()),
+            review_thought_level: Some("high".into()),
+            review_reverify_thought_level: Some("low".into()),
+            ..GovernanceReviewPolicy::default()
+        };
+        assert_eq!(
+            resolve_review_profile_model_and_thought(
+                &thought_only,
+                &ws,
+                None,
+                "agy".into(),
+                ReviewTriggerTier::Tier2,
+                true,
+            ),
+            (
+                "agy".into(),
+                Some("gemini-4-neon".into()),
+                Some("low".into())
+            )
+        );
+    }
+
+    #[test]
+    fn parse_review_report_repairs_invalid_escapes_and_raw_newlines() {
+        let outcome = serde_json::json!({
+            "review_report_raw": r#"{
+  "verdict": "NEEDS_FIX",
+  "severity_counts": { "p0": 0, "p1": 1, "p2": 0 },
+  "summary": "contains single quote \' escape and regex \d+",
+  "findings": [
+    {
+      "id": "F-01",
+      "severity": "P1",
+      "category": "CORRECTNESS",
+      "file": "a/b.go",
+      "line_start": 10,
+      "line_end": 12,
+      "title": "isSafeLinearGradient rejects ;{}\'\"<>",
+      "evidence": "line1
+line2 with \s escape",
+      "fix_hint": "fix escape",
+      "needs_human_decision": false
+    }
+  ]
+}"#
+        });
+        let parsed = parse_taskflow_review_report(Some(&outcome), &[])
+            .expect("repair_invalid_json_string_escapes must recover RCY-EA9A style escapes");
+        assert_eq!(parsed.verdict, ReviewVerdict::NeedsFix);
+        assert_eq!(parsed.p1_count, 1);
+        assert!(parsed.summary.contains("single quote ' escape"));
+        assert!(parsed.summary.contains(r"\d+"));
+        assert!(parsed.findings[0].title.contains("'\"<>"));
+        assert!(parsed.findings[0].evidence.contains("line1\nline2"));
     }
 
     #[tokio::test]

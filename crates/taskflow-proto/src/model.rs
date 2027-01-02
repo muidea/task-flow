@@ -1241,6 +1241,8 @@ pub struct AcpDriverConfig {
     pub guard_auto_fix: Option<GuardAutoFixMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_auto_fix: Option<ReviewAutoFixMeta>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_format_repair: bool,
 }
 
 pub fn default_acp_profile_id() -> String {
@@ -1264,6 +1266,7 @@ impl Default for AcpDriverConfig {
             turn_id: None,
             guard_auto_fix: None,
             review_auto_fix: None,
+            review_format_repair: false,
         }
     }
 }

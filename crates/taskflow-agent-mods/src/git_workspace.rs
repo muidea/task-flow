@@ -4988,7 +4988,7 @@ impl GitWorkspaceService {
         .filter(|s| !s.is_empty())
     }
 
-    async fn ensure_git_origin(&self, dir: &Path, url: &str) -> TaskFlowResult<()> {
+    async fn ensure_git_origin(&self, dir: &Path, url: &str) -> TaskFlowResult<bool> {
         if let Some(existing) = self
             .read_raw_remote_url(dir, "origin", Duration::from_secs(180))
             .await
@@ -4996,12 +4996,31 @@ impl GitWorkspaceService {
             if existing.trim() != url.trim() {
                 self.run_git(dir, &[], &["remote", "set-url", "origin", "--", url])
                     .await?;
+                return Ok(true);
             }
-        } else {
-            self.run_git(dir, &[], &["remote", "add", "origin", "--", url])
-                .await?;
+            return Ok(false);
         }
-        Ok(())
+        self.run_git(dir, &[], &["remote", "add", "origin", "--", url])
+            .await?;
+        Ok(true)
+    }
+
+    async fn head_matches_remote_tracking_ref(
+        &self,
+        dir: &Path,
+        target_branch: &str,
+        head_sha: &str,
+    ) -> bool {
+        let expected = head_sha.trim();
+        if expected.is_empty() {
+            return false;
+        }
+        let remote_ref = format!("refs/remotes/origin/{target_branch}");
+        self.run_git(dir, &[], &["rev-parse", "--verify", "--quiet", &remote_ref])
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .is_some_and(|sha| !sha.is_empty() && sha == expected)
     }
 
     async fn is_remote_repo_empty(
@@ -6597,10 +6616,11 @@ impl GitWorkspaceService {
         cfg: &ProcessDataStoreConfig,
         commit_msg: &str,
         is_quiesce: bool,
+        skip_noop_push: bool,
     ) -> TaskFlowResult<(DataRepoPushOutput, bool)> {
         validate_process_data_store_config(cfg)?;
         self.configure_git_repo_identity(data_dir).await?;
-        self.ensure_git_origin(data_dir, &cfg.git_repo_url).await?;
+        let origin_changed = self.ensure_git_origin(data_dir, &cfg.git_repo_url).await?;
         let target_branch = Self::effective_data_branch(cfg, None);
         let (_, initial_head, dirty_count, _) = self
             .inspect_data_repo_status_opts(data_dir, Some(&target_branch), false)
@@ -6660,11 +6680,20 @@ impl GitWorkspaceService {
                 }
                 let head_sha = self.read_head_sha(data_dir).await;
                 let mut pushed = false;
-                if head_sha.is_some() {
-                    let refspec = format!("HEAD:refs/heads/{target_branch}");
-                    self.run_git(data_dir, &auth, &["push", "origin", &refspec])
-                        .await?;
-                    pushed = true;
+                if let Some(ref sha) = head_sha {
+                    let is_noop_push = skip_noop_push
+                        && !origin_changed
+                        && !auto_committed
+                        && dirty_count == 0
+                        && self
+                            .head_matches_remote_tracking_ref(data_dir, &target_branch, sha)
+                            .await;
+                    if !is_noop_push {
+                        let refspec = format!("HEAD:refs/heads/{target_branch}");
+                        self.run_git(data_dir, &auth, &["push", "origin", &refspec])
+                            .await?;
+                        pushed = true;
+                    }
                 }
                 let (_, final_sha, final_dirty, _) = self
                     .inspect_data_repo_status_opts(data_dir, Some(&target_branch), false)
@@ -6687,11 +6716,18 @@ impl GitWorkspaceService {
                     )));
                 }
                 let mut pushed = false;
-                if initial_head.is_some() {
-                    let refspec = format!("HEAD:refs/heads/{target_branch}");
-                    self.run_git(data_dir, &auth, &["push", "origin", &refspec])
-                        .await?;
-                    pushed = true;
+                if let Some(ref sha) = initial_head {
+                    let is_noop_push = skip_noop_push
+                        && !origin_changed
+                        && self
+                            .head_matches_remote_tracking_ref(data_dir, &target_branch, sha)
+                            .await;
+                    if !is_noop_push {
+                        let refspec = format!("HEAD:refs/heads/{target_branch}");
+                        self.run_git(data_dir, &auth, &["push", "origin", &refspec])
+                            .await?;
+                        pushed = true;
+                    }
                 }
                 Ok((
                     DataRepoPushOutput {
@@ -6784,7 +6820,7 @@ impl GitWorkspaceService {
         let msg = format!("taskflow(quiesce): ws={workspace_id} reason={reason}");
         if !cfg.is_multi_repo() {
             let (out, _) = self
-                .commit_and_push_data_dir(&data_dir, cfg, &msg, true)
+                .commit_and_push_data_dir(&data_dir, cfg, &msg, true, false)
                 .await?;
             return Ok(out);
         }
@@ -6835,7 +6871,7 @@ impl GitWorkspaceService {
                 continue;
             }
             let (out, _) = match self
-                .commit_and_push_data_dir(&sub_dir, &single_cfg, &msg, true)
+                .commit_and_push_data_dir(&sub_dir, &single_cfg, &msg, true, false)
                 .await
             {
                 Ok(res) => res,
@@ -6922,7 +6958,7 @@ impl GitWorkspaceService {
             }
 
             return match self
-                .commit_and_push_data_dir(&data_dir, cfg, commit_msg, false)
+                .commit_and_push_data_dir(&data_dir, cfg, commit_msg, false, true)
                 .await
             {
                 Ok((out, pushed)) => {
@@ -6963,15 +6999,9 @@ impl GitWorkspaceService {
             };
         }
 
-        let mut anchors = Vec::new();
-        let mut states = Vec::new();
-        let mut warnings = Vec::new();
-        let mut any_auto_committed = false;
-        let mut any_pushed = false;
-        let mut total_dirty = 0u32;
-        let mut primary_anchor: Option<ProcessDataAnchor> = None;
-
-        for (idx, repo) in cfg.effective_repos().iter().enumerate() {
+        let eff_repos = cfg.effective_repos();
+        let mut prepared = Vec::with_capacity(eff_repos.len());
+        for (idx, repo) in eff_repos.iter().enumerate() {
             let (clean_mount, sub_dir) = Self::resolve_safe_subrepo_dir(
                 &data_dir,
                 &repo.effective_mount_path(),
@@ -6982,46 +7012,95 @@ impl GitWorkspaceService {
                 &cfg.storage_tags,
                 cfg.clone_depth,
             );
-            let target_branch = Self::effective_data_branch(&single_cfg, None);
-            let clean_url = sanitize_git_url_for_display(&repo.git_repo_url);
-            let (br, sha, dirty, repo_warn) = if !sub_dir.is_dir() {
-                (
-                    target_branch,
-                    None,
-                    0,
-                    Some(format!("{}: sub-repo directory missing", repo.repo_id)),
-                )
-            } else if matches!(
-                repo.sync_policy,
-                DataRepoSyncPolicy::ManualPushOnly | DataRepoSyncPolicy::ReadOnlyPull
-            ) {
-                let (b, s, d, _) = self
-                    .inspect_data_repo_status_opts(&sub_dir, Some(&target_branch), false)
-                    .await;
-                (b, s, d, None)
-            } else {
-                match self
-                    .commit_and_push_data_dir(&sub_dir, &single_cfg, commit_msg, false)
-                    .await
-                {
-                    Ok((out, pushed)) => {
-                        any_auto_committed |= out.auto_committed;
-                        any_pushed |= pushed;
+            prepared.push((repo.clone(), clean_mount, sub_dir, single_cfg));
+        }
+
+        let per_repo_results: Vec<_> = {
+            use futures_util::stream::{self, StreamExt};
+            stream::iter(prepared)
+                .map(|(repo, clean_mount, sub_dir, single_cfg)| async move {
+                    let target_branch = Self::effective_data_branch(&single_cfg, None);
+                    let clean_url = sanitize_git_url_for_display(&repo.git_repo_url);
+                    let mut repo_auto_committed = false;
+                    let mut repo_pushed = false;
+                    let (br, sha, dirty, repo_warn) = if !sub_dir.is_dir() {
                         (
-                            out.data_repo_branch,
-                            out.head_commit_sha,
-                            out.dirty_count,
+                            target_branch,
                             None,
+                            0,
+                            Some(format!("{}: sub-repo directory missing", repo.repo_id)),
                         )
-                    }
-                    Err(err) => {
+                    } else if matches!(
+                        repo.sync_policy,
+                        DataRepoSyncPolicy::ManualPushOnly | DataRepoSyncPolicy::ReadOnlyPull
+                    ) {
                         let (b, s, d, _) = self
                             .inspect_data_repo_status_opts(&sub_dir, Some(&target_branch), false)
                             .await;
-                        (b, s, d, Some(format!("{}: {err}", repo.repo_id)))
-                    }
-                }
-            };
+                        (b, s, d, None)
+                    } else {
+                        match self
+                            .commit_and_push_data_dir(
+                                &sub_dir,
+                                &single_cfg,
+                                commit_msg,
+                                false,
+                                true,
+                            )
+                            .await
+                        {
+                            Ok((out, pushed)) => {
+                                repo_auto_committed = out.auto_committed;
+                                repo_pushed = pushed;
+                                (
+                                    out.data_repo_branch,
+                                    out.head_commit_sha,
+                                    out.dirty_count,
+                                    None,
+                                )
+                            }
+                            Err(err) => {
+                                let (b, s, d, _) = self
+                                    .inspect_data_repo_status_opts(
+                                        &sub_dir,
+                                        Some(&target_branch),
+                                        false,
+                                    )
+                                    .await;
+                                (b, s, d, Some(format!("{}: {err}", repo.repo_id)))
+                            }
+                        }
+                    };
+                    (
+                        repo,
+                        clean_mount,
+                        clean_url,
+                        br,
+                        sha,
+                        dirty,
+                        repo_warn,
+                        repo_auto_committed,
+                        repo_pushed,
+                    )
+                })
+                .buffered(6)
+                .collect()
+                .await
+        };
+
+        let mut anchors = Vec::with_capacity(per_repo_results.len());
+        let mut states = Vec::with_capacity(per_repo_results.len());
+        let mut warnings = Vec::new();
+        let mut any_auto_committed = false;
+        let mut any_pushed = false;
+        let mut total_dirty = 0u32;
+        let mut primary_anchor: Option<ProcessDataAnchor> = None;
+
+        for (repo, clean_mount, clean_url, br, sha, dirty, repo_warn, repo_auto, repo_push) in
+            per_repo_results
+        {
+            any_auto_committed |= repo_auto;
+            any_pushed |= repo_push;
             if let Some(ref w) = repo_warn {
                 warnings.push(w.clone());
             }
@@ -7198,6 +7277,7 @@ impl GitWorkspaceService {
                     &req.process_data_store,
                     &msg,
                     req.enforce_sync_policy,
+                    false,
                 )
                 .await?;
             if req.enforce_sync_policy
@@ -7314,7 +7394,13 @@ impl GitWorkspaceService {
                 continue;
             }
             match self
-                .commit_and_push_data_dir(&sub_dir, &single_cfg, &msg, req.enforce_sync_policy)
+                .commit_and_push_data_dir(
+                    &sub_dir,
+                    &single_cfg,
+                    &msg,
+                    req.enforce_sync_policy,
+                    false,
+                )
                 .await
             {
                 Ok((out, pushed_changes)) => {
@@ -27956,5 +28042,144 @@ mod tests {
             ),
             orphan_sha
         );
+    }
+
+    #[tokio::test]
+    async fn archive_data_repo_multi_repo_skips_noop_push_and_preserves_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("workspaces");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        let data_ws_dir =
+            GitWorkspaceService::data_dir_in_root(&ws_root.join(".workdata"), "WS-NOOP", None)
+                .unwrap();
+        std::fs::create_dir_all(&data_ws_dir).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let make_bare_and_clone = |name: &str| {
+            let bare = tmp.path().join(format!("{name}.git"));
+            std::fs::create_dir_all(&bare).unwrap();
+            run_git(&bare, &["init", "--bare", "-b", "main"]);
+            let hook_log = tmp.path().join(format!("{name}.pushes"));
+            let hooks_dir = bare.join("hooks");
+            std::fs::create_dir_all(&hooks_dir).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let hook = hooks_dir.join("pre-receive");
+                std::fs::write(
+                    &hook,
+                    format!("#!/bin/sh\necho push >> '{}'\n", hook_log.display()),
+                )
+                .unwrap();
+                let mut perms = std::fs::metadata(&hook).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&hook, perms).unwrap();
+            }
+            let work = data_ws_dir.join(name);
+            run_git(&data_ws_dir, &["clone", bare.to_str().unwrap(), name]);
+            run_git(&work, &["checkout", "-B", "main"]);
+            run_git(&work, &["config", "user.email", "t@example.com"]);
+            run_git(&work, &["config", "user.name", "t"]);
+            std::fs::write(work.join("README.md"), format!("init-{name}\n")).unwrap();
+            run_git(&work, &["add", "-A"]);
+            run_git(&work, &["commit", "-m", "init"]);
+            run_git(&work, &["push", "-u", "origin", "main"]);
+            let _ = std::fs::remove_file(&hook_log);
+            (bare, work, hook_log)
+        };
+
+        let (bare_a, _work_a, log_a) = make_bare_and_clone("repo-a");
+        let (bare_b, work_b, log_b) = make_bare_and_clone("repo-b");
+        let (bare_c, _work_c, log_c) = make_bare_and_clone("repo-c");
+
+        // Only mutate repo-b; repo-a and repo-c stay clean at origin/main.
+        std::fs::write(work_b.join("change.txt"), "updated\n").unwrap();
+
+        let cfg = ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                DataRepoConfig {
+                    repo_id: "repo-a".into(),
+                    mount_path: "repo-a".into(),
+                    git_repo_url: bare_a.to_string_lossy().to_string(),
+                    work_branch: Some("main".into()),
+                    role: DataRepoRole::Primary,
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "repo-b".into(),
+                    mount_path: "repo-b".into(),
+                    git_repo_url: bare_b.to_string_lossy().to_string(),
+                    work_branch: Some("main".into()),
+                    role: DataRepoRole::Component,
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    ..Default::default()
+                },
+                DataRepoConfig {
+                    repo_id: "repo-c".into(),
+                    mount_path: "repo-c".into(),
+                    git_repo_url: bare_c.to_string_lossy().to_string(),
+                    work_branch: Some("main".into()),
+                    role: DataRepoRole::Component,
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let res = svc
+            .archive_data_repo_on_task_complete("WS-NOOP", None, &cfg, "archive test")
+            .await
+            .unwrap();
+        assert!(res.auto_committed);
+        assert!(res.pushed);
+        assert_eq!(res.dirty_count, 0);
+        assert!(
+            res.warning.is_none(),
+            "unexpected warning: {:?}",
+            res.warning
+        );
+        let ids: Vec<&str> = res
+            .repo_anchors
+            .iter()
+            .map(|a| a.repo_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["repo-a", "repo-b", "repo-c"]);
+        let state_ids: Vec<&str> = res.repo_states.iter().map(|s| s.repo_id.as_str()).collect();
+        assert_eq!(state_ids, vec!["repo-a", "repo-b", "repo-c"]);
+
+        #[cfg(unix)]
+        {
+            assert!(
+                !log_a.exists(),
+                "clean repo-a at origin/main must skip noop push"
+            );
+            assert!(
+                !log_c.exists(),
+                "clean repo-c at origin/main must skip noop push"
+            );
+            let b_pushes = std::fs::read_to_string(&log_b).unwrap_or_default();
+            assert_eq!(b_pushes.lines().count(), 1, "dirty repo-b must push once");
+        }
     }
 }

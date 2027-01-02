@@ -409,6 +409,14 @@ pub struct WorkspaceAutoReviewOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_thought_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_tier1_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_tier1_thought_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_reverify_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_reverify_thought_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_review_fix_rounds: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_total_auto_rounds: Option<u8>,
@@ -449,6 +457,30 @@ impl WorkspaceAutoReviewOverride {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            review_tier1_model: self
+                .review_tier1_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            review_tier1_thought_level: self
+                .review_tier1_thought_level
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            review_reverify_model: self
+                .review_reverify_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            review_reverify_thought_level: self
+                .review_reverify_thought_level
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             max_review_fix_rounds: self.max_review_fix_rounds,
             max_total_auto_rounds: self.max_total_auto_rounds,
             diff_lines_threshold: self.diff_lines_threshold,
@@ -465,6 +497,10 @@ impl WorkspaceAutoReviewOverride {
             && norm.review_llm_endpoint_resource_id.is_none()
             && norm.review_model.is_none()
             && norm.review_thought_level.is_none()
+            && norm.review_tier1_model.is_none()
+            && norm.review_tier1_thought_level.is_none()
+            && norm.review_reverify_model.is_none()
+            && norm.review_reverify_thought_level.is_none()
             && norm.max_review_fix_rounds.is_none()
             && norm.max_total_auto_rounds.is_none()
             && norm.diff_lines_threshold.is_none()
@@ -513,6 +549,36 @@ impl WorkspaceAutoReviewOverride {
                     "auto_review_override.review_thought_level exceeds {} chars",
                     GOVERNANCE_MAX_REVIEW_MODEL_CHARS
                 ));
+            }
+        }
+        for (field, val) in [
+            (
+                "auto_review_override.review_tier1_model",
+                self.review_tier1_model.as_deref(),
+            ),
+            (
+                "auto_review_override.review_tier1_thought_level",
+                self.review_tier1_thought_level.as_deref(),
+            ),
+            (
+                "auto_review_override.review_reverify_model",
+                self.review_reverify_model.as_deref(),
+            ),
+            (
+                "auto_review_override.review_reverify_thought_level",
+                self.review_reverify_thought_level.as_deref(),
+            ),
+        ] {
+            if let Some(v) = val {
+                if has_control_or_newline(v) {
+                    return Err(format!("{field} cannot contain control characters"));
+                }
+                if v.trim().chars().count() > GOVERNANCE_MAX_REVIEW_MODEL_CHARS {
+                    return Err(format!(
+                        "{field} exceeds {} chars",
+                        GOVERNANCE_MAX_REVIEW_MODEL_CHARS
+                    ));
+                }
             }
         }
         if let Some(r) = self.max_review_fix_rounds
@@ -587,6 +653,14 @@ pub struct GovernanceReviewPolicy {
     pub review_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_thought_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_tier1_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_tier1_thought_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_reverify_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_reverify_thought_level: Option<String>,
     #[serde(default = "default_diff_lines_threshold")]
     pub diff_lines_threshold: u32,
     #[serde(default = "default_diff_files_threshold")]
@@ -613,6 +687,10 @@ impl Default for GovernanceReviewPolicy {
             review_llm_endpoint_resource_id: None,
             review_model: None,
             review_thought_level: None,
+            review_tier1_model: None,
+            review_tier1_thought_level: None,
+            review_reverify_model: None,
+            review_reverify_thought_level: None,
             diff_lines_threshold: default_diff_lines_threshold(),
             diff_files_threshold: default_diff_files_threshold(),
             sensitive_path_globs: default_sensitive_path_globs(),
@@ -662,6 +740,24 @@ impl GovernanceReviewPolicy {
             out.review_thought_level = norm.review_thought_level;
         } else if let Some(thought) = norm.review_thought_level {
             out.review_thought_level = Some(thought);
+        }
+        if let Some(t1_model) = norm.review_tier1_model {
+            out.review_tier1_model = Some(t1_model);
+            out.review_tier1_thought_level = norm.review_tier1_thought_level;
+        } else if profile_changed {
+            out.review_tier1_model = None;
+            out.review_tier1_thought_level = norm.review_tier1_thought_level;
+        } else if let Some(t1_thought) = norm.review_tier1_thought_level {
+            out.review_tier1_thought_level = Some(t1_thought);
+        }
+        if let Some(rev_model) = norm.review_reverify_model {
+            out.review_reverify_model = Some(rev_model);
+            out.review_reverify_thought_level = norm.review_reverify_thought_level;
+        } else if profile_changed {
+            out.review_reverify_model = None;
+            out.review_reverify_thought_level = norm.review_reverify_thought_level;
+        } else if let Some(rev_thought) = norm.review_reverify_thought_level {
+            out.review_reverify_thought_level = Some(rev_thought);
         }
         if let Some(r) = norm.max_review_fix_rounds {
             out.max_review_fix_rounds = r.min(GOVERNANCE_MAX_REVIEW_FIX_ROUNDS_LIMIT);
@@ -1834,6 +1930,30 @@ pub fn normalize_governance_profile_spec(spec: &mut GovernanceProfileSpec) {
         .take()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    spec.review_policy.review_tier1_model = spec
+        .review_policy
+        .review_tier1_model
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    spec.review_policy.review_tier1_thought_level = spec
+        .review_policy
+        .review_tier1_thought_level
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    spec.review_policy.review_reverify_model = spec
+        .review_policy
+        .review_reverify_model
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    spec.review_policy.review_reverify_thought_level = spec
+        .review_policy
+        .review_reverify_thought_level
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut glob_seen = HashSet::new();
     spec.review_policy.sensitive_path_globs = spec
         .review_policy
@@ -2596,6 +2716,36 @@ pub fn validate_governance_profile_spec(spec: &GovernanceProfileSpec) -> Result<
             ));
         }
     }
+    for (field, val) in [
+        (
+            "review_policy.review_tier1_model",
+            spec.review_policy.review_tier1_model.as_deref(),
+        ),
+        (
+            "review_policy.review_tier1_thought_level",
+            spec.review_policy.review_tier1_thought_level.as_deref(),
+        ),
+        (
+            "review_policy.review_reverify_model",
+            spec.review_policy.review_reverify_model.as_deref(),
+        ),
+        (
+            "review_policy.review_reverify_thought_level",
+            spec.review_policy.review_reverify_thought_level.as_deref(),
+        ),
+    ] {
+        if let Some(v) = val {
+            if has_control_or_newline(v) {
+                return Err(format!("{field} cannot contain control characters"));
+            }
+            if v.trim().chars().count() > GOVERNANCE_MAX_REVIEW_MODEL_CHARS {
+                return Err(format!(
+                    "{field} exceeds {} chars",
+                    GOVERNANCE_MAX_REVIEW_MODEL_CHARS
+                ));
+            }
+        }
+    }
     if spec.review_policy.diff_lines_threshold < GOVERNANCE_MIN_DIFF_LINES_THRESHOLD {
         return Err(format!(
             "review_policy.diff_lines_threshold {} must be >= {}",
@@ -2804,6 +2954,10 @@ pub fn compile_effective_governance_policy_with_workspace_context(
     let mut merged_review_agent_profile: Option<String> = None;
     let mut merged_review_llm_endpoint_resource_id: Option<String> = None;
     let mut review_model_candidates: Vec<(Option<String>, Option<String>, Option<String>)> =
+        Vec::new();
+    let mut review_tier1_candidates: Vec<(Option<String>, Option<String>, Option<String>)> =
+        Vec::new();
+    let mut review_reverify_candidates: Vec<(Option<String>, Option<String>, Option<String>)> =
         Vec::new();
     let mut merged_diff_lines_threshold: Option<u32> = None;
     let mut merged_diff_files_threshold: Option<u32> = None;
@@ -3093,7 +3247,41 @@ pub fn compile_effective_governance_policy_with_workspace_context(
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         if spec_model.is_some() || spec_thought.is_some() {
-            review_model_candidates.push((spec_profile, spec_model, spec_thought));
+            review_model_candidates.push((spec_profile.clone(), spec_model, spec_thought));
+        }
+        let spec_t1_model = spec
+            .review_policy
+            .review_tier1_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let spec_t1_thought = spec
+            .review_policy
+            .review_tier1_thought_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if spec_t1_model.is_some() || spec_t1_thought.is_some() {
+            review_tier1_candidates.push((spec_profile.clone(), spec_t1_model, spec_t1_thought));
+        }
+        let spec_rev_model = spec
+            .review_policy
+            .review_reverify_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let spec_rev_thought = spec
+            .review_policy
+            .review_reverify_thought_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if spec_rev_model.is_some() || spec_rev_thought.is_some() {
+            review_reverify_candidates.push((spec_profile, spec_rev_model, spec_rev_thought));
         }
         if spec.review_policy.diff_lines_threshold > 0 {
             let clamped = spec
@@ -3153,28 +3341,47 @@ pub fn compile_effective_governance_policy_with_workspace_context(
         blocking_severities.push("P1".to_string());
     }
 
-    let mut merged_review_model: Option<String> = None;
-    let mut merged_review_thought_level: Option<String> = None;
-    let mut fallback_review_thought_level: Option<String> = None;
-    for (spec_profile, spec_model, spec_thought) in review_model_candidates {
-        let profile_compatible = match merged_review_agent_profile.as_deref() {
-            Some(mp) => spec_profile
-                .as_deref()
-                .is_some_and(|sp| sp.eq_ignore_ascii_case(mp)),
-            None => true,
-        };
-        if !profile_compatible {
-            continue;
-        }
-        if merged_review_model.is_none() {
-            if let Some(model) = spec_model {
-                merged_review_model = Some(model);
-                merged_review_thought_level = spec_thought;
-            } else if fallback_review_thought_level.is_none() && spec_thought.is_some() {
-                fallback_review_thought_level = spec_thought;
+    let resolve_paired_model = |candidates: Vec<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )>|
+     -> (Option<String>, Option<String>) {
+        let mut merged_model: Option<String> = None;
+        let mut merged_thought: Option<String> = None;
+        let mut fallback_thought: Option<String> = None;
+        for (spec_profile, spec_model, spec_thought) in candidates {
+            let profile_compatible = match merged_review_agent_profile.as_deref() {
+                Some(mp) => spec_profile
+                    .as_deref()
+                    .is_some_and(|sp| sp.eq_ignore_ascii_case(mp)),
+                None => true,
+            };
+            if !profile_compatible {
+                continue;
+            }
+            if merged_model.is_none() {
+                if let Some(model) = spec_model {
+                    merged_model = Some(model);
+                    merged_thought = spec_thought;
+                } else if fallback_thought.is_none() && spec_thought.is_some() {
+                    fallback_thought = spec_thought;
+                }
             }
         }
-    }
+        let out_thought = if merged_model.is_some() {
+            merged_thought
+        } else {
+            fallback_thought
+        };
+        (merged_model, out_thought)
+    };
+    let (merged_review_model, merged_review_thought_level) =
+        resolve_paired_model(review_model_candidates);
+    let (merged_review_tier1_model, merged_review_tier1_thought_level) =
+        resolve_paired_model(review_tier1_candidates);
+    let (merged_review_reverify_model, merged_review_reverify_thought_level) =
+        resolve_paired_model(review_reverify_candidates);
 
     let base_review_policy = GovernanceReviewPolicy {
         blocking_severities,
@@ -3190,12 +3397,12 @@ pub fn compile_effective_governance_policy_with_workspace_context(
             .min(GOVERNANCE_MAX_TOTAL_AUTO_ROUNDS_LIMIT),
         review_agent_profile: merged_review_agent_profile,
         review_llm_endpoint_resource_id: merged_review_llm_endpoint_resource_id,
-        review_model: merged_review_model.clone(),
-        review_thought_level: if merged_review_model.is_some() {
-            merged_review_thought_level
-        } else {
-            fallback_review_thought_level
-        },
+        review_model: merged_review_model,
+        review_thought_level: merged_review_thought_level,
+        review_tier1_model: merged_review_tier1_model,
+        review_tier1_thought_level: merged_review_tier1_thought_level,
+        review_reverify_model: merged_review_reverify_model,
+        review_reverify_thought_level: merged_review_reverify_thought_level,
         diff_lines_threshold: merged_diff_lines_threshold
             .unwrap_or(GOVERNANCE_DEFAULT_DIFF_LINES_THRESHOLD),
         diff_files_threshold: merged_diff_files_threshold
@@ -5469,6 +5676,10 @@ mod tests {
             review_llm_endpoint_resource_id: Some("RES-LLM-1".to_string()),
             review_model: Some("claude-sonnet-4".to_string()),
             review_thought_level: Some("high".to_string()),
+            review_tier1_model: None,
+            review_tier1_thought_level: None,
+            review_reverify_model: None,
+            review_reverify_thought_level: None,
             max_review_fix_rounds: Some(2),
             max_total_auto_rounds: Some(4),
             diff_lines_threshold: Some(80),
@@ -7496,5 +7707,125 @@ mod tests {
         let ctx_anchor = build_context_aware_t0_policy_anchor(&compiled, &[], true);
         assert!(!ctx_anchor.contains("zero-inline-csp"));
         assert!(!ctx_anchor.contains("fmt-check"));
+    }
+
+    #[test]
+    fn tiered_review_model_fields_compat_validation_override_and_merge() {
+        // Legacy JSON missing all 4 new tiered fields deserializes cleanly.
+        let legacy: GovernanceReviewPolicy =
+            serde_json::from_str(r#"{"review_model":"gemini-4-neon"}"#).unwrap();
+        assert_eq!(legacy.review_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(legacy.review_tier1_model, None);
+        assert_eq!(legacy.review_tier1_thought_level, None);
+        assert_eq!(legacy.review_reverify_model, None);
+        assert_eq!(legacy.review_reverify_thought_level, None);
+
+        // Validation rejects control chars & oversize strings on all 4 override fields.
+        let bad_ov = WorkspaceAutoReviewOverride {
+            review_tier1_model: Some("bad\nmodel".into()),
+            ..Default::default()
+        };
+        assert!(bad_ov.validate().is_err());
+        let long_ov = WorkspaceAutoReviewOverride {
+            review_reverify_thought_level: Some("x".repeat(GOVERNANCE_MAX_REVIEW_MODEL_CHARS + 1)),
+            ..Default::default()
+        };
+        assert!(long_ov.validate().is_err());
+
+        // Override pairs model with thought_level and clears inherited fields on profile switch.
+        let base = GovernanceReviewPolicy {
+            review_agent_profile: Some("agy".into()),
+            review_model: Some("gemini-pro-orchestrator-neon".into()),
+            review_tier1_model: Some("gemini-4-carbon".into()),
+            review_tier1_thought_level: Some("medium".into()),
+            review_reverify_model: Some("claude-sonnet-5-5".into()),
+            review_reverify_thought_level: Some("low".into()),
+            ..Default::default()
+        };
+        let switched_model =
+            base.apply_workspace_auto_review_override(Some(&WorkspaceAutoReviewOverride {
+                review_tier1_model: Some("gemini-4-hydrogen".into()),
+                ..Default::default()
+            }));
+        assert_eq!(
+            switched_model.review_tier1_model.as_deref(),
+            Some("gemini-4-hydrogen")
+        );
+        assert_eq!(switched_model.review_tier1_thought_level, None);
+        assert_eq!(
+            switched_model.review_reverify_model.as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+        let switched_profile =
+            base.apply_workspace_auto_review_override(Some(&WorkspaceAutoReviewOverride {
+                review_agent_profile: Some("workorch".into()),
+                ..Default::default()
+            }));
+        assert_eq!(switched_profile.review_model, None);
+        assert_eq!(switched_profile.review_tier1_model, None);
+        assert_eq!(switched_profile.review_tier1_thought_level, None);
+        assert_eq!(switched_profile.review_reverify_model, None);
+        assert_eq!(switched_profile.review_reverify_thought_level, None);
+
+        // Multi-profile compilation merges compatible tiered fields cleanly.
+        let make_binding =
+            |id: &str, sort: i32, profile: Option<&str>, t1: Option<&str>, rv: Option<&str>| {
+                let mut spec = GovernanceProfileSpec::default();
+                spec.review_policy.review_agent_profile = profile.map(str::to_string);
+                spec.review_policy.review_tier1_model = t1.map(str::to_string);
+                spec.review_policy.review_reverify_model = rv.map(str::to_string);
+                ResolvedGovernanceBinding {
+                    profile: GovernanceProfile {
+                        profile_id: id.into(),
+                        slug: id.into(),
+                        name: id.into(),
+                        category: GovernanceProfileCategory::Core,
+                        owner_group: "core".into(),
+                        tags: vec![],
+                        description: String::new(),
+                        is_builtin: false,
+                        enabled: true,
+                        revision: 1,
+                        spec: spec.clone(),
+                        bound_workspace_count: 1,
+                        auto_attach_rules: None,
+                        created_at: "2027-01-01T00:00:00Z".into(),
+                        updated_at: "2027-01-01T00:00:00Z".into(),
+                    },
+                    resolved_revision: 1,
+                    resolved_spec: spec,
+                    version_mode: GovernanceVersionMode::FollowLatest,
+                    pinned_revision: None,
+                    disabled_guard_rule_ids: vec![],
+                    extra_charter_rules: vec![],
+                    guard_overrides: vec![],
+                    extra_guard_rules: vec![],
+                    sort_order: sort,
+                }
+            };
+        let compiled = compile_effective_governance_policy_pure(
+            "WS-TIER",
+            1,
+            &[
+                make_binding("p1", 1, Some("agy"), Some("gemini-4-carbon"), None),
+                make_binding(
+                    "p2",
+                    2,
+                    Some("workorch"),
+                    Some("deepseek-r1"),
+                    Some("deepseek-chat"),
+                ),
+                make_binding("p3", 3, Some("agy"), None, Some("claude-sonnet-5-5")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            compiled.review_policy.review_tier1_model.as_deref(),
+            Some("gemini-4-carbon")
+        );
+        assert_eq!(
+            compiled.review_policy.review_reverify_model.as_deref(),
+            Some("claude-sonnet-5-5")
+        );
     }
 }
