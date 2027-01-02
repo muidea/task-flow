@@ -9833,3 +9833,286 @@ async fn v212_e2e_per_finding_decisions_http_lifecycle_and_remediate_prompt() {
     tunnel_guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v212_e2e_review_cancelled_empty_skip_repair_and_format_repair_success() {
+    Box::pin(v212_e2e_review_cancelled_empty_skip_repair_and_format_repair_success_inner()).await;
+}
+
+async fn v212_e2e_review_cancelled_empty_skip_repair_and_format_repair_success_inner() {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, _) = start_control(tmp.path(), 2).await;
+    let client = no_proxy_client();
+    let (st, tunnel_guard) =
+        spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-cancel-repair").await;
+
+    let ws = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "v212-cancel-repair",
+        AutoReviewMode::OnRisky,
+        vec![],
+    )
+    .await;
+    let sha1 = "9".repeat(40);
+    st.set_git(&sha1, "fp-cancel-repair-1", None);
+
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "seed review cycle".into(),
+            target_node_id: Some("node-v212-cancel-repair".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, main_it) = wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    st.set_git(
+        &sha1,
+        "fp-cancel-repair-1",
+        Some(" crates/taskflow-control-mods/src/review_orchestrator.rs | 130 +++++++++++++\n 1 file changed, 130 insertions(+)\n"),
+    );
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &main_it.item_id,
+        &main_it.task_id,
+        CommitReason::IdleSuspend,
+        TaskItemStatus::SessionIdle,
+        &sha1,
+        Some(json!({ "driver": "ACP_AGENT", "turn_count": 1 })),
+        vec![],
+    )
+    .await;
+
+    // Case A: stop_reason="cancelled" must escalate directly to AwaitingHuman with ZERO format-repair dispatch.
+    let _cyc_a = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Reviewing,
+    )
+    .await;
+    let (_, rev_a) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev_a.item_id,
+        &rev_a.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({
+            "stop_reason": "cancelled",
+            "review_response_text": "partial text before cancel"
+        })),
+        vec![],
+    )
+    .await;
+
+    let ah_a = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert!(
+        ah_a.escalation_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("取消")),
+        "expected cancellation escalation reason, got: {:?}",
+        ah_a.escalation_reason
+    );
+    assert_eq!(
+        st.executed_review_items().len(),
+        1,
+        "cancelled review must not trigger format-repair"
+    );
+
+    // Case B1: whitespace-only review output must escalate directly with ZERO format-repair dispatch.
+    let retry_b1: ReviewCycleActionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/retry-review",
+            ws.workspace_id, ah_a.cycle_id
+        ))
+        .json(&RetryReviewCycleRequest::default())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev_b1_id = retry_b1.cycle.current_review_item_id.clone().unwrap();
+    let (_, rev_b1) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    assert_eq!(rev_b1.item_id, rev_b1_id);
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev_b1.item_id,
+        &rev_b1.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({ "review_response_text": "   \n\t  " })),
+        vec![],
+    )
+    .await;
+    let ah_b1 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert_eq!(ah_b1.cycle_id, ah_a.cycle_id);
+    assert_eq!(
+        st.executed_review_items().len(),
+        2,
+        "empty review output must not trigger format-repair"
+    );
+
+    // Case B2: missing structured_outcome (None) must also escalate directly with ZERO format-repair dispatch.
+    let retry_b2: ReviewCycleActionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/retry-review",
+            ws.workspace_id, ah_a.cycle_id
+        ))
+        .json(&RetryReviewCycleRequest::default())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev_b2_id = retry_b2.cycle.current_review_item_id.clone().unwrap();
+    let (_, rev_b2) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    assert_eq!(rev_b2.item_id, rev_b2_id);
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev_b2.item_id,
+        &rev_b2.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        None,
+        vec![],
+    )
+    .await;
+    let ah_b2 = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::AwaitingHuman,
+    )
+    .await;
+    assert_eq!(ah_b2.cycle_id, ah_a.cycle_id);
+    assert_eq!(
+        st.executed_review_items().len(),
+        3,
+        "missing outcome must not trigger format-repair"
+    );
+
+    // Case C: non-empty unparseable output triggers one format-repair reusing session_key; valid LGTM passes cycle.
+    let retry_c: ReviewCycleActionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/review-cycles/{}/retry-review",
+            ws.workspace_id, ah_a.cycle_id
+        ))
+        .json(&RetryReviewCycleRequest::default())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev_c_id = retry_c.cycle.current_review_item_id.clone().unwrap();
+    let (_, rev_c) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, Some("ACP_REVIEW")).await;
+    assert_eq!(rev_c.item_id, rev_c_id);
+    let rev_c_sk = rev_c
+        .acp_driver_config()
+        .and_then(|c| c.session_key)
+        .expect("review item must carry session_key");
+    let before_repair = st.executed_review_items().len();
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev_c.item_id,
+        &rev_c.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({ "review_response_text": "Looks good overall, no JSON block." })),
+        vec![],
+    )
+    .await;
+
+    let rev_c_repair = wait_for_new_review_exec(&st, before_repair).await.item;
+    let repair_cfg = rev_c_repair
+        .acp_driver_config()
+        .expect("repair item must carry acp config");
+    assert!(repair_cfg.review_format_repair);
+    assert_eq!(repair_cfg.session_key.as_deref(), Some(rev_c_sk.as_str()));
+
+    let lgtm_text = "```taskflow-review\n{\"verdict\":\"LGTM\",\"summary\":\"clean after format repair\",\"findings\":[]}\n```";
+    commit_item_state(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        &rev_c_repair.item_id,
+        &rev_c_repair.task_id,
+        CommitReason::TaskOutcome,
+        TaskItemStatus::Completed,
+        &sha1,
+        Some(json!({ "review_response_text": lgtm_text })),
+        vec![],
+    )
+    .await;
+
+    let passed_cyc = wait_for_cycle_status(
+        &client,
+        &ctrl_url,
+        &ws.workspace_id,
+        WorkspaceReviewCycleStatus::Passed,
+    )
+    .await;
+    assert_eq!(passed_cyc.cycle_id, ah_a.cycle_id);
+    assert_eq!(
+        get_detail(&client, &ctrl_url, &ws.workspace_id)
+            .await
+            .workspace
+            .last_reviewed_commits
+            .get("workspace")
+            .map(String::as_str),
+        Some(sha1.as_str())
+    );
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}

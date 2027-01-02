@@ -363,6 +363,22 @@ fn is_guard_failure_signal_line(line: &str) -> bool {
     false
 }
 
+fn tail_window_start_offset(text: &str, max_bytes: usize) -> usize {
+    if text.len() <= max_bytes {
+        return 0;
+    }
+    let marker_len = "…[truncated]\n".len();
+    if max_bytes <= marker_len {
+        return text.len();
+    }
+    let remain = max_bytes - marker_len;
+    let mut start = text.len().saturating_sub(remain);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    start
+}
+
 /// Truncates `text` to `max_bytes`, preserving high-signal failure lines that occurred before the
 /// pure tail window when `prioritize_failures` is enabled (so noisy trailing `ok` lines from
 /// `go test ./...` or test runners never bury the failing test name).
@@ -374,13 +390,7 @@ fn truncate_str_with_failure_priority(
     if !prioritize_failures || text.len() <= max_bytes {
         return truncate_str_tail_utf8(text, max_bytes);
     }
-    let tail_marker = "…[truncated]\n";
-    let approx_tail_remain = max_bytes.saturating_sub(tail_marker.len());
-    let mut tail_start = text.len().saturating_sub(approx_tail_remain);
-    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-
+    let full_tail_start = tail_window_start_offset(text, max_bytes);
     let lines: Vec<(usize, &str)> = {
         let mut out = Vec::new();
         let mut offset = 0usize;
@@ -390,15 +400,34 @@ fn truncate_str_with_failure_priority(
         }
         out
     };
+    let has_early_failure = lines
+        .iter()
+        .take_while(|(off, _)| *off < full_tail_start)
+        .any(|(_, line)| is_guard_failure_signal_line(line));
+    if !has_early_failure {
+        return truncate_str_tail_utf8(text, max_bytes);
+    }
+
+    let hl_hdr = "[failure-highlights]\n";
+    let tail_hdr = "\n[tail]\n";
+    let overhead = hl_hdr.len() + tail_hdr.len();
+    if max_bytes <= overhead + 64 {
+        return truncate_str_tail_utf8(text, max_bytes);
+    }
+    let avail = max_bytes - overhead;
+    let hl_budget = (avail * 3) / 5;
+    let min_tail_budget = avail - hl_budget;
+    let min_tail_start = tail_window_start_offset(text, min_tail_budget);
+
     let mut keep_indices = Vec::new();
     let mut seen_idx = std::collections::HashSet::new();
     for (idx, (off, line)) in lines.iter().enumerate() {
-        if *off >= tail_start {
+        if *off >= min_tail_start {
             break;
         }
         if is_guard_failure_signal_line(line) {
             for (ctx_idx, (ctx_off, _)) in lines.iter().enumerate().skip(idx).take(3) {
-                if *ctx_off >= tail_start {
+                if *ctx_off >= min_tail_start {
                     break;
                 }
                 if seen_idx.insert(ctx_idx) {
@@ -411,46 +440,59 @@ fn truncate_str_with_failure_priority(
         return truncate_str_tail_utf8(text, max_bytes);
     }
 
-    let hl_hdr = "[failure-highlights]\n";
-    let tail_hdr = "\n[tail]\n";
-    let overhead = hl_hdr.len() + tail_hdr.len();
-    if max_bytes <= overhead + 64 {
+    let pack_highlights = |cutoff_off: usize| -> String {
+        let mut highlights = String::new();
+        let mut omitted = false;
+        for &idx in &keep_indices {
+            if lines[idx].0 >= cutoff_off {
+                continue;
+            }
+            let raw_line = lines[idx].1;
+            let sep = if highlights.is_empty() { "" } else { "\n" };
+            let needed = sep.len() + raw_line.len();
+            if highlights.len() + needed <= hl_budget {
+                highlights.push_str(sep);
+                highlights.push_str(raw_line);
+            } else if highlights.is_empty() {
+                let mut end = hl_budget;
+                while end > 0 && !raw_line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                highlights.push_str(&raw_line[..end]);
+                omitted = true;
+                break;
+            } else {
+                omitted = true;
+                break;
+            }
+        }
+        if omitted {
+            let ellipsis = "\n…";
+            if highlights.len() + ellipsis.len() <= hl_budget {
+                highlights.push_str(ellipsis);
+            }
+        }
+        highlights
+    };
+
+    let mut highlights = pack_highlights(min_tail_start);
+    let mut tail_budget_eff =
+        min_tail_budget.saturating_add(hl_budget.saturating_sub(highlights.len()));
+    let mut actual_tail_start = tail_window_start_offset(text, tail_budget_eff);
+    for _ in 0..4 {
+        let filtered = pack_highlights(actual_tail_start);
+        if filtered == highlights {
+            break;
+        }
+        highlights = filtered;
+        tail_budget_eff =
+            min_tail_budget.saturating_add(hl_budget.saturating_sub(highlights.len()));
+        actual_tail_start = tail_window_start_offset(text, tail_budget_eff);
+    }
+    if highlights.is_empty() {
         return truncate_str_tail_utf8(text, max_bytes);
     }
-    let avail = max_bytes - overhead;
-    let hl_budget = (avail * 3) / 5;
-    let tail_budget = avail - hl_budget;
 
-    let mut highlights = String::new();
-    let mut omitted = false;
-    for idx in keep_indices {
-        let raw_line = lines[idx].1;
-        let sep = if highlights.is_empty() { "" } else { "\n" };
-        let needed = sep.len() + raw_line.len();
-        if highlights.len() + needed <= hl_budget {
-            highlights.push_str(sep);
-            highlights.push_str(raw_line);
-        } else if highlights.is_empty() {
-            let mut end = hl_budget;
-            while end > 0 && !raw_line.is_char_boundary(end) {
-                end -= 1;
-            }
-            highlights.push_str(&raw_line[..end]);
-            omitted = true;
-            break;
-        } else {
-            omitted = true;
-            break;
-        }
-    }
-    if omitted {
-        let ellipsis = "\n…";
-        if highlights.len() + ellipsis.len() <= hl_budget {
-            highlights.push_str(ellipsis);
-        }
-    }
-
-    let tail_budget_eff = tail_budget.saturating_add(hl_budget.saturating_sub(highlights.len()));
     let tail = truncate_str_tail_utf8(text, tail_budget_eff);
     let combined = format!("{hl_hdr}{highlights}{tail_hdr}{tail}");
     if combined.len() <= max_bytes {
@@ -11434,6 +11476,107 @@ members = [
             res2[0].output_tail_redacted.contains("[CANCELLED]"),
             "expected [CANCELLED] on true signal, got {:?}",
             res2[0].output_tail_redacted
+        );
+    }
+
+    #[test]
+    fn truncate_with_failure_priority_captures_mid_window_dead_zone_and_dedups_tail() {
+        let max_bytes = GUARD_OUTPUT_TAIL_MAX_BYTES;
+        let overhead = "[failure-highlights]\n".len() + "\n[tail]\n".len();
+        let avail = max_bytes - overhead;
+        let hl_budget = (avail * 3) / 5;
+        let min_tail_budget = avail - hl_budget;
+
+        // Case 1: Dead-zone double failure — early failure fills ~1.7 KiB of highlights, shrinking
+        // [tail] so a second failure sitting inside [full_tail_start, actual_tail_start) used to
+        // vanish from both [failure-highlights] and [tail].
+        let mut log1 = String::from("--- FAIL: TestEarlyBuried (0.01s)\n");
+        let target_hl_fill = (hl_budget * 7) / 10;
+        let mut i = 0usize;
+        while log1.len() < target_hl_fill {
+            log1.push_str(&format!(
+                "error[E0001]: early buried diagnostic line {i:03} padding-padding-padding\n"
+            ));
+            i += 1;
+        }
+        // Pad up to ~7000 bytes total so both failures sit well before min_tail_start.
+        let mut j = 0usize;
+        let mut tail_pad = String::new();
+        while tail_pad.len() < min_tail_budget + 900 {
+            tail_pad.push_str(&format!(
+                "ok  example.com/pkg/sub{j:03}    0.012s trailing passing package output\n"
+            ));
+            j += 1;
+        }
+        let mid_marker = "--- FAIL: TestMidWindowDeadZone (0.02s)\n";
+        let mut prefix_pad = String::new();
+        let desired_total = max_bytes + min_tail_budget + 200;
+        while log1.len() + prefix_pad.len() + mid_marker.len() + tail_pad.len() < desired_total {
+            prefix_pad.push_str("ok  example.com/pkg/pre    0.005s filler line\n");
+        }
+        let combined_len = log1.len() + prefix_pad.len() + mid_marker.len() + tail_pad.len();
+        let full_tail_start = combined_len - (max_bytes - "…[truncated]\n".len());
+        let approx_actual_tail_start =
+            combined_len - (max_bytes - overhead - log1.len() - "…[truncated]\n".len());
+        let mid_off = log1.len() + prefix_pad.len();
+        assert!(
+            mid_off > full_tail_start && mid_off < approx_actual_tail_start,
+            "test setup must place mid_marker inside dead zone: mid_off={mid_off}, full_tail_start={full_tail_start}, approx_actual_tail_start={approx_actual_tail_start}"
+        );
+        log1.push_str(&prefix_pad);
+        log1.push_str(mid_marker);
+        log1.push_str(&tail_pad);
+
+        let out1 = truncate_str_with_failure_priority(&log1, max_bytes, true);
+        assert!(
+            out1.len() <= max_bytes,
+            "truncated output exceeded cap: {} > {max_bytes}",
+            out1.len()
+        );
+        assert!(
+            out1.contains("--- FAIL: TestEarlyBuried (0.01s)"),
+            "early failure missing: {out1}"
+        );
+        assert!(
+            out1.contains("--- FAIL: TestMidWindowDeadZone (0.02s)"),
+            "mid-window dead-zone failure missing: {out1}"
+        );
+
+        // Case 2: Short early failure leaves expanded [tail] covering a second failure line;
+        // deduplication must keep the second failure only in [tail], not repeat it in highlights.
+        let mut log2 = String::from("--- FAIL: TestEarlyOnly (0.01s)\n");
+        let mut k = 0usize;
+        while log2.len() < 3500 {
+            log2.push_str(&format!(
+                "ok  example.com/pkg/early{k:03}    0.008s quiet passing output\n"
+            ));
+            k += 1;
+        }
+        let tail_fail = "--- FAIL: TestAlreadyInExpandedTail (0.02s)\n";
+        log2.push_str(tail_fail);
+        let mut m = 0usize;
+        while log2.len() < 3500 + tail_fail.len() + min_tail_budget + 300 {
+            log2.push_str(&format!(
+                "ok  example.com/pkg/tail{m:03}    0.009s trailing passing output\n"
+            ));
+            m += 1;
+        }
+        let out2 = truncate_str_with_failure_priority(&log2, max_bytes, true);
+        assert!(out2.len() <= max_bytes);
+        let (hl_part, tail_part) = out2
+            .split_once("\n[tail]\n")
+            .expect("expected split failure-highlights/tail output");
+        assert!(
+            hl_part.contains("TestEarlyOnly"),
+            "highlights missing early failure: {hl_part}"
+        );
+        assert!(
+            !hl_part.contains("TestAlreadyInExpandedTail"),
+            "highlights must not duplicate failure already shown in expanded tail: {hl_part}"
+        );
+        assert!(
+            tail_part.contains("TestAlreadyInExpandedTail"),
+            "expanded tail missing second failure: {tail_part}"
         );
     }
 }

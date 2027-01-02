@@ -9041,7 +9041,10 @@ async fn scan_persisted_session_summaries(
         {
             if let Ok(raw) = tokio::fs::read_to_string(&path).await {
                 if let Ok(meta) = serde_json::from_str::<PersistedSessionMeta>(&raw) {
-                    if meta.closed || is_review_subsession_key(&meta.session_key) {
+                    if meta.closed
+                        || is_review_subsession_key(&meta.session_key)
+                        || taskflow_proto::is_managed_subsession_key(&meta.session_key)
+                    {
                         continue;
                     }
                     map.insert(
@@ -14484,6 +14487,7 @@ fn resolve_desired_acp_model_and_thought_level(
         None
     } else {
         explicit_item_model
+            .clone()
             .or_else(|| norm(ws_default_model))
             .or_else(|| norm(persisted_model))
             .or_else(|| norm(profile_default_model))
@@ -14497,6 +14501,27 @@ fn resolve_desired_acp_model_and_thought_level(
         }
         None => (None, None),
     };
+    let resolve_id = |raw: &str| {
+        let (resolved, _) =
+            resolve_acp_model_and_thought_hint(raw, &current_runtime_meta.available_models);
+        if resolved.is_empty() {
+            raw.trim().to_string()
+        } else {
+            resolved
+        }
+    };
+    let model_matches =
+        |candidate: Option<&str>, target_raw: &str, target_resolved: Option<&str>| {
+            let Some(cand) = norm(candidate) else {
+                return false;
+            };
+            let cand_resolved = resolve_id(&cand);
+            cand.eq_ignore_ascii_case(target_raw)
+                || target_resolved.is_some_and(|t| {
+                    cand.eq_ignore_ascii_case(t) || cand_resolved.eq_ignore_ascii_case(t)
+                })
+                || cand_resolved.eq_ignore_ascii_case(&resolve_id(target_raw))
+        };
     let target_is_orchestrator = desired_model
         .as_deref()
         .or(current_runtime_meta.model_id.as_deref())
@@ -14505,11 +14530,48 @@ fn resolve_desired_acp_model_and_thought_level(
         || (reused_existing && explicit_item_tl.is_none() && desired_model.is_none())
     {
         None
+    } else if let Some(ref exp_model) = explicit_item_model {
+        let matches_ws = model_matches(ws_default_model, exp_model, desired_model.as_deref());
+        let matches_persisted = model_matches(persisted_model, exp_model, desired_model.as_deref());
+        let matches_profile =
+            model_matches(profile_default_model, exp_model, desired_model.as_deref());
+        let switched_model = (norm(persisted_model).is_some() && !matches_persisted)
+            || (norm(ws_default_model).is_some() && !matches_ws)
+            || (norm(profile_default_model).is_some() && !matches_profile)
+            || (reused_existing
+                && current_runtime_meta.model_id.is_some()
+                && !model_matches(
+                    current_runtime_meta.model_id.as_deref(),
+                    exp_model,
+                    desired_model.as_deref(),
+                ));
+        explicit_item_tl
+            .or(implied_thought_level)
+            .or_else(|| matches_ws.then(|| norm(ws_default_thought_level)).flatten())
+            .or_else(|| {
+                matches_persisted
+                    .then(|| norm(persisted_thought_level))
+                    .flatten()
+            })
+            .or_else(|| {
+                (!switched_model || matches_profile)
+                    .then(|| norm(profile_default_thought_level))
+                    .flatten()
+            })
     } else {
+        let ws_model_norm = norm(ws_default_model);
+        let allow_persisted_tl = match ws_model_norm.as_deref() {
+            Some(ws_m) => model_matches(persisted_model, ws_m, desired_model.as_deref()),
+            None => true,
+        };
         explicit_item_tl
             .or_else(|| norm(ws_default_thought_level))
-            .or_else(|| norm(persisted_thought_level))
             .or(implied_thought_level)
+            .or_else(|| {
+                allow_persisted_tl
+                    .then(|| norm(persisted_thought_level))
+                    .flatten()
+            })
             .or_else(|| norm(profile_default_thought_level))
     };
     (desired_model, desired_thought_level)
@@ -54017,5 +54079,171 @@ for raw in sys.stdin:
         )
         .expect("must parse delegated_subsessions");
         assert_eq!(parsed.delegated_subsessions, vec!["SUB-1", "SUB-2"]);
+    }
+
+    #[test]
+    fn resolve_desired_acp_model_switch_drops_stale_thought_level_and_prefers_implied_hint() {
+        let choice = |value: &str, name: &str| taskflow_proto::AcpConfigOptionChoice {
+            value: value.to_string(),
+            name: name.to_string(),
+            description: None,
+        };
+        let meta = super::AcpSessionRuntimeMeta {
+            model_id: Some("model-a".to_string()),
+            available_models: vec![choice("model-a", "Model A"), choice("model-b", "Model B")],
+            ..Default::default()
+        };
+
+        // 1. Switching explicit model with thought_level=None drops stale persisted/ws/profile thought levels.
+        let cfg_switch = AcpDriverConfig {
+            model: Some("model-b".to_string()),
+            thought_level: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::resolve_desired_acp_model_and_thought_level(
+                "mock-acp",
+                true,
+                &cfg_switch,
+                Some("model-a"),
+                Some("high"),
+                Some("model-a"),
+                Some("high"),
+                Some("model-a"),
+                Some("medium"),
+                &meta,
+            ),
+            (Some("model-b".to_string()), None)
+        );
+
+        // 2. Switching via alias with embedded effort hint applies implied_thought_level over stale persisted value.
+        let cfg_switch_hint = AcpDriverConfig {
+            model: Some("Model B (Low)".to_string()),
+            thought_level: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::resolve_desired_acp_model_and_thought_level(
+                "mock-acp",
+                true,
+                &cfg_switch_hint,
+                Some("model-a"),
+                Some("high"),
+                Some("model-a"),
+                Some("high"),
+                None,
+                None,
+                &meta,
+            ),
+            (Some("model-b".to_string()), Some("low".to_string()))
+        );
+
+        // 3. Keeping the same model via alias with embedded effort hint prefers implied_thought_level over stale persisted value.
+        let cfg_same_hint = AcpDriverConfig {
+            model: Some("Model A (Low)".to_string()),
+            thought_level: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::resolve_desired_acp_model_and_thought_level(
+                "mock-acp",
+                true,
+                &cfg_same_hint,
+                None,
+                None,
+                Some("model-a"),
+                Some("high"),
+                None,
+                None,
+                &meta,
+            ),
+            (Some("model-a".to_string()), Some("low".to_string()))
+        );
+
+        // 4. Keeping the exact same model without effort hint preserves persisted_thought_level.
+        let cfg_same = AcpDriverConfig {
+            model: Some("model-a".to_string()),
+            thought_level: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::resolve_desired_acp_model_and_thought_level(
+                "mock-acp",
+                true,
+                &cfg_same,
+                None,
+                None,
+                Some("model-a"),
+                Some("high"),
+                None,
+                None,
+                &meta,
+            ),
+            (Some("model-a".to_string()), Some("high".to_string()))
+        );
+
+        // 5. Explicit item thought_level always wins on a non-orchestrator model switch.
+        let cfg_explicit_tl = AcpDriverConfig {
+            model: Some("Model B (Low)".to_string()),
+            thought_level: Some("medium".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::resolve_desired_acp_model_and_thought_level(
+                "mock-acp",
+                true,
+                &cfg_explicit_tl,
+                Some("model-a"),
+                Some("high"),
+                Some("model-a"),
+                Some("high"),
+                None,
+                None,
+                &meta,
+            ),
+            (Some("model-b".to_string()), Some("medium".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_persisted_session_summaries_excludes_open_review_and_managed_subsessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let sessions_dir = ws_dir.join(".taskflow").join("sessions");
+        tokio::fs::create_dir_all(&sessions_dir).await.unwrap();
+        let write_meta = |file_name: &str, session_key: &str, closed: bool| {
+            let meta = super::PersistedSessionMeta {
+                session_key: session_key.to_string(),
+                acp_session_id: format!("sid-{session_key}"),
+                agent_profile: "mock-acp".to_string(),
+                turn_count: 1,
+                updated_at: "2027-01-02T00:00:00Z".to_string(),
+                current_model: None,
+                current_model_name: None,
+                current_thought_level: None,
+                current_thought_level_name: None,
+                available_models: Vec::new(),
+                available_thought_levels: Vec::new(),
+                current_provider: None,
+                current_provider_name: None,
+                available_providers: Vec::new(),
+                active_provider_capabilities: None,
+                provider_descriptors: Vec::new(),
+                closed,
+            };
+            let path = sessions_dir.join(file_name);
+            let bytes = serde_json::to_vec(&meta).unwrap();
+            async move { tokio::fs::write(path, bytes).await.unwrap() }
+        };
+        write_meta("main.meta.json", "main", false).await;
+        write_meta("review-rcy-test-r1.meta.json", "review-rcy-test-r1", false).await;
+        write_meta("sub-a1b2c3d4.meta.json", "sub-a1b2c3d4", false).await;
+        write_meta("draft-closed.meta.json", "draft-closed", true).await;
+
+        let summaries = super::scan_persisted_session_summaries(&ws_dir, Some("ITM-MAIN-1")).await;
+        assert!(summaries.contains_key("main"));
+        assert!(!summaries.contains_key("review-rcy-test-r1"));
+        assert!(!summaries.contains_key("sub-a1b2c3d4"));
+        assert!(!summaries.contains_key("draft-closed"));
     }
 }

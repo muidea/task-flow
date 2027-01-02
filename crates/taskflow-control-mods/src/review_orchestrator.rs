@@ -5077,6 +5077,23 @@ enum ReviewFinishedStep {
     },
 }
 
+fn review_outcome_has_nonempty_output(outcome: Option<&Value>) -> bool {
+    let Some(val) = outcome else {
+        return false;
+    };
+    [
+        "review_report_raw",
+        "review_response_text",
+        "response_preview",
+    ]
+    .iter()
+    .any(|key| {
+        val.get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_review_finished_lifecycle(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
@@ -5106,11 +5123,22 @@ async fn handle_review_finished_lifecycle(
         .and_then(|v| v.get("status"))
         .and_then(Value::as_str)
         == Some("destroyed_session");
-    if destroyed || ctx.req_item_status != Some(TaskItemStatus::Completed) {
+    let cancelled = outcome
+        .and_then(|v| v.get("stop_reason"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| {
+            let trimmed = s.trim();
+            trimmed.eq_ignore_ascii_case("cancelled") || trimmed.eq_ignore_ascii_case("canceled")
+        });
+    if destroyed || cancelled || ctx.req_item_status != Some(TaskItemStatus::Completed) {
         let reason = ctx
             .req_item_error
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("独立只读评审子会话异常中断或失败，请人工确认或跳过");
+            .unwrap_or(if cancelled {
+                "独立只读评审子会话被取消，请人工确认或重试"
+            } else {
+                "独立只读评审子会话异常中断或失败，请人工确认或跳过"
+            });
         let transitioned = {
             let _dispatch_guard =
                 acquire_repo_dispatch_lock(repo_handle, dispatch_locks, ctx.workspace_id).await;
@@ -5358,6 +5386,7 @@ async fn handle_review_finished_lifecycle(
             };
             if !already_format_repair
                 && review_sk_opt.is_some()
+                && review_outcome_has_nonempty_output(outcome)
                 && matches!(
                     cycle.status,
                     WorkspaceReviewCycleStatus::Reviewing | WorkspaceReviewCycleStatus::Reverifying
