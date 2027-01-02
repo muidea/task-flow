@@ -16768,6 +16768,32 @@ async fn submit_workspace_turn_inner(
     let mut dispatch_guard = Some(dg);
 
     let mut params = Box::pin(normalize_workspace_turn_params(&lease, &ws_id, &req)).await?;
+    if taskflow_proto::is_review_subsession_key(&params.session_key) {
+        return Err(TaskFlowError::Conflict(format!(
+            "只读评审会话「{}」禁止直接提交普通对话，请在归属会话中通过评审补充或评审操作流转",
+            params.session_key
+        ))
+        .into());
+    }
+    let controlled_subsession = lease
+        .list_workspace_managed_subsessions(&ws_id)
+        .await?
+        .into_iter()
+        .find(|sub| {
+            sanitize_session_key(&sub.session_key) == params.session_key
+                && !matches!(
+                    sub.status,
+                    taskflow_proto::ManagedSubsessionStatus::Destroyed
+                        | taskflow_proto::ManagedSubsessionStatus::Cancelled
+                )
+        });
+    let controlled_err = format!(
+        "受控子会话「{}」由 main 主会话统一编排与验收，禁止直接发起普通对话或排入执行队列；请切回 main 发送指令或通过子会话验收/返工流转",
+        params.session_key
+    );
+    if controlled_subsession.is_some() && !req.append_if_active {
+        return Err(TaskFlowError::Conflict(controlled_err).into());
+    }
     let mut append_fallback_reason: Option<String> = None;
 
     if let Some(ref idem) = clean_idem {
@@ -16852,6 +16878,18 @@ async fn submit_workspace_turn_inner(
                 None
             };
             if let Some(reason) = ineligible_reason {
+                if controlled_subsession.is_some() {
+                    let msg = if active_sk != params.session_key {
+                        controlled_err
+                    } else {
+                        format!(
+                            "当前工作区处于 {} 状态，暂无法向受控子会话「{}」追加评审补充信息",
+                            params.initial_ws.status.as_str(),
+                            params.session_key
+                        )
+                    };
+                    return Err(TaskFlowError::Conflict(msg).into());
+                }
                 if !req.queue_if_busy {
                     return Err(TaskFlowError::Conflict(reason).into());
                 }
@@ -16871,10 +16909,17 @@ async fn submit_workspace_turn_inner(
                 {
                     SubmitReviewNoteOutcome::Responded(resp) => return Ok(*resp),
                     SubmitReviewNoteOutcome::Fallback(reason) => {
+                        if controlled_subsession.is_some() {
+                            return Err(
+                                TaskFlowError::Conflict(reason.unwrap_or(controlled_err)).into()
+                            );
+                        }
                         append_fallback_reason = reason;
                     }
                 }
             }
+        } else if controlled_subsession.is_some() {
+            return Err(TaskFlowError::Conflict(controlled_err).into());
         } else if review_eval_in_flight {
             let reason = if !eval_timed_out && !eval_in_flight && closure_in_flight {
                 "当前任务正在收尾提交状态，已加入提交队列待收尾通过后按序执行".to_string()

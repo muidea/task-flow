@@ -823,7 +823,7 @@
                 <span id="wc-channel-pill" class="px-2 py-0.5 rounded-md border text-[11px] font-semibold bg-white text-slate-700">--</span>
 
                 <div id="wc-acp-controls" class="flex flex-wrap items-center gap-2">
-                  <label class="inline-flex items-center gap-1 text-slate-600">
+                  <label id="wc-session-select-wrap" class="inline-flex items-center gap-1 text-slate-600">
                     <span>会话</span>
                     <select id="wc-session-select" class="px-2 py-1 rounded-lg border border-slate-200 bg-white font-mono text-slate-900 font-semibold"></select>
                   </label>
@@ -896,6 +896,7 @@
               </div>
             </div>
 
+            <div id="wc-session-strip" class="hidden px-4 py-1.5 bg-slate-100/90 border-b border-slate-200 flex items-center justify-between gap-2 text-[11px] shrink-0"></div>
             <div id="wc-truncation-banner" class="hidden px-4 py-2 bg-amber-50 border-b border-amber-200 text-amber-900 text-[11px] shrink-0"></div>
             <div id="wc-interaction-bar" class="hidden px-4 py-3 bg-violet-50 border-b border-violet-200 space-y-2 shrink-0"></div>
             <div id="wc-review-barrier-bar" class="hidden px-4 py-2.5 bg-amber-50/95 border-b border-amber-200 text-[11px] shrink-0"></div>
@@ -914,6 +915,9 @@
                 <div id="wc-prompt-queue-bar" class="hidden px-4 py-2 border-t border-indigo-200 bg-indigo-50/75 text-[11px] shrink-0 space-y-1.5"></div>
 
                 <div id="wc-composer-attachments" class="hidden px-4 py-2 border-t border-slate-200 bg-white flex flex-wrap items-center gap-2 text-[11px] shrink-0"></div>
+
+                <div id="wc-composer-review-hint" class="hidden px-4 py-1.5 border-t border-dashed border-amber-300 bg-amber-50/90 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-950 shrink-0"></div>
+                <div id="wc-composer-guardrail" class="hidden px-4 py-2.5 border-t border-indigo-200 bg-indigo-50/85 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-indigo-950 shrink-0"></div>
 
                 <form id="wc-composer-form" class="px-4 py-2.5 border-t border-slate-200 bg-slate-50 flex items-end gap-2 shrink-0">
                   <span id="wc-composer-prefix" class="badge-mono text-indigo-600 font-bold shrink-0 pb-2">ACP &gt;</span>
@@ -935,10 +939,16 @@
                   <button id="wc-tools-close-btn" type="button" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 text-[11px]">收起</button>
                 </div>
 
-                <div class="px-3 py-2 border-b border-slate-100 flex items-center gap-1 text-[11px] shrink-0">
-                  <button type="button" data-tools-filter="all" class="wc-tf-btn px-2 py-1 rounded-md font-semibold bg-slate-900 text-white">全部</button>
-                  <button type="button" data-tools-filter="running" class="wc-tf-btn px-2 py-1 rounded-md font-medium text-slate-600 hover:bg-slate-100">运行中</button>
-                  <button type="button" data-tools-filter="approval" class="wc-tf-btn px-2 py-1 rounded-md font-medium text-slate-600 hover:bg-slate-100">待审批</button>
+                <div class="px-3 py-2 border-b border-slate-100 flex flex-wrap items-center justify-between gap-1.5 text-[11px] shrink-0">
+                  <div class="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-100 border border-slate-200">
+                    <button type="button" data-tools-scope="current" class="wc-ts-btn px-2 py-0.5 rounded-md font-semibold bg-white text-slate-900 shadow-xs">当前会话</button>
+                    <button type="button" data-tools-scope="all" class="wc-ts-btn px-2 py-0.5 rounded-md font-medium text-slate-600 hover:text-slate-900">全部</button>
+                  </div>
+                  <div class="flex items-center gap-1">
+                    <button type="button" data-tools-filter="all" class="wc-tf-btn px-2 py-1 rounded-md font-semibold bg-slate-900 text-white">全部</button>
+                    <button type="button" data-tools-filter="running" class="wc-tf-btn px-2 py-1 rounded-md font-medium text-slate-600 hover:bg-slate-100">运行中</button>
+                    <button type="button" data-tools-filter="approval" class="wc-tf-btn px-2 py-1 rounded-md font-medium text-slate-600 hover:bg-slate-100">待审批</button>
+                  </div>
                 </div>
 
                 <div id="wc-tools-list" class="max-h-[42%] overflow-y-auto divide-y divide-slate-100 border-b border-slate-200 text-xs"></div>

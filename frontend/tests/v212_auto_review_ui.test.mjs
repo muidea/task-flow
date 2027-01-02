@@ -2472,6 +2472,7 @@ test('v2.12 F-05 & F-06: terminal cards render escaped findings and session_key+
 
   // renderToolsPane selects each session's duplicate exec_id independently via data-exec-session.
   state.liveConsole.toolsPaneOpen = true;
+  state.liveConsole.toolsScope = 'all';
   hooks.renderToolsPane();
   const listHtml = domById.get('wc-tools-list').innerHTML;
   assert.ok(listHtml.includes('data-select-exec="dup-call-1" data-exec-session="main"'));
@@ -4604,12 +4605,26 @@ test('v2.12 Plan B FE-1..FE-6: auto-expand evidence, strict Guard Runner chip, s
   assert.equal(mainCardHtml.includes('正在执行客观门禁校验'), false);
   assert.ok(mainCardHtml.includes('正在执行 1 项工具/命令（已完成 4 项）...'));
 
-  // FE-6: tools badge renders 本轮 X · 共 Y when cached executions exceed current turn tools.
+  // FE-6: tools badge distinguishes cross-session cache (当前 X · 共 Y) and same-session multi-turn cache (本轮 X · 共 Y).
   const toolsBadge = domById.get('wc-tools-badge');
   state.liveConsole.executions = state.liveConsole.executions.map(e => ({ ...e, status: 'completed' }));
   hooks.renderWorkspaceConsoleControls();
+  assert.equal(toolsBadge.textContent, '当前 5 · 共 10');
+  assert.ok(toolsBadge.title.includes('当前会话 5 项工具/命令'));
+  const prevDetail = state.liveConsole.detail;
+  state.liveConsole.detail = {
+    ...(prevDetail || {}),
+    active_review_cycle: {
+      cycle_id: 'RCY-PB-2',
+      source_session_key: 'main',
+      current_review_session_key: reviewSk,
+      status: 'REVIEWING',
+    },
+  };
+  hooks.renderWorkspaceConsoleControls();
   assert.equal(toolsBadge.textContent, '本轮 5 · 共 10');
   assert.ok(toolsBadge.title.includes('当前轮次 5 项工具/命令'));
+  state.liveConsole.detail = prevDetail;
 });
 
 test('v2.12 convergence-first unbounded auto-review meta, prompt parser, and console rendering', () => {

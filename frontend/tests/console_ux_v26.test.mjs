@@ -2878,7 +2878,7 @@ test('openLiveConsole does not force ACTIVE empty snapshot into PTY and #wc-pty-
   await app.openLiveConsole('WS-7B3BC7');
   assert.equal(app.state.liveConsole.channel, 'idle');
   assert.equal(domById.get('wc-composer-input').disabled, false);
-  assert.equal(domById.get('wc-composer-prefix').textContent, 'ACP >');
+  assert.equal(domById.get('wc-composer-prefix').textContent, '→ main · 发送');
   assert.equal(domById.get('wc-pty-controls').classList.contains('hidden'), true);
 
   // (2) Re-entering same workspace preserves user-selected 'acp' channel when no PTY item is active

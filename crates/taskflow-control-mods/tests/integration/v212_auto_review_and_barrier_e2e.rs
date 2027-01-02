@@ -10962,3 +10962,233 @@ async fn v212_e2e_stale_node_quiesce_rejected_and_multiturn_session_idle_no_roll
     tunnel_guard.shutdown().await;
     let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v212_e2e_controlled_subsession_turn_guardrail_blocks_ordinary_turns_and_allows_review_supplement()
+ {
+    Box::pin(
+        v212_e2e_controlled_subsession_turn_guardrail_blocks_ordinary_turns_and_allows_review_supplement_inner(),
+    )
+    .await;
+}
+
+async fn v212_e2e_controlled_subsession_turn_guardrail_blocks_ordinary_turns_and_allows_review_supplement_inner()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (handle, ctrl_url, db_url) = start_control(tmp.path(), 1).await;
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let client = no_proxy_client();
+    let (st, tunnel_guard) = spawn_mock_agent_tunnel(&client, &ctrl_url, "node-v212-1a").await;
+
+    let ws = create_ws_with_override(
+        &client,
+        &ctrl_url,
+        "v212-1a-guardrail",
+        AutoReviewMode::Off,
+        vec![],
+    )
+    .await;
+    let sha1 = "e".repeat(40);
+    st.set_git(&sha1, "fp-1a-1", None);
+
+    // Seed workspace binding with a main turn.
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "seed main 1a".into(),
+            target_node_id: Some("node-v212-1a".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (ws_bound, _main_it) =
+        wait_for_running_item(&client, &ctrl_url, &ws.workspace_id, None).await;
+    let orch_tok = repo.derive_orchestrator_token(&ws.workspace_id);
+
+    // 1. Read-only review-* session must always reject ordinary turns with 409.
+    let rev_st = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "direct msg to review session".into(),
+            session_key: Some("review-abc123".into()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(rev_st, StatusCode::CONFLICT);
+
+    // 2. Create a real managed controlled sub-* subsession (standby, not yet destroyed).
+    let created: taskflow_proto::CreateManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .bearer_auth(&orch_tok)
+        .json(&taskflow_proto::CreateManagedSubsessionRequest {
+            title: "Controlled Slice 1A".into(),
+            goal: "Verify 1A turn guardrail".into(),
+            prompt: "Inspect controlled boundary".into(),
+            context_brief: Some("# Brief".into()),
+            context_files: vec![],
+            agent_profile: Some("agy".into()),
+            model: None,
+            thought_level: None,
+            permission_mode: None,
+            trigger_immediately: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sub_sk = created.subsession.session_key.clone();
+    let sub_item_id = created.subsession.item_id.clone();
+
+    // Without a matching blocking review cycle, ordinary queue & append turns MUST be 409.
+    let q_st = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "sneak turn into queue".into(),
+            session_key: Some(sub_sk.clone()),
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(q_st, StatusCode::CONFLICT);
+
+    let app_st = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "sneak append into active".into(),
+            session_key: Some(sub_sk.clone()),
+            append_if_active: true,
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(app_st, StatusCode::CONFLICT);
+
+    // 3. Seed blocking AWAITING_HUMAN review owned by this controlled subsession.
+    let sub_it = repo.get_task_item(&sub_item_id).await.unwrap();
+    let now_rfc = chrono::Utc::now().to_rfc3339();
+    repo.create_review_cycle_if_clear(&WorkspaceReviewCycle {
+        cycle_id: "RCY-1A-SUB".into(),
+        workspace_id: ws.workspace_id.clone(),
+        source_kind: WorkspaceReviewSourceKind::WorkTask,
+        source_task_id: sub_it.task_id.clone(),
+        source_item_id: sub_it.item_id.clone(),
+        source_session_key: sub_sk.clone(),
+        source_draft_id: None,
+        status: WorkspaceReviewCycleStatus::AwaitingHuman,
+        trigger_tier: ReviewTriggerTier::Tier2,
+        trigger_reasons: vec!["1A review supplement test".into()],
+        review_base_commits: BTreeMap::from([("workspace".to_string(), sha1.clone())]),
+        review_target_commits: BTreeMap::from([("workspace".to_string(), sha1.clone())]),
+        dirty_fingerprint_before: Some("fp-1a-1".into()),
+        current_review_item_id: None,
+        current_review_session_key: Some("review-1a-rcy".into()),
+        current_remediate_item_id: None,
+        remediate_round: 1,
+        max_remediate_rounds: 1,
+        total_auto_rounds_used: 1,
+        max_total_auto_rounds: 0,
+        last_verdict: Some(ReviewVerdict::NeedsFix),
+        last_p0_count: 0,
+        last_p1_count: 1,
+        last_p2_count: 0,
+        initial_p0_count: 0,
+        initial_p1_count: 1,
+        initial_p2_count: 0,
+        round_metrics: Vec::new(),
+        findings: vec![],
+        escalation_reason: Some("awaiting human".into()),
+        last_summary: None,
+        supplemental_notes: vec![],
+        finding_decisions: vec![],
+        barrier_released: false,
+        expected_epoch: ws_bound.workspace.current_epoch,
+        context_revision: ws_bound.workspace.context_revision,
+        created_at: now_rfc.clone(),
+        updated_at: now_rfc,
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+
+    // Ordinary non-append turn MUST still be rejected with 409.
+    let ordinary_st = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "ordinary turn during review".into(),
+            session_key: Some(sub_sk.clone()),
+            append_if_active: false,
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(ordinary_st, StatusCode::CONFLICT);
+
+    // Review supplement (`append_if_active: true`) MUST succeed with APPENDED_REVIEW_NOTE.
+    let ok_resp: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "supplemental review constraint".into(),
+            session_key: Some(sub_sk.clone()),
+            append_if_active: true,
+            queue_if_busy: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.dispatched_action, "APPENDED_REVIEW_NOTE");
+
+    tunnel_guard.shutdown().await;
+    let _ = handle.shutdown_checked(ShutdownOptions::default()).await;
+}

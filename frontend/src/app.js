@@ -756,6 +756,14 @@ const state = {
     _clearedBeforeSeq: 0,
     _minRetainedChunkSeq: 0,
     _subSessionsCollapsed: false,
+    _reviewBarrierExpanded: false,
+    _queueShowAll: false,
+    toolsScope: 'current',
+    draftBySession: {},
+    scrollBySession: {},
+    _uiFoldBySession: {},
+    _unreadSessions: {},
+    _pendingScrollToReviewCycleId: null,
     detail: null,
     snapshot: null,
     sse: null,
@@ -10768,7 +10776,13 @@ async function handleConsoleQueueWithdrawAction(btn, restoreToComposer = false) 
         restorePromptIntoComposer(norm.text, uploadedRefsToPendingAtts(norm.attachments));
         restored = true;
       }
-      toast(restored ? '已撤回该排队指令到输入框' : '已撤销该排队指令');
+      toast(
+        restored
+          ? `已撤回该排队指令到 ${norm.sessionKey} 输入框`
+          : restoreToComposer && lc.sessionKey !== norm.sessionKey
+            ? `已撤销 ${norm.sessionKey} 的排队指令（保留当前输入框草稿）`
+            : '已撤销该排队指令'
+      );
     } catch (err) {
       if (state.liveConsole === lc && lc.wsId === wsId) {
         void refreshConsoleQueuedTurnsAsync(wsId);
@@ -10814,7 +10828,13 @@ async function handleConsoleQueueWithdrawAction(btn, restoreToComposer = false) 
     restored = true;
   }
   renderConsoleOutput();
-  toast(restored ? '已撤回该排队指令到输入框' : '已撤销该排队指令');
+  toast(
+    restored
+      ? `已撤回该排队指令到 ${norm.sessionKey} 输入框`
+      : restoreToComposer && lc.sessionKey !== norm.sessionKey
+        ? `已撤销 ${norm.sessionKey} 的排队指令（保留当前输入框草稿）`
+        : '已撤销该排队指令'
+  );
 }
 
 const ACP_STALLED_SILENCE_SEC = 180;
@@ -11672,6 +11692,22 @@ function parseRemediationPromptMeta(rawText, reviewFixMeta) {
     findingIds,
     titles,
     rawPrompt: raw,
+  };
+}
+
+function parseSubsessionReclaimPromptMeta(rawText) {
+  const raw = String(rawText || '').trim();
+  const isManaged = raw.startsWith('[TaskFlow 受控子会话验收通知]');
+  const isDraftReclaim = /^以下临时派生子会话（`draft-\*`）已完成对应草案任务执行/.test(raw);
+  if (!isManaged && !isDraftReclaim) return null;
+  const subIds = Array.from(new Set((raw.match(/SUB-[A-Z0-9-]+/g) || []).slice(0, 6)));
+  const draftIds = Array.from(new Set((raw.match(/DRF-[A-Z0-9-]+/g) || []).slice(0, 6)));
+  return {
+    kind: isManaged ? 'managed' : 'draft',
+    ids: isManaged ? subIds : draftIds,
+    label: isManaged
+      ? '🤖 系统触发 main 验收回收轮（受控子会话）'
+      : '🤖 系统触发 main 验收回收轮（草案子会话）',
   };
 }
 
@@ -13176,6 +13212,28 @@ function ingestSessionUpdate(rec, opts = {}) {
 
   const kind = String(rec.kind || '');
   const payload = rec.payload || {};
+  if (
+    !fromHistory &&
+    lc.open &&
+    skey !== (lc.sessionKey || 'main') &&
+    !isReviewSubsessionKey(skey) &&
+    [
+      'AGENT_MESSAGE_CHUNK',
+      'TOOL_CALL',
+      'TOOL_CALL_UPDATE',
+      'TURN_COMPLETED',
+      'SESSION_CLOSED',
+      'APPROVAL_REQUEST',
+    ].includes(kind)
+  ) {
+    lc._unreadSessions = lc._unreadSessions && typeof lc._unreadSessions === 'object'
+      ? lc._unreadSessions
+      : {};
+    if (!lc._unreadSessions[skey]) {
+      lc._unreadSessions[skey] = true;
+      renderConsoleSessionStrip();
+    }
+  }
   if (kind === 'CONFIG_OPTION_UPDATE') {
     const turnIdx = Number(rec.turn_index || 0);
     const slotKey = turnIdx > 0 ? (bucket._activeTurnSlotByIndex?.[turnIdx] ?? turnIdx) : 0;
@@ -17043,8 +17101,10 @@ function renderWorkspaceConsoleControls() {
   document.getElementById('wc-more-complete-session')?.classList.toggle('hidden', !canCompleteSession);
 
   // Tools button & count badge
-  const runCnt = lc.executions.filter(e => e.status === 'running').length;
-  const appCnt = lc.executions.filter(e => e.status === 'awaiting_approval').length;
+  const allExecs = Array.isArray(lc.executions) ? lc.executions : [];
+  const curScopeExecs = getConsoleExecutionsForScope(lc, 'current');
+  const runCnt = allExecs.filter(e => e.status === 'running').length;
+  const appCnt = allExecs.filter(e => e.status === 'awaiting_approval').length;
   document.getElementById('wc-tools-dot')?.classList.toggle('hidden', runCnt === 0);
   const badgeEl = document.getElementById('wc-tools-badge');
   if (badgeEl) {
@@ -17066,12 +17126,15 @@ function renderWorkspaceConsoleControls() {
         : null;
       const curTurnToolCnt =
         curVisIdx != null ? Number(curBucket.turns[curVisIdx]?.execIds?.length || 0) : 0;
-      if (curTurnToolCnt > 0 && lc.executions.length > curTurnToolCnt) {
-        badgeEl.textContent = `本轮 ${curTurnToolCnt} · 共 ${lc.executions.length}`;
-        badgeEl.title = `当前轮次 ${curTurnToolCnt} 项工具/命令 · 当前会话缓存共 ${lc.executions.length} 项`;
+      if (allExecs.length > curScopeExecs.length) {
+        badgeEl.textContent = `当前 ${curScopeExecs.length} · 共 ${allExecs.length}`;
+        badgeEl.title = `当前会话 ${curScopeExecs.length} 项工具/命令 · 全工作区缓存共 ${allExecs.length} 项`;
+      } else if (curTurnToolCnt > 0 && allExecs.length > curTurnToolCnt) {
+        badgeEl.textContent = `本轮 ${curTurnToolCnt} · 共 ${allExecs.length}`;
+        badgeEl.title = `当前轮次 ${curTurnToolCnt} 项工具/命令 · 当前会话缓存共 ${allExecs.length} 项`;
       } else {
-        badgeEl.textContent = String(lc.executions.length);
-        badgeEl.title = `当前会话缓存共 ${lc.executions.length} 项工具/命令`;
+        badgeEl.textContent = String(curScopeExecs.length);
+        badgeEl.title = `当前会话缓存共 ${curScopeExecs.length} 项工具/命令`;
       }
     }
   }
@@ -17086,11 +17149,19 @@ function renderWorkspaceConsoleControls() {
   const inpEl = document.getElementById('wc-composer-input');
   const submitBtn = document.getElementById('wc-composer-submit');
   const stopBtn = document.getElementById('wc-stop-turn-btn');
+  const formEl = document.getElementById('wc-composer-form');
+  const guardrailEl = document.getElementById('wc-composer-guardrail');
+  const reviewHintEl = document.getElementById('wc-composer-review-hint');
   if (lc.channel === 'pty') {
+    guardrailEl?.classList.add('hidden');
+    if (guardrailEl) setInnerHtmlIfChanged(guardrailEl, '');
+    reviewHintEl?.classList.add('hidden');
+    if (reviewHintEl) setInnerHtmlIfChanged(reviewHintEl, '');
+    formEl?.classList.remove('hidden');
     const ptyReady = Boolean(lc.interactive && hasActivePty);
     if (prefixEl) {
       prefixEl.textContent = 'PTY >';
-      prefixEl.className = 'badge-mono text-slate-600 font-bold shrink-0';
+      prefixEl.className = 'badge-mono text-slate-600 font-bold shrink-0 pb-2';
     }
     if (inpEl) {
       inpEl.disabled = !ptyReady;
@@ -17115,13 +17186,81 @@ function renderWorkspaceConsoleControls() {
     }
     stopBtn?.classList.add('hidden');
   } else {
-    if (prefixEl) {
-      prefixEl.textContent = 'ACP >';
-      prefixEl.className = 'badge-mono text-indigo-600 font-bold shrink-0';
-    }
     const st = deriveAcpExecutionStatus();
     const isMigrating = lc.wsStatus === 'MIGRATING';
+    const curSk = String(lc.sessionKey || 'main').trim() || 'main';
+    const lockedSub = isControlledSubsessionComposerLocked(lc, st)
+      ? findActiveManagedSubsessionForConsoleSession(lc, curSk)
+      : null;
+    if (lockedSub) {
+      const subRows = collectWorkspaceSubSessions();
+      const canReclaim = canTriggerConsoleMainReclaim(subRows);
+      const wsCurStatus = getConsoleWorkspace()?.status || lc.wsStatus || '';
+      const canCancel =
+        Boolean(lockedSub.subsession_id) &&
+        !['ACCEPTED', 'CANCELLED', 'DESTROYED'].includes(String(lockedSub.status || '').toUpperCase()) &&
+        !['MIGRATING', 'COMPLETED'].includes(wsCurStatus);
+      formEl?.classList.add('hidden');
+      document.getElementById('wc-composer-attachments')?.classList.add('hidden');
+      document.getElementById('wc-composer-buffer-hint')?.classList.add('hidden');
+      reviewHintEl?.classList.add('hidden');
+      if (reviewHintEl) setInnerHtmlIfChanged(reviewHintEl, '');
+      if (guardrailEl) {
+        guardrailEl.classList.remove('hidden');
+        setInnerHtmlIfChanged(
+          guardrailEl,
+          `<div class="min-w-0">
+             <div class="font-bold text-indigo-950">🔒 受控子会话 <code class="badge-mono">${esc(curSk)}</code> 由 <code>main</code> 主会话统一编排与验收</div>
+             <div class="text-[10.5px] text-indigo-800/90">非评审补充阶段已锁定直接输入，避免绕过串行编排；请返回 <code>main</code> 发指令或通过验收/返工/作废流转。</div>
+           </div>
+           <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+             <button type="button" data-guardrail-act="switch-main" class="px-2.5 py-1 rounded-lg border border-indigo-300 bg-white hover:bg-indigo-50 text-indigo-800 font-semibold text-[11px]">← 返回 main 发指令</button>
+             ${canReclaim ? '<button type="button" data-guardrail-act="trigger-main-reclaim" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-[11px]">✓ 触发 main 验收</button>' : ''}
+             ${canCancel ? `<button type="button" data-guardrail-act="cancel-managed" data-subsession-id="${esc(lockedSub.subsession_id)}" data-session-key="${esc(curSk)}" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold text-[11px]">作废 ✕</button>` : ''}
+           </div>`
+        );
+      }
+      stopBtn?.classList.add('hidden');
+      renderAcpStatusIndicators();
+      renderConsolePromptQueueBar();
+      return;
+    }
+    guardrailEl?.classList.add('hidden');
+    if (guardrailEl) setInnerHtmlIfChanged(guardrailEl, '');
+    formEl?.classList.remove('hidden');
+
     const stageMeta = getConsoleActiveAppendStageMeta(lc, st);
+    const isReviewSupp = isConsoleReviewSupplementContextActive(lc, st);
+    const activeReviewCycle = isReviewSupp ? getConsoleActiveReviewCycleForSupplement(lc) : null;
+    const reviewSk = String(activeReviewCycle?.source_session_key || 'main').trim() || 'main';
+    if (prefixEl) {
+      if (stageMeta.kind === 'review') {
+        prefixEl.textContent = `→ ${curSk} · 评审补充`;
+        prefixEl.className = 'px-2 py-1 mb-1 rounded-md border border-amber-300 bg-amber-50 text-amber-900 badge-mono text-[10.5px] font-bold shrink-0 whitespace-nowrap';
+      } else if (stageMeta.kind === 'active_turn') {
+        prefixEl.textContent = `→ ${curSk} · 轮中追加`;
+        prefixEl.className = 'px-2 py-1 mb-1 rounded-md border border-emerald-300 bg-emerald-50 text-emerald-900 badge-mono text-[10.5px] font-bold shrink-0 whitespace-nowrap';
+      } else if (stageMeta.submitLabel === '加入队列') {
+        prefixEl.textContent = `→ ${curSk} · 入队`;
+        prefixEl.className = 'px-2 py-1 mb-1 rounded-md border border-sky-300 bg-sky-50 text-sky-900 badge-mono text-[10.5px] font-bold shrink-0 whitespace-nowrap';
+      } else {
+        prefixEl.textContent = `→ ${curSk} · 发送`;
+        prefixEl.className = 'px-2 py-1 mb-1 rounded-md border border-indigo-200 bg-indigo-50 text-indigo-800 badge-mono text-[10.5px] font-bold shrink-0 whitespace-nowrap';
+      }
+    }
+    if (reviewHintEl) {
+      if (isReviewSupp && reviewSk !== curSk) {
+        reviewHintEl.classList.remove('hidden');
+        setInnerHtmlIfChanged(
+          reviewHintEl,
+          `<span>💡 当前阻塞评审归属 <strong class="badge-mono">${esc(reviewSk)}</strong>；若要补充评审意见而非排入 <code class="badge-mono">${esc(curSk)}</code> 队列：</span>
+           <button type="button" data-action="wc-carry-draft-to-review" data-session-key="${esc(reviewSk)}" data-cycle-id="${esc(activeReviewCycle?.cycle_id || '')}" class="px-2 py-0.5 rounded-md border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-semibold text-[10.5px]">→ 带草稿切至 ${esc(reviewSk)} 追加</button>`
+        );
+      } else {
+        reviewHintEl.classList.add('hidden');
+        setInnerHtmlIfChanged(reviewHintEl, '');
+      }
+    }
     const attachCap = getConsoleAttachCapability();
     const attachBtn = document.getElementById('wc-composer-attach-btn');
     if (attachBtn) {
@@ -17199,6 +17338,34 @@ function matchesSelectedExec(lc, ex) {
   return true;
 }
 
+function resolveReviewOwnerSessionForExec(lc, sessionKey) {
+  const sk = String(sessionKey || 'main').trim() || 'main';
+  if (!isReviewSubsessionKey(sk)) return sk;
+  const cycles = getConsoleActiveOrUnresolvedReviewCycles(lc?.detail, lc, { matchSession: false });
+  const matched = cycles.find(c => String(c?.current_review_session_key || '').trim() === sk);
+  return matched ? String(matched.source_session_key || 'main').trim() || 'main' : 'main';
+}
+
+function getConsoleExecutionsForScope(lc, scope = null) {
+  const all = Array.isArray(lc?.executions) ? lc.executions : [];
+  const effectiveScope = scope || lc?.toolsScope || 'current';
+  if (effectiveScope === 'all') return all;
+  const curSk = String(lc?.sessionKey || 'main').trim() || 'main';
+  const revKeysForCur = new Set();
+  getConsoleActiveOrUnresolvedReviewCycles(lc?.detail, lc, { matchSession: false }).forEach(c => {
+    if (
+      String(c?.source_session_key || 'main').trim() === curSk &&
+      c?.current_review_session_key
+    ) {
+      revKeysForCur.add(String(c.current_review_session_key).trim());
+    }
+  });
+  return all.filter(ex => {
+    const exSk = String(ex?.session_key || 'main').trim() || 'main';
+    return exSk === curSk || revKeysForCur.has(exSk);
+  });
+}
+
 function renderToolsPane() {
   const lc = state.liveConsole;
   const pane = document.getElementById('wc-tools-pane');
@@ -17206,11 +17373,24 @@ function renderToolsPane() {
   pane.classList.toggle('hidden', !lc.toolsPaneOpen);
   if (!lc.toolsPaneOpen) return;
 
-  const listAll = lc.executions || [];
+  const scope = lc.toolsScope || 'current';
+  const allExecs = Array.isArray(lc.executions) ? lc.executions : [];
+  const curScopeExecs = getConsoleExecutionsForScope(lc, 'current');
+  const listAll = scope === 'all' ? allExecs : curScopeExecs;
   const filtered = listAll.filter(ex => {
     if (lc.toolsFilter === 'running') return ex.status === 'running';
     if (lc.toolsFilter === 'approval') return ex.status === 'awaiting_approval';
     return true;
+  });
+
+  document.querySelectorAll('.wc-ts-btn').forEach(b => {
+    const sc = b.dataset.toolsScope;
+    const act = sc === scope;
+    b.className = act
+      ? 'wc-ts-btn px-2 py-0.5 rounded-md font-semibold bg-white text-slate-900 shadow-xs'
+      : 'wc-ts-btn px-2 py-0.5 rounded-md font-medium text-slate-600 hover:text-slate-900';
+    if (sc === 'current') b.textContent = `当前会话 (${curScopeExecs.length})`;
+    else if (sc === 'all') b.textContent = `全部 (${allExecs.length})`;
   });
 
   document.querySelectorAll('.wc-tf-btn').forEach(b => {
@@ -17232,7 +17412,7 @@ function renderToolsPane() {
   const listEl = document.getElementById('wc-tools-list');
   if (listEl) {
     const listSig =
-      `${lc.toolsFilter}|${lc.selectedExecId || ''}|${lc.selectedExecSessionKey || ''}|` +
+      `${scope}|${lc.toolsFilter}|${lc.selectedExecId || ''}|${lc.selectedExecSessionKey || ''}|` +
       filtered
         .map(
           ex =>
@@ -17244,6 +17424,11 @@ function renderToolsPane() {
       listEl.innerHTML = filtered.length
         ? filtered.map(ex => {
             const sel = matchesSelectedExec(lc, ex);
+            const exSk = String(ex.session_key || 'main').trim() || 'main';
+            const srcBadge =
+              scope === 'all'
+                ? `<span class="badge-mono text-[9.5px] px-1 py-0 rounded ${isReviewSubsessionKey(exSk) ? 'bg-amber-50 border border-amber-200 text-amber-800' : 'bg-indigo-50 border border-indigo-200 text-indigo-700'} shrink-0">${esc(exSk)}</span>`
+                : '';
             const badge = ex.status === 'running'
               ? '<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-semibold text-[10px]">运行中</span>'
               : ex.status === 'awaiting_approval'
@@ -17256,13 +17441,13 @@ function renderToolsPane() {
                       ? '<span class="px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 font-semibold text-[10px]">已中止</span>'
                       : '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold text-[10px]">完成</span>';
             return `
-              <div data-select-exec="${esc(ex.exec_id)}" data-exec-session="${esc(ex.session_key || 'main')}" class="p-2.5 cursor-pointer hover:bg-slate-50 flex items-center justify-between gap-2 ${sel ? 'bg-indigo-50/70 border-l-2 border-indigo-600' : ''}">
+              <div data-select-exec="${esc(ex.exec_id)}" data-exec-session="${esc(exSk)}" class="p-2.5 cursor-pointer hover:bg-slate-50 flex items-center justify-between gap-2 ${sel ? 'bg-indigo-50/70 border-l-2 border-indigo-600' : ''}">
                 <div class="min-w-0">
                   <div class="flex items-center gap-1.5">
                     <span class="badge-mono text-[10px] px-1 py-0.5 rounded bg-slate-100 text-slate-600">${ex.kind === 'command' ? 'CMD' : 'TOOL'}</span>
                     <span class="badge-mono font-semibold text-slate-800 truncate">${esc(ex.name)}</span>
                   </div>
-                  <div class="text-[10px] text-slate-500 truncate mt-0.5">${esc(ex.target || ex.detail || ex.timestamp || '')}</div>
+                  <div class="flex items-center gap-1 text-[10px] text-slate-500 mt-0.5 min-w-0">${srcBadge}<span class="truncate">${esc(ex.target || ex.detail || ex.timestamp || '')}</span></div>
                 </div>
                 <div class="shrink-0">${badge}</div>
               </div>
@@ -17307,16 +17492,20 @@ function renderToolsPane() {
   const outputText = selEx.output || (lc.channel === 'pty' && selEx.kind === 'command'
     ? lc.chunks.map(c => c.text).join('')
     : '(暂无输出内容)');
-  const detailSig = `${selEx.session_key || ''}:${selEx.exec_id}:${selEx.status}:${selEx.turn || 0}:${lc.interactive ? 1 : 0}:${canQuickPreviewTarget ? `${previewTarget.scope}:${previewTarget.path}` : ''}:${outputText.length}:${fnv1a32Hex(outputText)}`;
+  const selSk = String(selEx.session_key || 'main').trim() || 'main';
+  const jumpOwnerSk = resolveReviewOwnerSessionForExec(lc, selSk);
+  const showJumpOwner = lc.channel === 'acp' && jumpOwnerSk !== (lc.sessionKey || 'main');
+  const detailSig = `${selSk}:${selEx.exec_id}:${selEx.status}:${selEx.turn || 0}:${lc.interactive ? 1 : 0}:${showJumpOwner ? jumpOwnerSk : ''}:${canQuickPreviewTarget ? `${previewTarget.scope}:${previewTarget.path}` : ''}:${outputText.length}:${fnv1a32Hex(outputText)}`;
   if (detailEl._toolDetailSig === detailSig) return;
   detailEl._toolDetailSig = detailSig;
   detailEl.innerHTML = `
     <div class="px-3.5 py-2 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
       <div class="min-w-0">
         <div class="badge-mono font-bold text-slate-900 truncate">${esc(selEx.name)}</div>
-        <div class="text-slate-500 truncate">${esc(selEx.target || selEx.detail || '')} · Turn #${selEx.turn || 0}</div>
+        <div class="text-slate-500 truncate">${esc(selSk)} · ${esc(selEx.target || selEx.detail || '')} · Turn #${selEx.turn || 0}</div>
       </div>
       <div class="flex items-center gap-1.5 shrink-0">
+        ${showJumpOwner ? `<button type="button" data-action="wc-switch-session-direct" data-session-key="${esc(jumpOwnerSk)}" class="px-2 py-1 rounded border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 font-semibold">→ 前往 ${esc(jumpOwnerSk)}</button>` : ''}
         ${canQuickPreviewTarget ? `<button type="button" data-action="wc-open-ws-file" data-ws-id="${esc(lc.wsId)}" data-scope="${esc(previewTarget.scope)}" data-path="${esc(previewTarget.path)}" data-source="${esc(previewTarget.source)}" class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold">实时预览</button>` : ''}
         ${selEx.status === 'running' && lc.interactive ? '<button type="button" data-action="wc-interrupt-turn" class="px-2 py-1 rounded bg-rose-600 text-white font-semibold">中断执行</button>' : ''}
       </div>
@@ -17520,8 +17709,13 @@ function renderAcpTurnCard(turn) {
   const remPromptMeta = parseRemediationPromptMeta(cleanUserText, reviewFixMeta);
   const draftFollowupMeta =
     !autoFixMeta && !reviewFixMeta ? parseDraftFollowupPromptMeta(cleanUserText) : null;
+  const reclaimPromptMeta =
+    !autoFixMeta && !reviewFixMeta && !draftFollowupMeta
+      ? parseSubsessionReclaimPromptMeta(cleanUserText)
+      : null;
   const isRemPromptOpen = Boolean(lc._openReviewDetails?.[`rem-prompt-${turn.turnIndex}`]);
   const isDraftFollowupOpen = Boolean(lc._openReviewDetails?.[`draft-followup-${turn.turnIndex}`]);
+  const isReclaimPromptOpen = Boolean(lc._openReviewDetails?.[`reclaim-prompt-${turn.turnIndex}`]);
   const userHeaderHtml = autoFixMeta
     ? `<div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
           <span class="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 font-semibold">🛡 门禁自动修复 ${esc(String(autoFixMeta.round))}/${esc(String(autoFixMeta.maxRounds))}</span>
@@ -17549,6 +17743,12 @@ function renderAcpTurnCard(turn) {
               <span>${esc(draftFollowupMeta.isAuto ? '系统自动触发' : '补充触发')} · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</span>
               ${canRecallActive ? `<button type="button" data-action="wc-recall-turn" data-turn="${esc(String(cardSlotKey))}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold" title="中止当前轮并将原指令与附件回填输入框">↩ 撤回编辑</button>` : ''}
             </div>`
+        : reclaimPromptMeta
+          ? `<div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
+                <span class="px-1.5 py-0.5 rounded bg-violet-100 border border-violet-300 text-violet-900 font-semibold">🤖 子会话验收回收</span>
+                ${reclaimPromptMeta.ids.slice(0, 3).map(id => `<span class="px-1.5 py-0.5 rounded bg-violet-50 border border-violet-200 text-violet-700 font-semibold">${esc(id)}</span>`).join('')}
+                <span>系统自动触发 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</span>
+              </div>`
         : `<div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
               ${turn.replayedAfterQuiesce ? `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-semibold" title="节点静默中断后自动恢复重试，已合并重复提示">↻ 中断恢复重试${turn.replayCount > 1 ? ` ×${esc(String(turn.replayCount))}` : ''}</span>` : ''}
               <span>我 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</span>
@@ -17585,6 +17785,14 @@ function renderAcpTurnCard(turn) {
                  <div class="mt-1.5 pt-1.5 border-t border-sky-200/70 leading-relaxed whitespace-pre-wrap break-words text-[11px] text-sky-950">${esc(cleanUserText)}</div>
                </details>
              </div>`
+          : reclaimPromptMeta
+            ? `<div class="wc-reclaim-compact px-3.5 py-2 rounded-2xl rounded-tr-sm bg-violet-50 border border-violet-200 text-violet-950 shadow-sm text-[11.5px] space-y-1">
+                 <div class="font-medium text-violet-950">${esc(reclaimPromptMeta.label)}${reclaimPromptMeta.ids.length ? ` · ${esc(reclaimPromptMeta.ids.join(', '))}` : ''}</div>
+                 <details data-review-detail="reclaim-prompt-${turn.turnIndex}" ${isReclaimPromptOpen ? 'open' : ''}>
+                   <summary class="cursor-pointer select-none text-[10.5px] font-medium text-violet-700 hover:underline">查看完整验收通知</summary>
+                   <div class="mt-1.5 pt-1.5 border-t border-violet-200/70 leading-relaxed whitespace-pre-wrap break-words text-[11px] text-violet-950">${esc(cleanUserText)}</div>
+                 </details>
+               </div>`
           : `<div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-indigo-600 text-white shadow-sm leading-relaxed whitespace-pre-wrap break-words">${esc(cleanUserText)}</div>`
     : '';
   const userHtml = cleanUserText || turnAtts.length || isAnyAutoFix ? `
@@ -17989,12 +18197,44 @@ function renderConsolePromptQueueBar() {
   const lc = state.liveConsole;
   const bar = document.getElementById('wc-prompt-queue-bar');
   if (!bar) return;
-  const visible = getVisibleConsoleQueuedItems(lc);
-  if (!lc.open || lc.channel !== 'acp' || visible.length === 0) {
+  const curSk = String(lc?.sessionKey || 'main').trim() || 'main';
+  const allQueued = Array.isArray(lc?.queuedPrompts) ? lc.queuedPrompts : [];
+  const allEntries = allQueued.map((raw, origIdx) => ({
+    raw,
+    norm: normalizeQueuedPromptItem(raw),
+    origIdx,
+  }));
+  const localVisible = allEntries.filter(e => (e.norm.sessionKey || 'main') === curSk);
+  const otherEntries = allEntries.filter(e => (e.norm.sessionKey || 'main') !== curSk);
+  const showAll = Boolean(lc._queueShowAll);
+  if (!lc.open || lc.channel !== 'acp' || (localVisible.length === 0 && otherEntries.length === 0)) {
     bar.classList.add('hidden');
     setInnerHtmlIfChanged(bar, '');
     return;
   }
+  if (localVisible.length === 0 && otherEntries.length > 0 && !showAll) {
+    const countsBySk = new Map();
+    otherEntries.forEach(e => {
+      const sk = String(e.norm.sessionKey || 'main').trim() || 'main';
+      countsBySk.set(sk, (countsBySk.get(sk) || 0) + 1);
+    });
+    const summaryText = Array.from(countsBySk.entries())
+      .map(([sk, n]) => `${sk}: ${n}`)
+      .join(', ');
+    bar.classList.remove('hidden');
+    setInnerHtmlIfChanged(
+      bar,
+      `<div class="flex flex-wrap items-center justify-between gap-2">
+         <div class="flex items-center gap-2 font-semibold text-indigo-950">
+           <span>⏳ 其他会话有 ${otherEntries.length} 条排队</span>
+           <span class="badge-mono text-[10px] font-normal text-indigo-700">(${esc(summaryText)})</span>
+         </div>
+         <button type="button" data-action="wc-toggle-queue-all" class="px-2 py-0.5 rounded-md border border-indigo-200 bg-white hover:bg-indigo-100 text-indigo-700 font-semibold text-[10.5px]">查看全部队列 ▾</button>
+       </div>`
+    );
+    return;
+  }
+  const visible = showAll ? allEntries : localVisible;
   const hasSel = visible.some(v => v.origIdx === lc.selectedQueueIdx);
   if (!hasSel) {
     lc.selectedQueueIdx = visible[0].origIdx;
@@ -18024,31 +18264,41 @@ function renderConsolePromptQueueBar() {
   const selItem = visible.find(v => v.origIdx === lc.selectedQueueIdx) || visible[0];
   const selDisplayPos = visible.indexOf(selItem);
   const selIsDispatching = selItem.norm.status === 'DISPATCHING';
+  const selIsOtherSession = (selItem.norm.sessionKey || 'main') !== curSk;
   const canPromoteSelected =
     canPromoteBase &&
+    !selIsOtherSession &&
     !isClosureTransition &&
     !isAppendBlockedByTurn &&
     !selIsDispatching &&
     !lc._sendingTurn &&
     !promotingThisWs;
-  const queueBarCaption = isReviewBarrier
-    ? '评审完成后将按序自动提交，也可点「立即提交」自动追加为当前评审/收口补充信息'
-    : isClosureTransition
-      ? '当前任务正在收尾/评估门禁，收尾通过后将按序自动调度，不会并发启动'
-      : isAppendBlockedByTurn
-        ? esc(activeAppendBlockReason)
-        : acpSt?.code === 'blocked'
-          ? '当前工作区受阻，待处理或恢复后再按序调度队列任务'
-          : acpSt?.code === 'paused'
-            ? '当前工作区已暂停，恢复后再按序调度队列任务'
-            : '当前轮完成后将按序自动提交，也可点「立即提交」自动追加到当前执行阶段';
+  const queueBarCaption = showAll
+    ? '当前显示全工作区所有会话排队项（工作区单槽串行）'
+    : isReviewBarrier
+      ? '评审完成后将按序自动提交，也可点「立即提交」自动追加为当前评审/收口补充信息'
+      : isClosureTransition
+        ? '当前任务正在收尾/评估门禁，收尾通过后将按序自动调度，不会并发启动'
+        : isAppendBlockedByTurn
+          ? esc(activeAppendBlockReason)
+          : acpSt?.code === 'blocked'
+            ? '当前工作区受阻，待处理或恢复后再按序调度队列任务'
+            : acpSt?.code === 'paused'
+              ? '当前工作区已暂停，恢复后再按序调度队列任务'
+              : '当前轮完成后将按序自动提交，也可点「立即提交」自动追加到当前执行阶段';
 
   const rowsHtml = visible.map(({ raw, norm, origIdx }, visIdx) => {
     const isDispatching = norm.status === 'DISPATCHING';
     const isFailed = norm.status === 'FAILED';
     const isPromotingRow = Boolean(norm.queueId && promotingEntry?.queueId === norm.queueId);
     const isSelected = origIdx === lc.selectedQueueIdx;
+    const rowSk = String(norm.sessionKey || 'main').trim() || 'main';
+    const isOtherRow = rowSk !== curSk;
     const canPromoteRow = canPromoteBase && !isDispatching && !lc._sendingTurn;
+    const rowPromoteDisabled = disablePromoteNow || isOtherRow;
+    const rowPromoteTitle = isOtherRow
+      ? ` title="归属会话 ${esc(rowSk)}（非当前会话），请先切换或等待自动按序调度"`
+      : promoteTitleAttr;
     const canPinRow = Boolean(norm.queueId && !isDispatching && (visIdx > 0 || isFailed));
     const rowLocked = isDispatching || isPromotingRow;
     const preview = formatQueuedPromptSummary(raw);
@@ -18056,6 +18306,9 @@ function renderConsolePromptQueueBar() {
     const tooltipTitle = isFailed && norm.lastError ? `${titleRaw} — ${norm.lastError}` : titleRaw;
     const qidAttr = norm.queueId ? `data-queue-id="${esc(norm.queueId)}"` : '';
     const badges = [
+      showAll
+        ? `<span class="px-1.5 py-0.5 rounded badge-mono ${isOtherRow ? 'bg-slate-100 text-slate-600 border border-slate-300' : 'bg-indigo-100 text-indigo-800 border border-indigo-200'} text-[10px] font-semibold shrink-0">${esc(rowSk)}</span>`
+        : '',
       isDispatching
         ? '<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200 text-[10px] font-semibold shrink-0">⚡ 派发中</span>'
         : '',
@@ -18075,16 +18328,18 @@ function renderConsolePromptQueueBar() {
       <div data-action="wc-select-queue" data-idx="${origIdx}" ${qidAttr} class="flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer transition ${
         isDispatching || isFailed
           ? 'border-rose-200 bg-rose-50 text-rose-900'
-          : isSelected
-            ? 'border-indigo-400 bg-white ring-1 ring-indigo-200 text-slate-900'
-            : 'border-indigo-100 bg-white/75 hover:bg-white text-slate-700'
+          : isOtherRow
+            ? 'border-dashed border-slate-300 bg-slate-50/90 text-slate-700'
+            : isSelected
+              ? 'border-indigo-400 bg-white ring-1 ring-indigo-200 text-slate-900'
+              : 'border-indigo-100 bg-white/75 hover:bg-white text-slate-700'
       }">
         <input type="radio" name="wc-queue-sel" ${isSelected ? 'checked' : ''} tabindex="-1" class="accent-indigo-600 shrink-0 pointer-events-none" />
         <span class="badge-mono text-[10px] font-bold shrink-0 ${isDispatching || isFailed ? 'text-rose-700' : 'text-indigo-700'}">#${visIdx + 1}</span>
         ${badges}
         <span class="flex-1 min-w-0 truncate" title="${esc(tooltipTitle)}">${esc(preview)}</span>
         <div class="flex items-center gap-1.5 shrink-0">
-          ${canPromoteRow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${origIdx}" ${qidAttr}${promoteTitleAttr} ${disablePromoteNow ? 'disabled' : ''} class="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[10px]">立即提交</button>` : ''}
+          ${canPromoteRow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${origIdx}" ${qidAttr}${rowPromoteTitle} ${rowPromoteDisabled ? 'disabled' : ''} class="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[10px]">立即提交</button>` : ''}
           ${canPinRow ? `<button type="button" data-action="wc-promote-queue" data-idx="${origIdx}" ${qidAttr} ${promotingThisWs ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-indigo-50 disabled:opacity-45 disabled:cursor-not-allowed text-indigo-700 text-[10px]">${isFailed ? '重试置顶' : '置顶'}</button>` : ''}
           <button type="button" data-action="wc-edit-queue" data-idx="${origIdx}" ${qidAttr} ${rowLocked ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-45 disabled:cursor-not-allowed text-indigo-700 text-[10px]">↩ 撤回编辑</button>
           <button type="button" data-action="wc-cancel-queue" data-idx="${origIdx}" ${qidAttr} ${rowLocked ? 'disabled' : ''} class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-rose-50 disabled:opacity-45 disabled:cursor-not-allowed text-rose-600 text-[10px]">撤销</button>
@@ -18092,6 +18347,11 @@ function renderConsolePromptQueueBar() {
       </div>
     `;
   }).join('');
+
+  const toggleAllBtn =
+    otherEntries.length > 0 || showAll
+      ? `<button type="button" data-action="wc-toggle-queue-all" class="px-2 py-1 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-100 text-indigo-700 font-semibold text-[10.5px]">${showAll ? '仅看当前会话 ▴' : `其他会话 +${otherEntries.length} ▾`}</button>`
+      : '';
 
   bar.classList.remove('hidden');
   setInnerHtmlIfChanged(
@@ -18103,7 +18363,8 @@ function renderConsolePromptQueueBar() {
         <span class="text-[10px] font-normal text-indigo-700">${queueBarCaption}</span>
       </div>
       <div class="flex items-center gap-1.5 shrink-0">
-        <button type="button" data-action="wc-send-selected-queue-now"${promoteTitleAttr} ${canPromoteSelected ? '' : 'disabled'} class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[11px]">
+        ${toggleAllBtn}
+        <button type="button" data-action="wc-send-selected-queue-now"${selIsOtherSession ? ' title="所选项归属其他会话，请先切换会话"' : promoteTitleAttr} ${canPromoteSelected ? '' : 'disabled'} class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[11px]">
           ${selIsDispatching ? '派发中...' : `⚡ 立即提交所选 (#${selDisplayPos + 1})`}
         </button>
       </div>
@@ -18129,6 +18390,7 @@ function renderConsoleOutput() {
   syncWorkspaceConsoleHeaderMeta();
   renderWorkspaceConsoleControls();
   renderConsoleBanner();
+  renderConsoleSessionStrip();
   renderConsoleReviewBarrierBar();
   renderConsoleQueuedItemsBar();
   renderConsoleSubSessionsBar();
@@ -18926,6 +19188,7 @@ function syncLiveConsoleInteractiveState() {
   }
   renderWorkspaceConsoleControls();
   renderConsoleBanner();
+  renderConsoleSessionStrip();
   renderConsoleReviewBarrierBar();
   renderConsoleQueuedItemsBar();
   renderConsoleSubSessionsBar();
@@ -19006,21 +19269,54 @@ function upsertConsoleSnapshotSessionStatus(lc, sessionKey, status, rec = null) 
 async function switchConsoleSession(sessionKey) {
   const key = String(sessionKey || 'main').trim() || 'main';
   const lc = state.liveConsole;
+  const oldKey = String(lc?.sessionKey || 'main').trim() || 'main';
   const targetWsId = lc?.wsId;
   const seq = (lc._sessionSwitchSeq = (lc._sessionSwitchSeq || 0) + 1);
   document.getElementById('wc-new-session-box')?.classList.add('hidden');
+  const pendingBeforeCancel = lc._pendingSubmit;
+  const restoredPendingSubmit = Boolean(
+    pendingBeforeCancel &&
+      (pendingBeforeCancel.text ||
+        (Array.isArray(pendingBeforeCancel.pendingAtts) &&
+          pendingBeforeCancel.pendingAtts.length > 0))
+  );
   cancelPendingAcpSubmit({ restore: true, silent: false });
+  if (oldKey !== key) {
+    const curVp = document.getElementById('wc-primary-viewport');
+    if (curVp) {
+      lc.scrollBySession = lc.scrollBySession && typeof lc.scrollBySession === 'object' ? lc.scrollBySession : {};
+      lc.scrollBySession[oldKey] = curVp.scrollTop;
+    }
+    lc._uiFoldBySession = lc._uiFoldBySession && typeof lc._uiFoldBySession === 'object' ? lc._uiFoldBySession : {};
+    lc._uiFoldBySession[oldKey] = {
+      _openThoughts: { ...(lc._openThoughts || {}) },
+      _openSysCtx: { ...(lc._openSysCtx || {}) },
+      _openHarvest: { ...(lc._openHarvest || {}) },
+      _openTurnGuards: { ...(lc._openTurnGuards || {}) },
+      _openTurnGuardsSkipped: { ...(lc._openTurnGuardsSkipped || {}) },
+      _expandedExecTurns: { ...(lc._expandedExecTurns || {}) },
+    };
+    if (!restoredPendingSubmit) {
+      saveConsoleSessionDraft(lc, oldKey);
+    }
+  }
   resetAcpTurnTimingState();
-  lc._openThoughts = {};
-  lc._openSysCtx = {};
-  lc._openHarvest = {};
-  lc._openTurnGuards = {};
-  lc._openTurnGuardsSkipped = {};
-  lc._expandedExecTurns = {};
+  const restoredFold = lc._uiFoldBySession?.[key] || {};
+  lc._openThoughts = { ...(restoredFold._openThoughts || {}) };
+  lc._openSysCtx = { ...(restoredFold._openSysCtx || {}) };
+  lc._openHarvest = { ...(restoredFold._openHarvest || {}) };
+  lc._openTurnGuards = { ...(restoredFold._openTurnGuards || {}) };
+  lc._openTurnGuardsSkipped = { ...(restoredFold._openTurnGuardsSkipped || {}) };
+  lc._expandedExecTurns = { ...(restoredFold._expandedExecTurns || {}) };
+  lc._reviewBarrierExpanded = false;
+  if (lc._unreadSessions) delete lc._unreadSessions[key];
   lc._urgentInterrupting = false;
   lc._urgentSeq = (lc._urgentSeq || 0) + 1;
   lc.sessionKey = key;
   ensureSessionBucket(key);
+  if (oldKey !== key && !restoredPendingSubmit) {
+    restoreConsoleSessionDraft(lc, key);
+  }
   if (targetWsId) {
     await loadSessionHistoryIntoConsole(targetWsId, key);
   }
@@ -19060,11 +19356,25 @@ async function switchConsoleSession(sessionKey) {
   lc._customModelInputOpen = false;
   renderWorkspaceConsoleControls();
   renderConsoleOutput();
+  renderConsoleSessionStrip();
   renderConsoleSubSessionsBar();
   syncWorkspaceConsoleHeaderMeta();
   renderAcpStatusIndicators();
   renderConsoleReviewBarrierBar();
-  renderConsoleQueuedItemsBar();
+  renderConsolePromptQueueBar();
+  const afterVp = document.getElementById('wc-primary-viewport');
+  const pendingCycleId = lc._pendingScrollToReviewCycleId;
+  if (pendingCycleId) {
+    lc._pendingScrollToReviewCycleId = null;
+    const card = Array.from(document.querySelectorAll('[data-review-card]') || []).find(
+      el => el.getAttribute('data-review-card') === pendingCycleId
+    );
+    if (card && typeof card.scrollIntoView === 'function') {
+      card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  } else if (afterVp && typeof lc.scrollBySession?.[key] === 'number') {
+    afterVp.scrollTop = lc.scrollBySession[key];
+  }
   if (targetWsId && lc.channel === 'acp' && lc.agentProfile) {
     void fetchWorkspaceAcpProfileOptionsAsync(targetWsId, lc.agentProfile);
   }
@@ -19479,6 +19789,254 @@ function canTriggerConsoleMainReclaim(rows = null) {
   );
 }
 
+function revokeDraftBySessionPreviewUrls(draftMap) {
+  if (!draftMap || typeof draftMap !== 'object') return;
+  Object.values(draftMap).forEach(entry => {
+    if (Array.isArray(entry?.attachments)) {
+      revokeAttachmentPreviewUrls(entry.attachments);
+    }
+  });
+}
+
+function findActiveManagedSubsessionForConsoleSession(lc, sessionKey) {
+  const sk = String(sessionKey || 'main').trim() || 'main';
+  if (sk === 'main') return null;
+  const list = Array.isArray(lc?.detail?.managed_subsessions) ? lc.detail.managed_subsessions : [];
+  return (
+    list.find(
+      sub =>
+        sub &&
+        String(sub.session_key || '').trim() === sk &&
+        !['DESTROYED', 'CANCELLED'].includes(String(sub.status || '').toUpperCase())
+    ) || null
+  );
+}
+
+function isControlledSubsessionComposerLocked(lc, acpSt = null) {
+  if (!lc?.open || lc.channel !== 'acp') return false;
+  const curSk = String(lc.sessionKey || 'main').trim() || 'main';
+  if (!findActiveManagedSubsessionForConsoleSession(lc, curSk)) return false;
+  const st = acpSt || deriveAcpExecutionStatus();
+  if (isConsoleReviewSupplementContextActive(lc, st)) {
+    const activeCycle = getConsoleActiveReviewCycleForSupplement(lc);
+    const reviewSk = String(activeCycle?.source_session_key || 'main').trim() || 'main';
+    if (reviewSk === curSk) return false;
+  }
+  return true;
+}
+
+function saveConsoleSessionDraft(lc, sessionKey) {
+  if (!lc) return;
+  const sk = String(sessionKey || lc.sessionKey || 'main').trim() || 'main';
+  lc.draftBySession = lc.draftBySession && typeof lc.draftBySession === 'object' ? lc.draftBySession : {};
+  const inp = document.getElementById('wc-composer-input');
+  const text = inp ? String(inp.value ?? '') : String(lc.draftBySession[sk]?.text ?? '');
+  const atts = Array.isArray(lc.pendingAttachments) ? [...lc.pendingAttachments] : [];
+  if (!text && atts.length === 0) {
+    delete lc.draftBySession[sk];
+  } else {
+    lc.draftBySession[sk] = { text, attachments: atts };
+  }
+}
+
+function restoreConsoleSessionDraft(lc, sessionKey) {
+  if (!lc) return;
+  const sk = String(sessionKey || 'main').trim() || 'main';
+  const saved = lc.draftBySession?.[sk] || null;
+  const inp = document.getElementById('wc-composer-input');
+  if (inp) {
+    inp.value = saved ? String(saved.text || '') : '';
+    inp.style.height = 'auto';
+    if (inp.value && inp.scrollHeight) {
+      inp.style.height = `${Math.min(140, Math.max(38, inp.scrollHeight))}px`;
+    }
+  }
+  lc.pendingAttachments = Array.isArray(saved?.attachments) ? [...saved.attachments] : [];
+  renderConsoleComposerAttachments();
+}
+
+function sessionHasUnsavedDraft(lc, sessionKey) {
+  const sk = String(sessionKey || 'main').trim() || 'main';
+  if (lc.sessionKey === sk) {
+    const inp = document.getElementById('wc-composer-input');
+    if (inp && String(inp.value || '').trim().length > 0) return true;
+    if (Array.isArray(lc.pendingAttachments) && lc.pendingAttachments.length > 0) return true;
+  }
+  const saved = lc.draftBySession?.[sk];
+  return Boolean(
+    saved &&
+      (String(saved.text || '').trim().length > 0 ||
+        (Array.isArray(saved.attachments) && saved.attachments.length > 0))
+  );
+}
+
+function renderConsoleSessionStrip() {
+  const strip = document.getElementById('wc-session-strip');
+  const selWrap = document.getElementById('wc-session-select-wrap');
+  if (!strip) return;
+  const lc = state.liveConsole;
+  if (!lc?.open || !lc.wsId || lc.channel !== 'acp') {
+    strip.classList.add('hidden');
+    setInnerHtmlIfChanged(strip, '');
+    selWrap?.classList.remove('hidden');
+    return;
+  }
+  const rows = collectWorkspaceSubSessions();
+  if (!rows.length) {
+    strip.classList.add('hidden');
+    setInnerHtmlIfChanged(strip, '');
+    selWrap?.classList.remove('hidden');
+    return;
+  }
+  selWrap?.classList.add('hidden');
+  strip.classList.remove('hidden');
+
+  const curSk = String(lc.sessionKey || 'main').trim() || 'main';
+  const activeRows = rows.filter(r => r.stateCode !== 'closed');
+  const queuedCountBySk = new Map();
+  (Array.isArray(lc.queuedPrompts) ? lc.queuedPrompts : []).forEach(q => {
+    const sk = String(normalizeQueuedPromptItem(q).sessionKey || 'main').trim() || 'main';
+    queuedCountBySk.set(sk, (queuedCountBySk.get(sk) || 0) + 1);
+  });
+  const unreadMap = lc._unreadSessions || {};
+  const mainTurns = resolveSessionDisplayTurnCount('main');
+  const mainQ = queuedCountBySk.get('main') || 0;
+  const mainDraft = sessionHasUnsavedDraft(lc, 'main');
+  const mainUnread = Boolean(unreadMap.main && curSk !== 'main');
+  const mainRunning =
+    (Array.isArray(lc.snapshot?.sessions) &&
+      lc.snapshot.sessions.some(
+        s => s?.session_key === 'main' && String(s.status || '').toUpperCase() === 'RUNNING'
+      )) ||
+    (Array.isArray(lc.detail?.items) &&
+      lc.detail.items.some(
+        it =>
+          !isAutoReviewItem(it) &&
+          it.driver_mode === 'ACP_AGENT' &&
+          (String(it.driver_config?.session_key || 'main').trim() || 'main') === 'main' &&
+          ['RUNNING', 'AWAITING_INPUT'].includes(it.status)
+      ));
+  const blockingCycle = getConsoleActiveOrUnresolvedReviewCycles(lc.detail, lc, {
+    matchSession: false,
+  }).find(c => isReviewCycleBlocking(c));
+  const mainReviewAh =
+    blockingCycle &&
+    String(blockingCycle.source_session_key || 'main').trim() === 'main' &&
+    String(blockingCycle.status || '').toUpperCase() === 'AWAITING_HUMAN';
+  const mainDotCls = mainReviewAh
+    ? 'bg-rose-500'
+    : mainRunning
+      ? 'bg-emerald-500 acp-pulse-dot'
+      : 'bg-slate-400';
+
+  const mkPill = ({ sk, label, subLabel, dotCls, miniBadge, qCnt, hasDraft, unread }) => {
+    const isCur = curSk === sk;
+    return `<button type="button" data-strip-act="switch" data-session-key="${esc(sk)}" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border shrink-0 whitespace-nowrap transition ${isCur ? 'border-indigo-500 bg-indigo-50 text-indigo-950 font-bold ring-1 ring-indigo-300' : 'border-slate-300 bg-white hover:bg-indigo-50/60 hover:border-indigo-300 text-slate-700 font-medium'}">
+      <span class="w-1.5 h-1.5 rounded-full shrink-0 ${dotCls}"></span>
+      <span class="badge-mono text-[10.5px]">${esc(label)}</span>
+      ${subLabel ? `<span class="text-[10px] text-slate-500 truncate max-w-[92px]">${esc(subLabel)}</span>` : ''}
+      ${miniBadge || ''}
+      ${qCnt > 0 ? `<span class="px-1 py-0 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700 text-[9.5px] font-bold">⏳${qCnt}</span>` : ''}
+      ${hasDraft ? '<span class="px-1 py-0 rounded-full bg-amber-50 border border-amber-300 text-amber-800 text-[9.5px] font-bold" title="存在未发送草稿">✎</span>' : ''}
+      ${unread ? '<span class="w-2 h-2 rounded-full bg-blue-600 ring-2 ring-blue-100 shrink-0" title="后台有新事件"></span>' : ''}
+    </button>`;
+  };
+
+  const tabs = [
+    mkPill({
+      sk: 'main',
+      label: 'main',
+      subLabel: mainTurns ? `${mainTurns}轮` : '',
+      dotCls: mainDotCls,
+      miniBadge: mainReviewAh
+        ? '<span class="px-1 py-0 rounded-full bg-rose-100 border border-rose-200 text-rose-800 text-[9.5px] font-bold">评审待决</span>'
+        : '',
+      qCnt: mainQ,
+      hasDraft: mainDraft,
+      unread: mainUnread,
+    }),
+  ];
+
+  activeRows.forEach(r => {
+    const isRevAh = r.stateCode === 'reviewing' && r.reviewCycleStatus === 'AWAITING_HUMAN';
+    const dotCls =
+      r.stateCode === 'running'
+        ? 'bg-emerald-500 acp-pulse-dot'
+        : r.stateCode === 'awaiting_input'
+          ? 'bg-violet-500'
+          : isRevAh
+            ? 'bg-rose-500'
+            : r.stateCode === 'reviewing'
+              ? 'bg-amber-500'
+              : r.stateCode === 'awaiting_review'
+                ? 'bg-indigo-500'
+                : r.stateCode === 'failed'
+                  ? 'bg-rose-500'
+                  : r.stateCode === 'queued'
+                    ? 'bg-sky-500'
+                    : 'bg-cyan-500';
+    const miniBadge = isRevAh
+      ? '<span class="px-1 py-0 rounded-full bg-rose-100 border border-rose-200 text-rose-800 text-[9.5px] font-bold">评审待决</span>'
+      : r.stateCode === 'reviewing'
+        ? '<span class="px-1 py-0 rounded-full bg-amber-100 border border-amber-200 text-amber-900 text-[9.5px] font-bold">评审中</span>'
+        : r.stateCode === 'running'
+          ? '<span class="px-1 py-0 rounded-full bg-emerald-100 border border-emerald-200 text-emerald-800 text-[9.5px] font-bold">运行中</span>'
+          : r.stateCode === 'awaiting_input'
+            ? '<span class="px-1 py-0 rounded-full bg-violet-100 border border-violet-200 text-violet-800 text-[9.5px] font-bold">待审批</span>'
+            : r.stateCode === 'awaiting_review'
+              ? '<span class="px-1 py-0 rounded-full bg-indigo-100 border border-indigo-200 text-indigo-800 text-[9.5px] font-bold">待验收</span>'
+              : r.stateCode === 'failed'
+                ? '<span class="px-1 py-0 rounded-full bg-rose-100 border border-rose-200 text-rose-800 text-[9.5px] font-bold">失败</span>'
+                : r.stateCode === 'queued'
+                  ? '<span class="px-1 py-0 rounded-full bg-sky-100 border border-sky-200 text-sky-800 text-[9.5px] font-bold">待执行</span>'
+                  : '<span class="px-1 py-0 rounded-full bg-cyan-100 border border-cyan-200 text-cyan-800 text-[9.5px] font-bold">空闲</span>';
+    tabs.push(
+      mkPill({
+        sk: r.sessionKey,
+        label: r.sessionKey,
+        subLabel: r.title || '',
+        dotCls,
+        miniBadge,
+        qCnt: queuedCountBySk.get(r.sessionKey) || 0,
+        hasDraft: sessionHasUnsavedDraft(lc, r.sessionKey),
+        unread: Boolean(unreadMap[r.sessionKey] && curSk !== r.sessionKey),
+      })
+    );
+  });
+
+  if (curSk !== 'main' && !activeRows.some(r => r.sessionKey === curSk)) {
+    const curRow = rows.find(r => r.sessionKey === curSk);
+    tabs.push(
+      mkPill({
+        sk: curSk,
+        label: curSk,
+        subLabel: curRow?.title || '已归档',
+        dotCls: 'bg-slate-400',
+        miniBadge: curRow?.stateCode === 'closed'
+          ? '<span class="px-1 py-0 rounded-full bg-slate-100 border border-slate-200 text-slate-600 text-[9.5px] font-semibold">已回收</span>'
+          : '',
+        qCnt: queuedCountBySk.get(curSk) || 0,
+        hasDraft: sessionHasUnsavedDraft(lc, curSk),
+        unread: false,
+      })
+    );
+  }
+
+  const barCollapsed = Boolean(lc._subSessionsCollapsed);
+  const canReclaim = canTriggerConsoleMainReclaim(rows);
+  setInnerHtmlIfChanged(
+    strip,
+    `<div class="flex items-center gap-1.5 min-w-0 overflow-x-auto py-0.5">
+       ${tabs.join('')}
+       <button type="button" data-strip-act="new-session" class="px-2 py-1 rounded-lg border border-dashed border-slate-300 bg-white/80 hover:bg-white text-slate-600 font-bold shrink-0" title="新建自由会话">+</button>
+     </div>
+     <div class="flex items-center gap-1.5 shrink-0">
+       ${canReclaim ? '<button type="button" data-strip-act="trigger-main-reclaim" class="px-2 py-1 rounded-lg border border-indigo-300 bg-white hover:bg-indigo-50 text-indigo-800 font-semibold whitespace-nowrap text-[10.5px]">触发 main 验收</button>' : ''}
+       <button type="button" data-strip-act="toggle-subsessions-drawer" class="px-2 py-1 rounded-lg border ${barCollapsed ? 'border-indigo-200 bg-white text-indigo-800 hover:bg-indigo-50' : 'border-indigo-600 bg-indigo-600 text-white'} font-semibold whitespace-nowrap text-[10.5px]">管理 (${rows.length}) ${barCollapsed ? '▾' : '▴'}</button>
+     </div>`
+  );
+}
+
 function renderConsoleSubSessionsBar() {
   const bar = document.getElementById('wc-subsessions-bar');
   if (!bar) return;
@@ -19499,7 +20057,12 @@ function renderConsoleSubSessionsBar() {
   const wsStatus = ws?.status || lc.wsStatus || '';
   const wsBlockedOrPaused = ['PAUSED', 'BLOCKED', 'MIGRATING', 'COMPLETED'].includes(wsStatus);
   const runningCnt = rows.filter(r => r.stateCode === 'running' || r.stateCode === 'awaiting_input').length;
-  const reviewingCnt = rows.filter(r => r.stateCode === 'reviewing').length;
+  const reviewAwaitingHumanCnt = rows.filter(
+    r => r.stateCode === 'reviewing' && r.reviewCycleStatus === 'AWAITING_HUMAN'
+  ).length;
+  const reviewingActiveCnt = rows.filter(
+    r => r.stateCode === 'reviewing' && r.reviewCycleStatus !== 'AWAITING_HUMAN'
+  ).length;
   const idleLiveRows = rows.filter(r => r.stateCode === 'idle_live');
   const queuedCnt = rows.filter(r => r.stateCode === 'queued').length;
   const reviewCnt = rows.filter(r => r.stateCode === 'awaiting_review').length;
@@ -19511,7 +20074,8 @@ function renderConsoleSubSessionsBar() {
 
   const summaryChips = [];
   if (runningCnt) summaryChips.push(`<span class="px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 font-semibold">${runningCnt} 运行中</span>`);
-  if (reviewingCnt) summaryChips.push(`<span class="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-semibold">${reviewingCnt} 评审中</span>`);
+  if (reviewAwaitingHumanCnt) summaryChips.push(`<span class="px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300 font-semibold">${reviewAwaitingHumanCnt} 评审待决</span>`);
+  if (reviewingActiveCnt) summaryChips.push(`<span class="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-semibold">${reviewingActiveCnt} 评审中</span>`);
   if (idleLiveRows.length) summaryChips.push(`<span class="px-1.5 py-0.5 rounded-full bg-cyan-100 text-cyan-900 border border-cyan-300 font-semibold">${idleLiveRows.length} 驻留空闲</span>`);
   if (queuedCnt) summaryChips.push(`<span class="px-1.5 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-200 font-semibold">${queuedCnt} 待执行</span>`);
   if (reviewCnt) summaryChips.push(`<span class="px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold">${reviewCnt} 待验收</span>`);
@@ -19694,6 +20258,13 @@ function renderConsoleSubSessionsBar() {
     .join('');
 
   const barCollapsed = Boolean(lc._subSessionsCollapsed);
+  const stripEl = document.getElementById('wc-session-strip');
+  const stripActive = Boolean(stripEl && !stripEl.classList.contains('hidden'));
+  if (barCollapsed && stripActive) {
+    bar.classList.add('hidden');
+    setInnerHtmlIfChanged(bar, '');
+    return;
+  }
   bar.classList.remove('hidden');
   setInnerHtmlIfChanged(
     bar,
@@ -20715,6 +21286,10 @@ function getConsoleActiveAppendStageMeta(lc, acpSt = null) {
 async function enqueueComposerInput() {
   const lc = state.liveConsole;
   if (!lc?.open || lc.channel !== 'acp' || !lc.wsId) return;
+  if (isControlledSubsessionComposerLocked(lc)) {
+    toast('受控子会话非评审补充阶段禁止直接入队或发送，请切回 main 操作', true);
+    return;
+  }
   const curWs = getConsoleWorkspace();
   const curWsSt = resolveConsoleEffectiveWorkspaceStatus(lc, curWs);
   if (isWorkspaceConsoleInitializing(curWs, curWsSt)) {
@@ -20739,10 +21314,12 @@ async function enqueueComposerInput() {
     inp.value = '';
     inp.style.height = 'auto';
   }
+  if (lc.draftBySession) delete lc.draftBySession[submitSessionKey];
   lc.pendingAttachments = [];
   lc.inputHistoryIdx = -1;
   lc.inputHistoryDraft = '';
   renderConsoleComposerAttachments();
+  renderConsoleSessionStrip();
   if (lc._pendingSubmit) {
     const uploadWait = flushPendingAcpSubmit();
     const flushRes = uploadWait ? await uploadWait : { ok: true };
@@ -21021,6 +21598,23 @@ function findConsoleBlockingActiveItem(detail) {
   );
 }
 
+function resolveReviewCycleOwnerMeta(lc, cycle) {
+  const ownerSk = String(cycle?.source_session_key || 'main').trim() || 'main';
+  const curSk = String(lc?.sessionKey || 'main').trim() || 'main';
+  const isDifferentSession = lc?.channel === 'acp' && curSk !== ownerSk;
+  let ownerTitle = '';
+  if (ownerSk !== 'main') {
+    const subMatch = collectWorkspaceSubSessions().find(r => r.sessionKey === ownerSk);
+    ownerTitle = String(subMatch?.title || '').trim();
+  }
+  const ownerLabel = ownerTitle ? `${ownerSk} · ${ownerTitle.slice(0, 24)}` : ownerSk;
+  const ownerBadgeHtml =
+    ownerSk !== 'main'
+      ? `<span class="px-1.5 py-0.5 rounded-full bg-white/95 border border-amber-300 text-amber-950 font-semibold badge-mono text-[10px] truncate max-w-[260px]" title="自动评审归属会话 ${esc(ownerLabel)}">归属 ${esc(ownerLabel)}</span>`
+      : '';
+  return { ownerSk, curSk, isDifferentSession, ownerTitle, ownerLabel, ownerBadgeHtml };
+}
+
 function renderConsoleReviewBarrierBar() {
   const bar = document.getElementById('wc-review-barrier-bar');
   if (!bar) return;
@@ -21102,22 +21696,42 @@ function renderConsoleReviewBarrierBar() {
       : 'px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold';
     bar.classList.remove('hidden');
     const reasonText = String(latestCycle.escalation_reason || '').trim();
+    const diagOwner = resolveReviewCycleOwnerMeta(lc, latestCycle);
+    const diagExpanded = Boolean(lc._reviewBarrierExpanded);
     const jumpBtn =
       lc.channel === 'acp' &&
       visibleInlineCycles.some(c => String(c.cycle_id || '') === diagId)
         ? `<button type="button" data-action="wc-jump-review-card" data-cycle-id="${esc(diagId)}" class="px-2 py-0.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-semibold">↓ 定位评审卡</button>`
-        : '';
+        : diagOwner.isDifferentSession
+          ? `<button type="button" data-action="wc-jump-review-owner" data-session-key="${esc(diagOwner.ownerSk)}" data-cycle-id="${esc(diagId)}" class="px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">→ 前往 ${esc(diagOwner.ownerSk)} ${isFailedDiag ? '查看' : '裁决'}</button>`
+          : '';
     const diagHtml = isFailedDiag
       ? `<div class="flex flex-wrap items-center justify-between gap-2 text-rose-900">
            <div class="flex flex-wrap items-center gap-2 min-w-0">
              <span class="px-2 py-0.5 rounded-full bg-rose-100 border border-rose-300 font-semibold">⚠ 自动独立评审异常中止 (${esc(diagId)})</span>
+             ${diagOwner.ownerBadgeHtml}
              ${reasonText ? `<span class="text-rose-800 truncate max-w-[360px]" title="${esc(reasonText)}">${esc(reasonText)}</span>` : ''}
            </div>
            <div class="flex items-center gap-1.5 shrink-0">${jumpBtn}</div>
          </div>`
-      : `<div class="flex flex-wrap items-center justify-between gap-2 text-amber-950">
+      : diagOwner.isDifferentSession && !diagExpanded
+        ? `<div class="flex flex-wrap items-center justify-between gap-2 text-amber-950">
+             <div class="flex flex-wrap items-center gap-2 min-w-0">
+               <span class="px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 font-semibold">⚠ 自动评审已暂缓（待人工处理）</span>
+               ${diagOwner.ownerBadgeHtml}
+               <span class="badge-mono text-[10px] text-amber-900">${esc(diagId)}</span>
+               ${diagProgressPill}
+               ${reasonText ? `<span class="text-amber-900 truncate max-w-[260px]" title="${esc(reasonText)}">${esc(reasonText)}</span>` : ''}
+             </div>
+             <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+               ${jumpBtn}
+               <button type="button" data-action="wc-toggle-review-barrier-expand" class="px-2 py-0.5 rounded-md border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-semibold">展开操作 ▾</button>
+             </div>
+           </div>`
+        : `<div class="flex flex-wrap items-center justify-between gap-2 text-amber-950">
            <div class="flex flex-wrap items-center gap-2 min-w-0">
              <span class="px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 font-semibold">⚠ 自动评审已暂缓（队列已释放，待人工处理）</span>
+             ${diagOwner.ownerBadgeHtml}
              <span class="badge-mono text-[10px] text-amber-900">${esc(diagId)}</span>
              ${diagProgressPill}
              ${activeBusyPillHtml}
@@ -21125,6 +21739,7 @@ function renderConsoleReviewBarrierBar() {
            </div>
            <div class="flex flex-wrap items-center gap-1.5 shrink-0">
              ${jumpBtn}
+             ${diagOwner.isDifferentSession ? '<button type="button" data-action="wc-toggle-review-barrier-expand" class="px-2 py-0.5 rounded-md border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-semibold">收起 ▴</button>' : ''}
              <button type="button" data-action="wc-retry-review-cycle" data-cycle-id="${esc(diagId)}" ${inFlight || diagFindingInFlight || hasActiveBusyItem ? 'disabled' : ''} title="${esc(diagFindingInFlight ? '单条评审意见正在提交中，请稍候' : hasActiveBusyItem ? activeBusyTitle : (diagUnconcluded ? '当前评审周期尚未产出有效只读评审结论，点击重新发起独立只读评审' : '重新发起独立只读评审核验最新改动'))}" class="${diagRetryBtnCls}">${inFlight ? '处理中...' : '🔁 重新执行只读评审'}</button>
              <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(diagId)}" ${inFlight || diagFindingInFlight || !diagCanRemediate || hasActiveBusyItem ? 'disabled' : ''}${diagRemTitle ? ` title="${esc(diagRemTitle)}"` : ''} class="${diagRemBtnCls}">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
              <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(diagId)}" data-advance-baseline="1" ${inFlight || diagFindingInFlight ? 'disabled' : ''} class="${diagSkipBaseBtnCls}">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
@@ -21154,45 +21769,79 @@ function renderConsoleReviewBarrierBar() {
     queuedTotal > 0
       ? `<span class="px-2 py-0.5 rounded-full bg-white/90 border border-slate-300 text-slate-700 font-medium">已挂起 ${esc(String(queuedTotal))} 项待办防插队</span>`
       : '';
+  const owner = resolveReviewCycleOwnerMeta(lc, blocking);
+  const barrierExpanded = Boolean(lc._reviewBarrierExpanded);
   const jumpBtn =
     lc.channel === 'acp' &&
     visibleInlineCycles.some(c => String(c.cycle_id || '') === cycleId)
       ? `<button type="button" data-action="wc-jump-review-card" data-cycle-id="${esc(cycleId)}" class="px-2 py-0.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-semibold">↓ 定位评审卡</button>`
-      : '';
+      : owner.isDifferentSession
+        ? `<button type="button" data-action="wc-jump-review-owner" data-session-key="${esc(owner.ownerSk)}" data-cycle-id="${esc(cycleId)}" class="px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">→ 前往 ${esc(owner.ownerSk)} ${statusUpper === 'AWAITING_HUMAN' ? '裁决' : '查看'}</button>`
+        : '';
 
   let bannerHtml = '';
   if (['PENDING_REVIEW', 'REVIEWING', 'REVERIFYING'].includes(statusUpper)) {
     const revNote = statusUpper === 'REVERIFYING' ? ' · 增量复核中' : '';
-    bannerHtml = `
-      <div class="flex flex-wrap items-center justify-between gap-2 text-amber-950">
-        <div class="flex flex-wrap items-center gap-2 min-w-0">
-          <span class="px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 font-semibold">🔍 正在独立只读评审当前改动（已锁定执行屏障防插队）${revNote}</span>
-          <span class="badge-mono text-[10px] text-amber-900">${esc(cycleId)}</span>
-          ${queuedPillHtml}
-        </div>
-        <div class="flex flex-wrap items-center gap-1.5 shrink-0">
-          ${jumpBtn}
-          <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
-          <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
-        </div>
-      </div>`;
+    bannerHtml =
+      owner.isDifferentSession && !barrierExpanded
+        ? `<div class="flex flex-wrap items-center justify-between gap-2 text-amber-950">
+             <div class="flex flex-wrap items-center gap-2 min-w-0">
+               <span class="px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 font-semibold">🔍 只读评审中${revNote}</span>
+               ${owner.ownerBadgeHtml}
+               <span class="badge-mono text-[10px] text-amber-900">${esc(cycleId)}</span>
+               ${queuedPillHtml}
+             </div>
+             <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+               ${jumpBtn}
+               <button type="button" data-action="wc-toggle-review-barrier-expand" class="px-2 py-0.5 rounded-md border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-semibold">展开操作 ▾</button>
+             </div>
+           </div>`
+        : `<div class="flex flex-wrap items-center justify-between gap-2 text-amber-950">
+             <div class="flex flex-wrap items-center gap-2 min-w-0">
+               <span class="px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 font-semibold">🔍 正在独立只读评审当前改动（已锁定执行屏障防插队）${revNote}</span>
+               ${owner.ownerBadgeHtml}
+               <span class="badge-mono text-[10px] text-amber-900">${esc(cycleId)}</span>
+               ${queuedPillHtml}
+             </div>
+             <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+               ${jumpBtn}
+               ${owner.isDifferentSession ? '<button type="button" data-action="wc-toggle-review-barrier-expand" class="px-2 py-0.5 rounded-md border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-semibold">收起 ▴</button>' : ''}
+               <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
+               <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
+             </div>
+           </div>`;
   } else if (['PENDING_REMEDIATE', 'REMEDIATING'].includes(statusUpper)) {
     const rDisp = Math.max(1, Number(blocking.remediate_round || 0));
     const rawMaxRem = Number(blocking.max_remediate_rounds ?? 0);
     const maxRem = rawMaxRem > 0 ? Math.max(rDisp, rawMaxRem) : 0;
-    bannerHtml = `
-      <div class="flex flex-wrap items-center justify-between gap-2 text-indigo-950">
-        <div class="flex flex-wrap items-center gap-2 min-w-0">
-          <span class="px-2 py-0.5 rounded-full bg-indigo-100 border border-indigo-300 font-semibold">🔧 正在按评审意见自动收口阻断问题 ${esc(formatReviewFixRoundBadge(rDisp, maxRem))}</span>
-          <span class="badge-mono text-[10px] text-indigo-900">${esc(cycleId)}</span>
-          ${queuedPillHtml}
-        </div>
-        <div class="flex flex-wrap items-center gap-1.5 shrink-0">
-          ${jumpBtn}
-          <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
-          <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
-        </div>
-      </div>`;
+    bannerHtml =
+      owner.isDifferentSession && !barrierExpanded
+        ? `<div class="flex flex-wrap items-center justify-between gap-2 text-indigo-950">
+             <div class="flex flex-wrap items-center gap-2 min-w-0">
+               <span class="px-2 py-0.5 rounded-full bg-indigo-100 border border-indigo-300 font-semibold">🔧 自动收口中 ${esc(formatReviewFixRoundBadge(rDisp, maxRem))}</span>
+               ${owner.ownerBadgeHtml}
+               <span class="badge-mono text-[10px] text-indigo-900">${esc(cycleId)}</span>
+               ${queuedPillHtml}
+             </div>
+             <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+               ${jumpBtn}
+               <button type="button" data-action="wc-toggle-review-barrier-expand" class="px-2 py-0.5 rounded-md border border-indigo-300 bg-white hover:bg-indigo-100 text-indigo-900 font-semibold">展开操作 ▾</button>
+             </div>
+           </div>`
+        : `<div class="flex flex-wrap items-center justify-between gap-2 text-indigo-950">
+             <div class="flex flex-wrap items-center gap-2 min-w-0">
+               <span class="px-2 py-0.5 rounded-full bg-indigo-100 border border-indigo-300 font-semibold">🔧 正在按评审意见自动收口阻断问题 ${esc(formatReviewFixRoundBadge(rDisp, maxRem))}</span>
+               ${owner.ownerBadgeHtml}
+               <span class="badge-mono text-[10px] text-indigo-900">${esc(cycleId)}</span>
+               ${queuedPillHtml}
+             </div>
+             <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+               ${jumpBtn}
+               ${owner.isDifferentSession ? '<button type="button" data-action="wc-toggle-review-barrier-expand" class="px-2 py-0.5 rounded-md border border-indigo-300 bg-white hover:bg-indigo-100 text-indigo-900 font-semibold">收起 ▴</button>' : ''}
+               <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="1" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold">${inFlight ? '处理中...' : '✓ 跳过并确认基线'}</button>
+               <button type="button" data-action="wc-skip-review-cycle" data-cycle-id="${esc(cycleId)}" data-advance-baseline="0" ${inFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-rose-300 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-700 font-semibold">${inFlight ? '处理中...' : '✕ 仅跳过本次'}</button>
+             </div>
+           </div>`;
   } else {
     const reasonText = String(blocking.escalation_reason || '').trim();
     const blockingFindingInFlight = hasAnyReviewFindingDecisionInFlight(lc.wsId, cycleId);
@@ -21229,10 +21878,26 @@ function renderConsoleReviewBarrierBar() {
     const blockingSkipBaseBtnCls = blockingAllDismissedNoAction
       ? 'px-2 py-0.5 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-semibold'
       : 'px-2 py-0.5 rounded-md border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-semibold';
-    bannerHtml = `
-      <div class="flex flex-wrap items-center justify-between gap-2 text-rose-950">
+    bannerHtml =
+      owner.isDifferentSession && !barrierExpanded
+        ? `<div class="flex flex-wrap items-center justify-between gap-2 text-amber-950">
+             <div class="flex flex-wrap items-center gap-2 min-w-0">
+               <span class="px-2 py-0.5 rounded-full bg-rose-100 border border-rose-300 text-rose-900 font-semibold">⚠ 待人工裁决</span>
+               ${owner.ownerBadgeHtml}
+               <span class="badge-mono text-[10px] text-amber-900">${esc(cycleId)}</span>
+               ${blockingProgressPill}
+               ${queuedPillHtml}
+               ${reasonText ? `<span class="text-amber-900 truncate max-w-[260px]" title="${esc(reasonText)}">${esc(reasonText)}</span>` : ''}
+             </div>
+             <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+               ${jumpBtn}
+               <button type="button" data-action="wc-toggle-review-barrier-expand" class="px-2 py-0.5 rounded-md border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-semibold">展开操作 ▾</button>
+             </div>
+           </div>`
+        : `<div class="flex flex-wrap items-center justify-between gap-2 text-rose-950">
         <div class="flex flex-wrap items-center gap-2 min-w-0">
           <span class="px-2 py-0.5 rounded-full bg-rose-100 border border-rose-300 font-semibold">⚠ 自动评审发现待人工决策项，队列已暂停保护工作树</span>
+          ${owner.ownerBadgeHtml}
           <span class="badge-mono text-[10px] text-rose-900">${esc(cycleId)}</span>
           ${blockingProgressPill}
           ${queuedPillHtml}
@@ -21241,6 +21906,7 @@ function renderConsoleReviewBarrierBar() {
         </div>
         <div class="flex flex-wrap items-center gap-1.5 shrink-0">
           ${jumpBtn}
+          ${owner.isDifferentSession ? '<button type="button" data-action="wc-toggle-review-barrier-expand" class="px-2 py-0.5 rounded-md border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-semibold">收起 ▴</button>' : ''}
           <button type="button" data-action="wc-retry-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight || blockingFindingInFlight || hasActiveBusyItem ? 'disabled' : ''} title="${esc(blockingFindingInFlight ? '单条评审意见正在提交中，请稍候' : hasActiveBusyItem ? activeBusyTitle : (blockingUnconcluded ? '当前评审周期尚未产出有效只读评审结论，点击重新发起独立只读评审' : '重新发起独立只读评审核验最新改动'))}" class="${blockingRetryBtnCls}">${inFlight ? '处理中...' : '🔁 重新执行只读评审'}</button>
           <button type="button" data-action="wc-remediate-review-cycle" data-cycle-id="${esc(cycleId)}" ${inFlight || blockingFindingInFlight || !blockingCanRemediate || hasActiveBusyItem ? 'disabled' : ''}${blockingRemTitle ? ` title="${esc(blockingRemTitle)}"` : ''} class="${blockingRemBtnCls}">${inFlight ? '处理中...' : '🔧 一键按评审收口'}</button>
           <button type="button" data-action="wc-release-review-queue" data-cycle-id="${esc(cycleId)}" ${inFlight || blockingFindingInFlight ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-amber-300 bg-white hover:bg-amber-100 disabled:opacity-50 text-amber-900 font-semibold">${inFlight ? '处理中...' : '⏭ 暂缓并释放队列'}</button>
@@ -22040,6 +22706,11 @@ async function openLiveConsole(wsId, opts = {}) {
   const switchedDifferentOpenWs = Boolean(state.liveConsole?.open && state.liveConsole.wsId && state.liveConsole.wsId !== wsId);
   cancelPendingAcpSubmit({ restore: false, silent: !switchedDifferentOpenWs });
   clearConsolePendingAttachments();
+  if (typeof revokeDraftBySessionPreviewUrls === 'function') {
+    revokeDraftBySessionPreviewUrls(state.liveConsole?.draftBySession);
+  }
+  document.getElementById('wc-composer-guardrail')?.classList.add('hidden');
+  document.getElementById('wc-composer-review-hint')?.classList.add('hidden');
   clearConsoleDetailDelayTimer();
   if (_consoleRenderTimerId) {
     clearTimeout(_consoleRenderTimerId);
@@ -22153,7 +22824,15 @@ async function openLiveConsole(wsId, opts = {}) {
     oldestBufferedSeq: 0,
     _clearedBeforeSeq: 0,
     _minRetainedChunkSeq: 0,
-    _subSessionsCollapsed: false,
+    _subSessionsCollapsed: true,
+    _reviewBarrierExpanded: false,
+    _queueShowAll: false,
+    toolsScope: 'current',
+    draftBySession: {},
+    scrollBySession: {},
+    _uiFoldBySession: {},
+    _unreadSessions: {},
+    _pendingScrollToReviewCycleId: null,
     detail: null,
     snapshot: null,
     sse: null,
@@ -22427,6 +23106,9 @@ function closeLiveConsole(opts = {}) {
   cancelPendingAcpSubmit({ restore: false, silent: true });
   clearConsolePostTurnTransition(state.liveConsole);
   clearConsolePendingAttachments();
+  if (typeof revokeDraftBySessionPreviewUrls === 'function') {
+    revokeDraftBySessionPreviewUrls(state.liveConsole?.draftBySession);
+  }
   clearConsoleDetailDelayTimer();
   if (state.liveConsole?._jumpBottomFallbackTimer) {
     clearTimeout(state.liveConsole._jumpBottomFallbackTimer);
@@ -22464,9 +23146,22 @@ function closeLiveConsole(opts = {}) {
   state.liveConsole.profileOptionsByKey = {};
   state.liveConsole._profileOptionsLoadingProfile = '';
   state.liveConsole._profileOptionsReqSeq = (state.liveConsole._profileOptionsReqSeq || 0) + 1;
+  state.liveConsole._subSessionsCollapsed = false;
+  state.liveConsole._reviewBarrierExpanded = false;
+  state.liveConsole._queueShowAll = false;
+  state.liveConsole.toolsScope = 'current';
+  state.liveConsole.draftBySession = {};
+  state.liveConsole.scrollBySession = {};
+  state.liveConsole._uiFoldBySession = {};
+  state.liveConsole._unreadSessions = {};
+  state.liveConsole._pendingScrollToReviewCycleId = null;
   state.liveConsole.detail = null;
   state.liveConsole.wsId = null;
-  renderConsoleReviewBarrierBar();
+  document.getElementById('wc-composer-guardrail')?.classList.add('hidden');
+  document.getElementById('wc-composer-review-hint')?.classList.add('hidden');
+  if (typeof renderConsoleSessionStrip === 'function') renderConsoleSessionStrip();
+  if (typeof renderConsoleSubSessionsBar === 'function') renderConsoleSubSessionsBar();
+  if (typeof renderConsoleReviewBarrierBar === 'function') renderConsoleReviewBarrierBar();
   if (shouldSwitchToWorkspaces) {
     switchTab('workspaces', { updateHash: shouldUpdateHash });
   }
@@ -26732,6 +27427,19 @@ document.getElementById('wc-hosting-badge')?.addEventListener('click', async () 
 document.getElementById('wc-acp-status-pill')?.addEventListener('click', async () => {
   const lc = state.liveConsole;
   if (!lc?.open) return;
+  const blocking = getConsoleActiveOrUnresolvedReviewCycles(lc.detail, lc, {
+    matchSession: false,
+  }).find(c => isReviewCycleBlocking(c));
+  if (blocking) {
+    const ownerSk = String(blocking.source_session_key || 'main').trim() || 'main';
+    if (lc.channel === 'acp' && ownerSk !== (lc.sessionKey || 'main')) {
+      lc._pendingScrollToReviewCycleId = String(blocking.cycle_id || '').trim() || null;
+      lc._reviewBarrierExpanded = false;
+      await switchConsoleSession(ownerSk);
+      toast(`已切到评审归属会话 ${ownerSk}`);
+      return;
+    }
+  }
   const st = deriveAcpExecutionStatus();
   if (st.code === 'busy_other_session' && st.runningSessionKey) {
     await switchConsoleSession(st.runningSessionKey);
@@ -26773,6 +27481,139 @@ document.getElementById('wc-session-select')?.addEventListener('change', async e
     return;
   }
   await switchConsoleSession(val);
+});
+document.getElementById('wc-session-strip')?.addEventListener('click', async e => {
+  const btn = e.target.closest('[data-strip-act]');
+  if (!btn) return;
+  const act = btn.getAttribute('data-strip-act');
+  const lc = state.liveConsole;
+  if (!lc?.open || !lc.wsId) return;
+  if (act === 'switch') {
+    const sk = btn.getAttribute('data-session-key') || 'main';
+    if (sk !== (lc.sessionKey || 'main')) {
+      await switchConsoleSession(sk);
+    }
+    return;
+  }
+  if (act === 'new-session') {
+    const box = document.getElementById('wc-new-session-box');
+    box?.classList.remove('hidden');
+    document.getElementById('wc-new-session-input')?.focus();
+    return;
+  }
+  if (act === 'toggle-subsessions-drawer') {
+    lc._subSessionsCollapsed = !lc._subSessionsCollapsed;
+    renderConsoleSessionStrip();
+    renderConsoleSubSessionsBar();
+    return;
+  }
+  if (act === 'trigger-main-reclaim') {
+    const subBar = document.getElementById('wc-subsessions-bar');
+    if (!lc.wsId || !canTriggerConsoleMainReclaim()) {
+      ensureLiveConsoleInteractive();
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const resp = await api.reclaimWorkspaceSubsessions(lc.wsId, {
+        include_idle_acp_sessions: true,
+        sweep_legacy_closed: true,
+      });
+      const triggered = Array.isArray(resp?.triggered_main_reclaim_draft_ids)
+        ? resp.triggered_main_reclaim_draft_ids.length
+        : 0;
+      const swept = Array.isArray(resp?.swept_destroyed_session_keys)
+        ? resp.swept_destroyed_session_keys.length
+        : 0;
+      toast(
+        resp?.status === 'MANAGED_SUBSESSION_REVIEW_TRIGGERED'
+          ? '已触发 main 主会话验收受控子会话'
+          : triggered > 0 || swept > 0
+            ? `已触发 main 验收 ${triggered} 项，清理临时子会话 ${swept} 个`
+            : `子会话回收检查完成（${resp?.status || 'NOOP'}）`
+      );
+      refreshConsoleDetailAsync(lc.wsId);
+      renderConsoleSessionStrip();
+      if (subBar) renderConsoleSubSessionsBar();
+    } catch (err) {
+      toast(`触发 main 验收回收失败：${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+});
+document.getElementById('wc-composer-guardrail')?.addEventListener('click', async e => {
+  const btn = e.target.closest('[data-guardrail-act]');
+  if (!btn) return;
+  const act = btn.getAttribute('data-guardrail-act');
+  const lc = state.liveConsole;
+  if (!lc?.open || !lc.wsId) return;
+  if (act === 'switch-main') {
+    await switchConsoleSession('main');
+    document.getElementById('wc-composer-input')?.focus();
+    return;
+  }
+  if (act === 'trigger-main-reclaim') {
+    if (!canTriggerConsoleMainReclaim()) {
+      ensureLiveConsoleInteractive();
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const resp = await api.reclaimWorkspaceSubsessions(lc.wsId, {
+        include_idle_acp_sessions: true,
+        sweep_legacy_closed: true,
+      });
+      toast(
+        resp?.status === 'MANAGED_SUBSESSION_REVIEW_TRIGGERED'
+          ? '已触发 main 主会话验收受控子会话'
+          : `子会话回收检查完成（${resp?.status || 'NOOP'}）`
+      );
+      refreshConsoleDetailAsync(lc.wsId);
+      renderConsoleSessionStrip();
+      renderConsoleSubSessionsBar();
+    } catch (err) {
+      toast(`触发 main 验收回收失败：${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+    }
+    return;
+  }
+  if (act === 'cancel-managed') {
+    const subId = btn.getAttribute('data-subsession-id') || '';
+    const sk = btn.getAttribute('data-session-key') || '';
+    if (!subId) return;
+    const cancelBtn = document
+      .getElementById('wc-subsessions-bar')
+      ?.querySelector(`[data-subsess-act="cancel-managed"][data-subsession-id="${subId}"]`);
+    if (cancelBtn) {
+      cancelBtn.click();
+    } else {
+      openConfirm({
+        title: '作废受控子会话',
+        sub: subId,
+        message: '确认作废并销毁该受控子会话？若仍在运行将尝试中止当前执行并跳过其任务项，此操作不可撤销。',
+        target: sk ? `${subId} (${sk})` : subId,
+        confirmText: '确认作废',
+        danger: true,
+        onConfirm: async () => {
+          try {
+            await api.reviewManagedSubsession(lc.wsId, subId, {
+              decision: 'CANCEL',
+              note: '控制台人工触发作废关闭',
+            });
+            if (sk && lc.sessionKey === sk) await switchConsoleSession('main');
+            refreshConsoleDetailAsync(lc.wsId);
+            renderConsoleSessionStrip();
+            renderConsoleSubSessionsBar();
+            toast(`已作废受控子会话 ${subId}`);
+          } catch (err) {
+            toast(`作废受控子会话失败：${err.message}`, true);
+          }
+        },
+      });
+    }
+  }
 });
 document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e => {
   const btn = e.target.closest('[data-subsess-act]');
@@ -27751,7 +28592,15 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
     inp.style.height = `${Math.min(140, Math.max(38, inp.scrollHeight))}px`;
   };
   inp?.addEventListener('input', () => {
-    state.liveConsole.inputHistoryIdx = -1;
+    const lc = state.liveConsole;
+    const sk = String(lc.sessionKey || 'main').trim() || 'main';
+    const hadDraft = Boolean(lc.draftBySession?.[sk]?.text?.trim());
+    lc.inputHistoryIdx = -1;
+    saveConsoleSessionDraft(lc, sk);
+    const hasDraft = Boolean(lc.draftBySession?.[sk]?.text?.trim());
+    if (hadDraft !== hasDraft) {
+      renderConsoleSessionStrip();
+    }
     resizeTa();
   });
   inp?.addEventListener('keydown', e => {
@@ -27882,6 +28731,10 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
     ) {
       return;
     }
+    if (state.liveConsole.channel === 'acp' && isControlledSubsessionComposerLocked(state.liveConsole)) {
+      toast('受控子会话非评审补充阶段禁止直接发送普通指令，请切回 main 操作', true);
+      return;
+    }
     const submitLc = state.liveConsole;
     const submitWsId = state.liveConsole.wsId;
     if (!submitWsId) return;
@@ -27891,6 +28744,9 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
       ? [...state.liveConsole.pendingAttachments]
       : [];
     if (!txt.trim() && pendingAtts.length === 0 && state.liveConsole.channel !== 'pty') return;
+    if (state.liveConsole.channel === 'acp' && state.liveConsole.draftBySession) {
+      delete state.liveConsole.draftBySession[submitSessionKey];
+    }
     if (state.liveConsole.channel === 'pty') {
       if (!ensureLiveConsoleInteractive()) return;
       const targetItemId = resolveActivePtyTargetItemId(state.liveConsole);
@@ -28327,6 +29183,20 @@ document.addEventListener('click', async e => {
     ) {
       state.liveConsole.toolsFilter = 'all';
     }
+    if (
+      targetExec &&
+      state.liveConsole.toolsScope !== 'all' &&
+      !getConsoleExecutionsForScope(
+        state.liveConsole,
+        state.liveConsole.toolsScope || 'current'
+      ).some(
+        ex =>
+          ex?.exec_id === targetExecId &&
+          (!targetExecSk || (ex.session_key || 'main') === targetExecSk)
+      )
+    ) {
+      state.liveConsole.toolsScope = 'all';
+    }
     state.liveConsole.toolsPaneOpen = true;
     renderWorkspaceConsoleControls();
     renderToolsPane();
@@ -28338,6 +29208,12 @@ document.addEventListener('click', async e => {
       selExecEl.getAttribute?.('data-select-exec') || selExecEl.dataset?.selectExec;
     state.liveConsole.selectedExecSessionKey =
       selExecEl.getAttribute?.('data-exec-session') || selExecEl.dataset?.execSession || null;
+    renderToolsPane();
+    return;
+  }
+  const tsBtn = e.target.closest('[data-tools-scope]');
+  if (tsBtn) {
+    state.liveConsole.toolsScope = tsBtn.dataset.toolsScope === 'all' ? 'all' : 'current';
     renderToolsPane();
     return;
   }
@@ -29129,6 +30005,62 @@ document.addEventListener('click', async e => {
       if (card && typeof card.scrollIntoView === 'function') {
         card.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
+    } else if (action === 'wc-toggle-review-barrier-expand') {
+      const lc = state.liveConsole;
+      if (!lc) return;
+      lc._reviewBarrierExpanded = !lc._reviewBarrierExpanded;
+      renderConsoleReviewBarrierBar();
+    } else if (action === 'wc-jump-review-owner') {
+      const targetSk = String(btn.dataset.sessionKey || 'main').trim() || 'main';
+      const cycleId = String(btn.dataset.cycleId || '').trim();
+      const lc = state.liveConsole;
+      if (!lc?.open) return;
+      lc._pendingScrollToReviewCycleId = cycleId || null;
+      lc._reviewBarrierExpanded = false;
+      await switchConsoleSession(targetSk);
+    } else if (action === 'wc-carry-draft-to-review') {
+      const targetSk = String(btn.dataset.sessionKey || 'main').trim() || 'main';
+      const cycleId = String(btn.dataset.cycleId || '').trim();
+      const lc = state.liveConsole;
+      if (!lc?.open) return;
+      const curSk = String(lc.sessionKey || 'main').trim() || 'main';
+      const inpEl = document.getElementById('wc-composer-input');
+      const curText = inpEl ? String(inpEl.value ?? '') : '';
+      const curAtts = Array.isArray(lc.pendingAttachments) ? [...lc.pendingAttachments] : [];
+      if (curText.trim() || curAtts.length > 0) {
+        lc.draftBySession = lc.draftBySession || {};
+        const prev = lc.draftBySession[targetSk];
+        const mergedText = prev?.text && prev.text.trim()
+          ? `${prev.text}\n${curText}`
+          : curText;
+        const mergedAtts = [...(Array.isArray(prev?.attachments) ? prev.attachments : []), ...curAtts];
+        lc.draftBySession[targetSk] = { text: mergedText, attachments: mergedAtts };
+        if (inpEl) {
+          inpEl.value = '';
+          inpEl.style.height = 'auto';
+        }
+        lc.pendingAttachments = [];
+        delete lc.draftBySession[curSk];
+      }
+      lc._pendingScrollToReviewCycleId = cycleId || null;
+      lc._reviewBarrierExpanded = false;
+      await switchConsoleSession(targetSk);
+      document.getElementById('wc-composer-input')?.focus();
+      toast(
+        curText.trim() || curAtts.length > 0
+          ? `已携带草稿切至 ${targetSk} 追加评审补充`
+          : `已切至评审归属会话 ${targetSk}`
+      );
+    } else if (action === 'wc-switch-session-direct') {
+      const targetSk = String(btn.dataset.sessionKey || 'main').trim() || 'main';
+      if (state.liveConsole?.open) {
+        await switchConsoleSession(targetSk);
+      }
+    } else if (action === 'wc-toggle-queue-all') {
+      const lc = state.liveConsole;
+      if (!lc) return;
+      lc._queueShowAll = !lc._queueShowAll;
+      renderConsolePromptQueueBar();
     } else if (action === 'wc-finding-filter') {
       const cycleId = String(btn.dataset.cycleId || '').trim();
       const filter = String(btn.dataset.filter || 'all').trim() || 'all';
