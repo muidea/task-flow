@@ -19172,9 +19172,8 @@ async fn e2e_rcy_19135_squash_sync_validation_and_node_retry() {
                             if let Ok(mut guard) = reports.lock() {
                                 for w in guard.iter_mut() {
                                     if w.workspace_id == ws_id {
-                                        w.local_head_sha = Some(req.squash_to_commit_sha.clone());
-                                        w.synced_commit_sha =
-                                            Some(req.squash_to_commit_sha.clone());
+                                        w.local_head_sha = req.squash_to_commit_sha.clone();
+                                        w.synced_commit_sha = req.squash_to_commit_sha.clone();
                                     }
                                 }
                             }
