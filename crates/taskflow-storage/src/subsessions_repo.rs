@@ -68,6 +68,12 @@ impl ManagedSubsessionRow {
             created_at: self.created_at,
             updated_at: self.updated_at,
             destroyed_at: self.destroyed_at,
+            agent_profile: None,
+            model: None,
+            thought_level: None,
+            last_activity_at: None,
+            live_turn_count: None,
+            live_event_count: None,
         })
     }
 }
@@ -420,6 +426,46 @@ impl TaskFlowRepo {
         row.into_model()
     }
 
+    pub async fn mark_managed_subsession_cancelled(
+        &self,
+        workspace_id: &str,
+        subsession_id: &str,
+        note: Option<&str>,
+    ) -> TaskFlowResult<WorkspaceManagedSubsession> {
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        sqlx::query(
+            r#"
+            UPDATE workspace_managed_subsessions
+            SET status = 'CANCELLED',
+                review_decision = 'CANCEL',
+                review_note = COALESCE(?, review_note),
+                review_item_id = NULL,
+                updated_at = ?
+            WHERE workspace_id = ? AND subsession_id = ?
+              AND status != 'DESTROYED'
+            "#,
+        )
+        .bind(note)
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(subsession_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
+        let row: ManagedSubsessionRow = sqlx::query_as(
+            "SELECT * FROM workspace_managed_subsessions WHERE workspace_id = ? AND subsession_id = ?",
+        )
+        .bind(workspace_id)
+        .bind(subsession_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        row.into_model()
+    }
+
     pub async fn mark_managed_subsession_destroyed(
         &self,
         workspace_id: &str,
@@ -471,7 +517,7 @@ impl TaskFlowRepo {
                 review_note = COALESCE(?, review_note),
                 updated_at = ?
             WHERE workspace_id = ? AND subsession_id = ?
-              AND status NOT IN ('ACCEPTED', 'DESTROYED')
+              AND status NOT IN ('ACCEPTED', 'CANCELLED', 'DESTROYED')
             "#,
         )
         .bind(note)

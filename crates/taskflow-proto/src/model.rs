@@ -2090,6 +2090,8 @@ pub struct TurnHarvestRecord {
     pub needs_human_action: Option<crate::todos::TurnHumanActionNotice>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoff_drafts: Vec<TurnHandoffDraftItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegated_subsessions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2835,6 +2837,8 @@ pub struct HostedSessionSummary {
     pub acp_session_id: Option<String>,
     pub status: String,
     pub turn_count: u32,
+    #[serde(default)]
+    pub event_count: u64,
     #[serde(default)]
     pub active_item_id: Option<String>,
     pub last_activity_at: String,

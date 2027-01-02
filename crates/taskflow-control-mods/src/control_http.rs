@@ -2737,7 +2737,10 @@ fn compact_workspace_detail_items(
         pinned_ids.insert(k.clone());
     }
     for sub in managed_subsessions {
-        if sub.status != ManagedSubsessionStatus::Destroyed {
+        if !matches!(
+            sub.status,
+            ManagedSubsessionStatus::Destroyed | ManagedSubsessionStatus::Cancelled
+        ) {
             pinned_ids.insert(sub.item_id.clone());
             if let Some(ref rid) = sub.review_item_id
                 && !rid.trim().is_empty()
@@ -2854,6 +2857,8 @@ async fn get_workspace(
         lease.list_workspace_review_cycles(&ws_id, 5),
         lease.list_workspace_managed_subsessions(&ws_id),
     )?;
+    let mut managed_subsessions = managed_subsessions;
+    hydrate_managed_subsessions(&mut managed_subsessions, &items, None);
     let total_items_count = items.len();
     let total_states_count = states.len();
     let (items, items_truncated, states, states_truncated) = if query.compact {
@@ -9104,12 +9109,13 @@ fn evaluate_outcome_integrity_check(
     p2_as_info: bool,
     level: &mut HarvestAuditLevel,
 ) -> HarvestAuditCheckItem {
-    evaluate_outcome_integrity_check_with_drafts(items, &[], p2_as_info, level)
+    evaluate_outcome_integrity_check_with_drafts_and_subs(items, &[], &[], p2_as_info, level)
 }
 
-fn evaluate_outcome_integrity_check_with_drafts(
+fn evaluate_outcome_integrity_check_with_drafts_and_subs(
     items: &[taskflow_proto::TaskItem],
     ws_drafts: &[taskflow_proto::DraftEntry],
+    managed_subsessions: &[taskflow_proto::WorkspaceManagedSubsession],
     p2_as_info: bool,
     level: &mut HarvestAuditLevel,
 ) -> HarvestAuditCheckItem {
@@ -9339,10 +9345,23 @@ fn evaluate_outcome_integrity_check_with_drafts(
             let verdict_blocked = verdict_upper.as_deref() == Some("BLOCKED");
             let verdict_needs_fix = verdict_upper.as_deref() == Some("NEEDS_FIX");
             let sev_blocked = th.severity_counts.is_some_and(|c| c.p0 > 0 || c.p1 > 0);
+            let is_clean_delegation_yield = !th.delegated_subsessions.is_empty()
+                && ga == "PARTIAL"
+                && !verdict_blocked
+                && !verdict_needs_fix
+                && !sev_blocked
+                && open_count == 0
+                && th.delegated_subsessions.iter().all(|sid| {
+                    managed_subsessions.iter().any(|s| {
+                        s.subsession_id.eq_ignore_ascii_case(sid.trim())
+                            && s.status != ManagedSubsessionStatus::Failed
+                    })
+                });
             if !is_superseded && (ga == "BLOCKED" || verdict_blocked) {
                 has_blocked = true;
             }
             if !is_superseded
+                && !is_clean_delegation_yield
                 && (ga == "PARTIAL"
                     || ga == "BLOCKED"
                     || verdict_blocked
@@ -9808,8 +9827,13 @@ async fn get_workspace_harvest_audit(
     let mut any_live_probe_failed = false;
 
     // 1. outcome_integrity
-    let mut outcome_check =
-        evaluate_outcome_integrity_check_with_drafts(&items, &ws_drafts, p2_as_info, &mut level);
+    let mut outcome_check = evaluate_outcome_integrity_check_with_drafts_and_subs(
+        &items,
+        &ws_drafts,
+        &subsessions,
+        p2_as_info,
+        &mut level,
+    );
     let latest_review_cycle = lease
         .list_workspace_review_cycles(&ws_id, 1)
         .await
@@ -10388,7 +10412,9 @@ async fn get_workspace_harvest_audit(
             }
         } else if matches!(
             sub.status,
-            ManagedSubsessionStatus::Accepted | ManagedSubsessionStatus::Failed
+            ManagedSubsessionStatus::Accepted
+                | ManagedSubsessionStatus::Cancelled
+                | ManagedSubsessionStatus::Failed
         ) {
             uncleaned_subs.push(format!(
                 "{} ({:?}, updated_at={})",
@@ -13239,6 +13265,146 @@ async fn promote_workspace_queued_turn_inner(
     })
 }
 
+async fn fetch_live_workspace_runtime_snapshot(
+    s: &HttpState,
+    ws_id: &str,
+) -> Option<HostedWorkspaceSnapshot> {
+    let handle = crate::messages::request_external_wait::<_, Value>(
+        &s.external,
+        HOSTING_PROXY_RUNTIME,
+        Destination::Component(ComponentRef::module("hosting-proxy")),
+        ProxyRuntimeMsg {
+            workspace_id: ws_id.to_string(),
+            tail_lines: 0,
+        },
+        MessageOptions::default(),
+    )
+    .await
+    .ok()?;
+    let reply = tokio::time::timeout(Duration::from_secs(3), handle.wait(Duration::from_secs(3)))
+        .await
+        .ok()?
+        .ok()?;
+    decode_reply::<HostedWorkspaceSnapshot>(reply).ok()
+}
+
+fn hydrate_managed_subsessions(
+    subs: &mut [taskflow_proto::WorkspaceManagedSubsession],
+    items: &[TaskItem],
+    live_snap: Option<&HostedWorkspaceSnapshot>,
+) {
+    let item_by_id: std::collections::HashMap<&str, &TaskItem> =
+        items.iter().map(|it| (it.item_id.as_str(), it)).collect();
+    for sub in subs.iter_mut() {
+        let linked_item = item_by_id.get(sub.item_id.as_str()).copied().or_else(|| {
+            items
+                .iter()
+                .filter(|it| {
+                    it.driver_mode == ExecutionDriverMode::AcpAgent
+                        && it
+                            .acp_driver_config()
+                            .and_then(|c| c.session_key)
+                            .is_some_and(|k| sanitize_session_key(&k) == sub.session_key)
+                })
+                .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+        });
+        if let Some(cfg) = linked_item.and_then(|it| it.acp_driver_config()) {
+            let prof = cfg.agent_profile.trim();
+            if !prof.is_empty() {
+                sub.agent_profile = Some(prof.to_string());
+            }
+            sub.model = cfg
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string);
+            sub.thought_level = cfg
+                .thought_level
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string);
+        }
+        if let Some(sess) = live_snap.and_then(|snap| {
+            snap.sessions
+                .iter()
+                .find(|s| sanitize_session_key(&s.session_key) == sub.session_key)
+        }) {
+            if sub.agent_profile.is_none() {
+                let prof = sess.agent_profile.trim();
+                if !prof.is_empty() {
+                    sub.agent_profile = Some(prof.to_string());
+                }
+            }
+            if let Some(m) = sess
+                .current_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                sub.model = Some(m.to_string());
+            }
+            if let Some(tl) = sess
+                .current_thought_level
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                sub.thought_level = Some(tl.to_string());
+            }
+            let last_act = sess.last_activity_at.trim();
+            if !last_act.is_empty() {
+                sub.last_activity_at = Some(last_act.to_string());
+            }
+            sub.live_turn_count = Some(sess.turn_count);
+            sub.live_event_count = Some(sess.event_count);
+        }
+    }
+}
+
+fn build_focus_repo_env_overrides(
+    ws: &Workspace,
+    focus_repos: &[String],
+) -> std::collections::BTreeMap<String, String> {
+    let mut env_overrides = std::collections::BTreeMap::new();
+    if focus_repos.is_empty() {
+        return env_overrides;
+    }
+    env_overrides.insert("TASKFLOW_FOCUS_REPOS".to_string(), focus_repos.join(","));
+    if let Some(ref pds) = ws.process_data_store
+        && pds.enabled
+        && pds.is_multi_repo()
+    {
+        let eff = pds.effective_repos();
+        let mut mounts = Vec::new();
+        let mut all_subdir = true;
+        for rid in focus_repos {
+            let Some(found) = eff.iter().find(|r| r.repo_id.eq_ignore_ascii_case(rid)) else {
+                all_subdir = false;
+                break;
+            };
+            let clean = found
+                .mount_path
+                .trim()
+                .replace('\\', "/")
+                .trim_matches('/')
+                .to_string();
+            if clean.is_empty() || clean == "." {
+                all_subdir = false;
+                break;
+            }
+            if !mounts.iter().any(|m: &String| m == &clean) {
+                mounts.push(clean);
+            }
+        }
+        if all_subdir && !mounts.is_empty() {
+            env_overrides.insert("TASKFLOW_FOCUS_REPO_MOUNTS".to_string(), mounts.join(","));
+        }
+    }
+    env_overrides
+}
+
 async fn list_managed_subsessions(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -13250,7 +13416,14 @@ async fn list_managed_subsessions(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let _ = lease.get_workspace(&ws_id).await?;
-    let subsessions = lease.list_workspace_managed_subsessions(&ws_id).await?;
+    let mut subsessions = lease.list_workspace_managed_subsessions(&ws_id).await?;
+    let items = lease.list_workspace_items(&ws_id).await.unwrap_or_default();
+    let live_snap = if !subsessions.is_empty() {
+        fetch_live_workspace_runtime_snapshot(&s, &ws_id).await
+    } else {
+        None
+    };
+    hydrate_managed_subsessions(&mut subsessions, &items, live_snap.as_ref());
     Ok(Json(ListManagedSubsessionsResponse { subsessions }))
 }
 
@@ -13547,6 +13720,13 @@ async fn create_managed_subsession(
         "permission_mode": req.permission_mode.unwrap_or(AcpPermissionMode::AutoInWorkspace),
         "prompt": sub_prompt,
     });
+    let live_snap = fetch_live_workspace_runtime_snapshot(&s, &ws_id).await;
+    let live_main_sess = live_snap.as_ref().and_then(|snap| {
+        snap.sessions.iter().find(|sess| {
+            sanitize_session_key(&sess.session_key) == "main"
+                && sess.agent_profile.eq_ignore_ascii_case(&agent_profile)
+        })
+    });
     let inherit_ws_defaults =
         workspace_defaults_match_target_profile(&lease, &ws, &agent_profile, None).await;
     let latest_main_cfg = find_latest_main_acp_item(&ws_items)
@@ -13559,8 +13739,14 @@ async fn create_managed_subsession(
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_string);
+        let live_main_model = live_main_sess
+            .and_then(|sess| sess.current_model.as_deref())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
         let chosen_model = explicit_model
             .clone()
+            .or(live_main_model)
             .or_else(|| {
                 if inherit_ws_defaults {
                     ws.default_acp_model.clone()
@@ -13575,12 +13761,22 @@ async fn create_managed_subsession(
         let is_orch = chosen_model
             .as_deref()
             .is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"));
+        let live_main_tl = (!is_orch)
+            .then(|| {
+                live_main_sess
+                    .and_then(|sess| sess.current_thought_level.as_deref())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+            })
+            .flatten();
         let chosen_tl = req
             .thought_level
             .as_deref()
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_string)
+            .or(live_main_tl)
             .or_else(|| {
                 if inherit_ws_defaults && !is_orch {
                     ws.default_acp_thought_level.clone()
@@ -13605,6 +13801,7 @@ async fn create_managed_subsession(
         }
     }
 
+    let focus_env_overrides = build_focus_repo_env_overrides(&ws, &focus_repos);
     let item = lease
         .create_task_item(
             &ws_id,
@@ -13619,14 +13816,14 @@ async fn create_managed_subsession(
                 driver_config: Some(driver_cfg),
                 exec_command: String::new(),
                 quiesce_hook_cmd: None,
-                env_overrides: Default::default(),
+                env_overrides: focus_env_overrides,
                 resumable: true,
                 cross_platform: true,
             },
         )
         .await?;
 
-    let subsession = lease
+    let mut subsession = lease
         .create_managed_subsession(taskflow_storage::CreateManagedSubsessionRecord {
             subsession_id: subsession_id.clone(),
             workspace_id: ws_id.clone(),
@@ -13641,6 +13838,11 @@ async fn create_managed_subsession(
             item_id: item.item_id.clone(),
         })
         .await?;
+    hydrate_managed_subsessions(
+        std::slice::from_mut(&mut subsession),
+        std::slice::from_ref(&item),
+        None,
+    );
 
     let dispatch_state = if !trigger_now {
         "QUEUED_MANUAL".to_string()
@@ -13711,11 +13913,34 @@ async fn review_managed_subsession(
 
     if sub.status == ManagedSubsessionStatus::Destroyed {
         return match req.decision {
-            ManagedSubsessionReviewDecision::Accept => Ok(Json(ReviewManagedSubsessionResponse {
-                subsession: sub,
-                next_item_id: None,
-                destroyed: true,
-            })),
+            ManagedSubsessionReviewDecision::Accept => {
+                if sub.review_decision == Some(ManagedSubsessionReviewDecision::Cancel) {
+                    Err(TaskFlowError::Conflict(format!(
+                        "controlled subsession '{sub_id}' is already CANCELLED and DESTROYED"
+                    ))
+                    .into())
+                } else {
+                    Ok(Json(ReviewManagedSubsessionResponse {
+                        subsession: sub,
+                        next_item_id: None,
+                        destroyed: true,
+                    }))
+                }
+            }
+            ManagedSubsessionReviewDecision::Cancel => {
+                if sub.review_decision == Some(ManagedSubsessionReviewDecision::Cancel) {
+                    Ok(Json(ReviewManagedSubsessionResponse {
+                        subsession: sub,
+                        next_item_id: None,
+                        destroyed: true,
+                    }))
+                } else {
+                    Err(TaskFlowError::Conflict(format!(
+                        "controlled subsession '{sub_id}' is already ACCEPTED and DESTROYED"
+                    ))
+                    .into())
+                }
+            }
             ManagedSubsessionReviewDecision::Rework => Err(TaskFlowError::Conflict(format!(
                 "controlled subsession '{sub_id}' is already DESTROYED"
             ))
@@ -13723,10 +13948,25 @@ async fn review_managed_subsession(
         };
     }
     if sub.status == ManagedSubsessionStatus::Accepted
-        && req.decision == ManagedSubsessionReviewDecision::Rework
+        && matches!(
+            req.decision,
+            ManagedSubsessionReviewDecision::Rework | ManagedSubsessionReviewDecision::Cancel
+        )
     {
         return Err(TaskFlowError::Conflict(format!(
-            "controlled subsession '{sub_id}' is already ACCEPTED and cannot be reworked"
+            "controlled subsession '{sub_id}' is already ACCEPTED and cannot be modified"
+        ))
+        .into());
+    }
+    if sub.status == ManagedSubsessionStatus::Cancelled
+        && matches!(
+            req.decision,
+            ManagedSubsessionReviewDecision::Accept | ManagedSubsessionReviewDecision::Rework
+        )
+    {
+        return Err(TaskFlowError::Conflict(format!(
+            "controlled subsession '{sub_id}' is already CANCELLED and cannot transition to {:?}",
+            req.decision
         ))
         .into());
     }
@@ -13816,6 +14056,166 @@ async fn review_managed_subsession(
                     session_key = %sub.session_key,
                     error = %err,
                     "physical purge of accepted controlled subsession returned warning; marking DESTROYED"
+                );
+            }
+            let updated = lease
+                .mark_managed_subsession_destroyed(&ws_id, &sub_id)
+                .await?;
+            if let Ok(h) = crate::messages::request_external_wait::<_, Value>(
+                &s.external,
+                CONTROL_WORKSPACES_DISPATCH_NEXT,
+                Destination::Component(ComponentRef::module("state-ledger")),
+                WorkspaceDispatchNextMsg {
+                    workspace_id: ws_id.clone(),
+                    preferred_item_id: None,
+                },
+                MessageOptions {
+                    lane_key: Some(format!("dispatch:{ws_id}")),
+                    ..Default::default()
+                },
+            )
+            .await
+            {
+                tokio::spawn(async move {
+                    let _ = h.wait(DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT).await;
+                });
+            }
+            Ok(Json(ReviewManagedSubsessionResponse {
+                subsession: updated,
+                next_item_id: None,
+                destroyed: true,
+            }))
+        }
+        ManagedSubsessionReviewDecision::Cancel => {
+            if matches!(ws.git_source, GitRepoSource::BuiltinManaged { .. }) {
+                let review_path = format!("subsessions/{sub_id}/REVIEW.md");
+                let review_md = format!(
+                    "# 受控子会话作废记录：{}\n\n\
+                     - 子会话 ID：`{}`\n\
+                     - 会话通道：`{}`\n\
+                     - 验收结论：`CANCEL`（作废关闭）\n\
+                     - 返工次数：{}\n\
+                     - 作废原因：{}\n\
+                     - 时间：{}\n",
+                    sub.title,
+                    sub.subsession_id,
+                    sub.session_key,
+                    sub.rework_count,
+                    note.as_deref().unwrap_or("main 主会话作废关闭"),
+                    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
+                );
+                let _ = commit_and_maybe_dispatch_workspace_files(
+                    &s,
+                    &ws_id,
+                    vec![WorkspaceFileOp::UpsertBytes {
+                        path: review_path,
+                        content: review_md.into_bytes(),
+                    }],
+                    None,
+                    &format!("chore(taskflow): record subsession {sub_id} cancellation"),
+                    true,
+                )
+                .await;
+            }
+            let skip_reason = note.as_deref().unwrap_or("cancelled by main session");
+            if let Ok(prev_it) = lease.get_task_item(&sub.item_id).await {
+                if matches!(
+                    prev_it.status,
+                    TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+                ) && ws.assigned_node_id.is_some()
+                {
+                    let cmd = WorkspaceInputCommand {
+                        expected_epoch: ws.current_epoch,
+                        idempotency_key: format!("sub-cancel-{}", uuid::Uuid::new_v4().simple()),
+                        payload: WorkspaceInputPayload::Interrupt {
+                            item_id: Some(prev_it.item_id.clone()),
+                        },
+                    };
+                    if let Ok(h) = crate::messages::request_external_wait::<_, Value>(
+                        &s.external,
+                        HOSTING_PROXY_INPUT,
+                        Destination::Component(ComponentRef::module("hosting-proxy")),
+                        ProxyInputMsg {
+                            workspace_id: ws_id.clone(),
+                            cmd,
+                            skip_eval_gate_wait: true,
+                            allow_review_supplement: false,
+                            expected_review_cycle_id: None,
+                        },
+                        MessageOptions::default(),
+                    )
+                    .await
+                    {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            h.wait(Duration::from_secs(5)),
+                        )
+                        .await;
+                    }
+                }
+                if matches!(
+                    prev_it.status,
+                    TaskItemStatus::Pending
+                        | TaskItemStatus::Ready
+                        | TaskItemStatus::Running
+                        | TaskItemStatus::AwaitingInput
+                        | TaskItemStatus::SessionIdle
+                        | TaskItemStatus::Paused
+                        | TaskItemStatus::Failed
+                ) {
+                    let _ = lease
+                        .apply_task_item_action(
+                            &prev_it.item_id,
+                            TaskItemAction::Skip,
+                            Some(skip_reason),
+                        )
+                        .await;
+                }
+            }
+            if let Some(ref rev_iid) = sub.review_item_id
+                && let Ok(rev_it) = lease.get_task_item(rev_iid).await
+                && matches!(
+                    rev_it.status,
+                    TaskItemStatus::Pending | TaskItemStatus::Ready | TaskItemStatus::Paused
+                )
+            {
+                let _ = lease
+                    .apply_task_item_action(
+                        &rev_it.item_id,
+                        TaskItemAction::Skip,
+                        Some("subsession cancelled"),
+                    )
+                    .await;
+            }
+            let _ = lease
+                .mark_managed_subsession_cancelled(&ws_id, &sub_id, note.as_deref())
+                .await?;
+            let reclaim_rec = serde_json::json!({
+                "subsession_id": sub.subsession_id,
+                "title": sub.title,
+                "session_key": sub.session_key,
+                "decision": "CANCEL",
+                "note": note,
+                "destroyed_reason": "main_cancelled",
+            });
+            if let Err(err) = crate::subsession_lifecycle::destroy_ephemeral_draft_subsession(
+                &s.repo_handle,
+                Some(&s.git_handle),
+                &s.transport,
+                &ws_id,
+                &sub.session_key,
+                None,
+                Some(reclaim_rec),
+                false,
+            )
+            .await
+            {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    subsession_id = %sub_id,
+                    session_key = %sub.session_key,
+                    error = %err,
+                    "physical purge of cancelled controlled subsession returned warning; marking DESTROYED"
                 );
             }
             let updated = lease
@@ -13943,33 +14343,59 @@ async fn review_managed_subsession(
             });
             let inherit_ws_defaults =
                 workspace_defaults_match_target_profile(&lease, &ws, &rework_profile, None).await;
+            let live_snap = if prev_cfg.model.is_none()
+                || !prev_cfg.agent_profile.eq_ignore_ascii_case(&rework_profile)
+            {
+                fetch_live_workspace_runtime_snapshot(&s, &ws_id).await
+            } else {
+                None
+            };
+            let live_main_sess = live_snap.as_ref().and_then(|snap| {
+                snap.sessions.iter().find(|sess| {
+                    sanitize_session_key(&sess.session_key) == "main"
+                        && sess.agent_profile.eq_ignore_ascii_case(&rework_profile)
+                })
+            });
             if let Some(map) = driver_cfg.as_object_mut() {
                 let keep_prev_model = prev_cfg
                     .model
-                    .as_ref()
+                    .as_deref()
                     .filter(|_| prev_cfg.agent_profile.eq_ignore_ascii_case(&rework_profile));
-                let chosen_model = keep_prev_model.or_else(|| {
+                let live_main_model = live_main_sess
+                    .and_then(|sess| sess.current_model.as_deref())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty());
+                let chosen_model = keep_prev_model.or(live_main_model).or_else(|| {
                     inherit_ws_defaults
-                        .then_some(ws.default_acp_model.as_ref())
+                        .then_some(ws.default_acp_model.as_deref())
                         .flatten()
                 });
                 if let Some(m) = chosen_model {
-                    map.insert("model".into(), Value::String(m.clone()));
+                    map.insert("model".into(), Value::String(m.to_string()));
                 }
                 let is_orch =
                     chosen_model.is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"));
-                let keep_prev_tl = prev_cfg.thought_level.as_ref().filter(|_| {
+                let keep_prev_tl = prev_cfg.thought_level.as_deref().filter(|_| {
                     !is_orch && prev_cfg.agent_profile.eq_ignore_ascii_case(&rework_profile)
                 });
-                if let Some(tl) = keep_prev_tl.or_else(|| {
+                let live_main_tl = (!is_orch)
+                    .then(|| {
+                        live_main_sess
+                            .and_then(|sess| sess.current_thought_level.as_deref())
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                    })
+                    .flatten();
+                if let Some(tl) = keep_prev_tl.or(live_main_tl).or_else(|| {
                     (inherit_ws_defaults && !is_orch)
-                        .then_some(ws.default_acp_thought_level.as_ref())
+                        .then_some(ws.default_acp_thought_level.as_deref())
                         .flatten()
                 }) {
-                    map.insert("thought_level".into(), Value::String(tl.clone()));
+                    map.insert("thought_level".into(), Value::String(tl.to_string()));
                 }
             }
 
+            let focus_env_overrides = build_focus_repo_env_overrides(&ws, &sub.focus_repos);
             let new_item = lease
                 .create_task_item(
                     &ws_id,
@@ -13984,7 +14410,7 @@ async fn review_managed_subsession(
                         driver_config: Some(driver_cfg),
                         exec_command: String::new(),
                         quiesce_hook_cmd: None,
-                        env_overrides: Default::default(),
+                        env_overrides: focus_env_overrides,
                         resumable: true,
                         cross_platform: true,
                     },
@@ -23791,5 +24217,238 @@ mod tests {
         let chk_ok = super::build_context_manifest_readiness_check(Some(&valid));
         assert_eq!(chk_ok.status, "OK");
         assert!(chk_ok.summary.contains("已配置 1 项 T1 特性映射"));
+    }
+
+    #[test]
+    fn focus_repo_env_overrides_hydration_and_delegation_yield_audit() {
+        use taskflow_proto::{
+            DataRepoConfig, DataStoreLayoutMode, ExecutionDriverMode, GitRepoSource,
+            HarvestAuditLevel, HostedSessionSummary, HostedWorkspaceSnapshot,
+            InteractionTimeoutPolicy, ManagedSubsessionStatus, ProcessDataStoreConfig, TaskItem,
+            TaskItemStatus, TaskPriority, TurnHarvestRecord, Workspace, WorkspaceManagedSubsession,
+            WorkspaceRetentionPolicy, WorkspaceStatus,
+        };
+        let ws = Workspace {
+            default_acp_profile: None,
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: "WS-1".into(),
+            name: "ws".into(),
+            work_dir: "WS-1".into(),
+            owner_group: "core".into(),
+            common_goal: "goal".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            status: WorkspaceStatus::Idle,
+            assigned_node_id: None,
+            current_epoch: 1,
+            instance_token: None,
+            context_revision: 1,
+            head_state_id: None,
+            head_commit_sha: None,
+            context_digest_sha256: None,
+            process_data_store: Some(ProcessDataStoreConfig {
+                enabled: true,
+                layout_mode: DataStoreLayoutMode::MultiSubdir,
+                repos: vec![
+                    DataRepoConfig {
+                        repo_id: "repo-a".into(),
+                        mount_path: "/repo-a/".into(),
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    DataRepoConfig {
+                        repo_id: "repo-b".into(),
+                        mount_path: ".".into(),
+                        enabled: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            active_data_dir: None,
+            data_repo_branch: None,
+            data_repo_head_sha: None,
+            data_repo_dirty_count: 0,
+            data_disk_used_mb: 0,
+            data_repos_state: Vec::new(),
+            node_synced_commit_sha: None,
+            resource_bundle_digest: None,
+            node_synced_resource_digest: None,
+            shared_context_digest: None,
+            node_synced_shared_context_digest: None,
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            metadata_version: 1,
+            context_manifest: None,
+            last_harvest_audit: None,
+            last_harvest_audited_at: None,
+            active_task_id: None,
+            active_item_id: None,
+            pending_interaction: None,
+            last_error: None,
+            runtime_seq: 0,
+            activating: false,
+            pending_transition: None,
+            migrated_out_meta: None,
+            portability_pending_creds: Vec::new(),
+            version: 1,
+            created_at: String::new(),
+            updated_at: String::new(),
+            governance_policy_revision: 0,
+            last_reviewed_commits: Default::default(),
+            auto_review_override: None,
+        };
+        let env_a = super::build_focus_repo_env_overrides(&ws, &["repo-a".into()]);
+        assert_eq!(
+            env_a.get("TASKFLOW_FOCUS_REPOS").map(String::as_str),
+            Some("repo-a")
+        );
+        assert_eq!(
+            env_a.get("TASKFLOW_FOCUS_REPO_MOUNTS").map(String::as_str),
+            Some("repo-a")
+        );
+        // Root mount "." must omit TASKFLOW_FOCUS_REPO_MOUNTS
+        let env_b = super::build_focus_repo_env_overrides(&ws, &["repo-b".into()]);
+        assert!(!env_b.contains_key("TASKFLOW_FOCUS_REPO_MOUNTS"));
+
+        let item = TaskItem {
+            item_id: "ITM-S1".into(),
+            task_id: "TSK-S1".into(),
+            workspace_id: "WS-1".into(),
+            step_index: 1,
+            depends_on: vec![],
+            name: "step".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(serde_json::json!({
+                "agent_profile": "agy",
+                "session_key": "sub-s1",
+                "session_mode": "SINGLE_TURN",
+                "model": "gemini-2.5-pro",
+                "thought_level": "high",
+                "prompt": "do"
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+            status: TaskItemStatus::Completed,
+            progress_pct: 100,
+            structured_outcome: None,
+            turn_harvest: Some(TurnHarvestRecord {
+                scope: Some("TSK-S1".into()),
+                goal_alignment: Some("PARTIAL".into()),
+                summary: "delegated".into(),
+                source_kind: "STRUCTURED_BLOCK".into(),
+                delegated_subsessions: vec!["SUB-1".into()],
+                ..Default::default()
+            }),
+            guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
+            last_error: None,
+            started_at: None,
+            updated_at: String::new(),
+            completed_at: None,
+        };
+        let mut sub = WorkspaceManagedSubsession {
+            subsession_id: "SUB-1".into(),
+            workspace_id: "WS-1".into(),
+            session_key: "sub-s1".into(),
+            parent_session_key: "main".into(),
+            title: "Sub".into(),
+            goal: "Goal".into(),
+            context_brief: "".into(),
+            context_files: vec![],
+            focus_repos: vec![],
+            task_id: "TSK-S1".into(),
+            item_id: "ITM-S1".into(),
+            status: ManagedSubsessionStatus::Running,
+            review_item_id: None,
+            review_decision: None,
+            review_note: None,
+            rework_count: 0,
+            created_at: "2027-01-01T00:00:00Z".into(),
+            updated_at: "2027-01-01T00:00:00Z".into(),
+            destroyed_at: None,
+            agent_profile: None,
+            model: None,
+            thought_level: None,
+            last_activity_at: None,
+            live_turn_count: None,
+            live_event_count: None,
+        };
+        let snap = HostedWorkspaceSnapshot {
+            workspace_id: "WS-1".into(),
+            node_id: "node-1".into(),
+            epoch: 1,
+            workspace_status: WorkspaceStatus::Active,
+            local_context_revision: 1,
+            active_task_id: Some("TSK-S1".into()),
+            active_item_id: Some("ITM-S1".into()),
+            active_stage_name: None,
+            live_progress_pct: 50,
+            driver_mode: Some(ExecutionDriverMode::AcpAgent),
+            child_pid: None,
+            oldest_buffered_seq: 1,
+            latest_output_seq: 19,
+            recent_output_tail: vec![],
+            pending_interaction: None,
+            items_runtime_summary: Default::default(),
+            sessions: vec![HostedSessionSummary {
+                session_key: "sub-s1".into(),
+                agent_profile: "agy".into(),
+                status: "RUNNING".into(),
+                turn_count: 2,
+                event_count: 19,
+                last_activity_at: "2027-01-01T00:05:00Z".into(),
+                ..Default::default()
+            }],
+            shared_facts_pending: None,
+            last_activity_at: "2027-01-01T00:05:00Z".into(),
+        };
+        super::hydrate_managed_subsessions(
+            std::slice::from_mut(&mut sub),
+            std::slice::from_ref(&item),
+            Some(&snap),
+        );
+        assert_eq!(sub.agent_profile.as_deref(), Some("agy"));
+        assert_eq!(sub.model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(sub.thought_level.as_deref(), Some("high"));
+        assert_eq!(sub.live_turn_count, Some(2));
+        assert_eq!(sub.live_event_count, Some(19));
+
+        let mut lvl = HarvestAuditLevel::Healthy;
+        let chk_ok = super::evaluate_outcome_integrity_check_with_drafts_and_subs(
+            std::slice::from_ref(&item),
+            &[],
+            std::slice::from_ref(&sub),
+            true,
+            &mut lvl,
+        );
+        assert_eq!(chk_ok.status, "OK");
+
+        sub.status = ManagedSubsessionStatus::Failed;
+        let mut lvl_fail = HarvestAuditLevel::Healthy;
+        let chk_fail = super::evaluate_outcome_integrity_check_with_drafts_and_subs(
+            std::slice::from_ref(&item),
+            &[],
+            std::slice::from_ref(&sub),
+            true,
+            &mut lvl_fail,
+        );
+        assert_ne!(chk_fail.status, "OK");
     }
 }

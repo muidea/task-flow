@@ -4183,6 +4183,7 @@ async fn dispatch_next_runnable_item_unlocked_with_freshness(
             if matches!(
                 sub.status,
                 taskflow_proto::ManagedSubsessionStatus::Accepted
+                    | taskflow_proto::ManagedSubsessionStatus::Cancelled
                     | taskflow_proto::ManagedSubsessionStatus::Destroyed
             ) {
                 continue;

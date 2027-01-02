@@ -9791,7 +9791,7 @@ impl TaskFlowRepo {
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
                    structured_outcome_json, turn_harvest_json, guard_runs_json, outcome_acknowledged_at, superseded_by_item_id, outcome_ack_note, last_error, started_at, updated_at, completed_at
             FROM task_items
-            WHERE workspace_id = ? AND status = 'SESSION_IDLE' AND driver_mode = 'ACP_AGENT'
+            WHERE workspace_id = ? AND status IN ('SESSION_IDLE', 'RUNNING', 'AWAITING_INPUT') AND driver_mode = 'ACP_AGENT'
             "#,
         )
         .bind(workspace_id)

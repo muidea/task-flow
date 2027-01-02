@@ -8222,6 +8222,266 @@ async fn e2e_main_managed_controlled_subsession_brief_execute_rework_accept_and_
 }
 
 #[tokio::test]
+async fn e2e_managed_subsession_cancel_review_hydration_and_conflict_guards() {
+    use taskflow_proto::{
+        CreateManagedSubsessionRequest, CreateManagedSubsessionResponse,
+        ListManagedSubsessionsResponse, ManagedSubsessionReviewDecision, ManagedSubsessionStatus,
+        ReviewManagedSubsessionRequest, ReviewManagedSubsessionResponse, TaskItemStatus, Workspace,
+        WorkspaceDetailResponse, WorkspaceFileContentResponse,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let adm = "adm-ctrl-cancel";
+    let cls = "cls-ctrl-cancel";
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let client = no_proxy_client();
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            default_acp_profile: Some("mock-acp".into()),
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: None,
+            name: "ws-cancel-sub".into(),
+            owner_group: "core".into(),
+            common_goal: "verify subsession cancel and metadata hydration".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: Some("model-default-1".into()),
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let orch_tok = adm.to_string();
+
+    let created: CreateManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .bearer_auth(&orch_tok)
+        .json(&CreateManagedSubsessionRequest {
+            title: "Cancel Target".into(),
+            goal: "Verify cancel flow".into(),
+            prompt: "standby".into(),
+            context_brief: None,
+            context_files: vec![],
+            agent_profile: Some("mock-acp".into()),
+            model: Some("model-explicit-v1".into()),
+            thought_level: Some("high".into()),
+            permission_mode: None,
+            trigger_immediately: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sub_id = created.subsession.subsession_id.clone();
+    assert_eq!(
+        created.subsession.agent_profile.as_deref(),
+        Some("mock-acp")
+    );
+    assert_eq!(
+        created.subsession.model.as_deref(),
+        Some("model-explicit-v1")
+    );
+
+    let list_resp: ListManagedSubsessionsResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .bearer_auth(&orch_tok)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        list_resp.subsessions[0].agent_profile.as_deref(),
+        Some("mock-acp")
+    );
+    assert_eq!(
+        list_resp.subsessions[0].model.as_deref(),
+        Some("model-explicit-v1")
+    );
+    assert_eq!(
+        list_resp.subsessions[0].thought_level.as_deref(),
+        Some("high")
+    );
+
+    let detail_before: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        detail_before.managed_subsessions[0].model.as_deref(),
+        Some("model-explicit-v1")
+    );
+
+    let cancel_resp: ReviewManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/{}/review",
+            ws.workspace_id, sub_id
+        ))
+        .bearer_auth(&orch_tok)
+        .json(&ReviewManagedSubsessionRequest {
+            decision: ManagedSubsessionReviewDecision::Cancel,
+            note: Some("Superseded by main plan".into()),
+            rework_instruction: None,
+            context_brief_patch: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        cancel_resp.subsession.status,
+        ManagedSubsessionStatus::Destroyed
+    );
+    assert_eq!(
+        cancel_resp.subsession.review_decision,
+        Some(ManagedSubsessionReviewDecision::Cancel)
+    );
+    assert!(cancel_resp.destroyed);
+
+    // Linked item must be skipped with cancellation reason (never "accepted")
+    let detail_after: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cancelled_item = detail_after
+        .items
+        .iter()
+        .find(|it| it.item_id == created.subsession.item_id)
+        .expect("subsession item present");
+    assert_eq!(cancelled_item.status, TaskItemStatus::Skipped);
+    assert_eq!(
+        cancelled_item.last_error.as_deref(),
+        Some("Superseded by main plan")
+    );
+
+    // REVIEW.md must record CANCEL
+    let review_path = format!("subsessions/{sub_id}/REVIEW.md");
+    let review_doc: WorkspaceFileContentResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .query(&[("scope", "workspace"), ("path", review_path.as_str())])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let review_text = review_doc.content.as_deref().unwrap_or("");
+    assert!(review_text.contains("CANCEL"));
+    assert!(review_text.contains("Superseded by main plan"));
+
+    // Repeat CANCEL is idempotent 200
+    let repeat_st = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/{}/review",
+            ws.workspace_id, sub_id
+        ))
+        .bearer_auth(&orch_tok)
+        .json(&ReviewManagedSubsessionRequest {
+            decision: ManagedSubsessionReviewDecision::Cancel,
+            note: None,
+            rework_instruction: None,
+            context_brief_patch: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(repeat_st, reqwest::StatusCode::OK);
+
+    // Subsequent ACCEPT or REWORK after CANCEL must return 409 Conflict
+    for decision in [
+        ManagedSubsessionReviewDecision::Accept,
+        ManagedSubsessionReviewDecision::Rework,
+    ] {
+        let st = client
+            .post(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/subsessions/{}/review",
+                ws.workspace_id, sub_id
+            ))
+            .bearer_auth(&orch_tok)
+            .json(&ReviewManagedSubsessionRequest {
+                decision,
+                note: Some("invalid transition".into()),
+                rework_instruction: Some("retry".into()),
+                context_brief_patch: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(st, reqwest::StatusCode::CONFLICT);
+    }
+
+    shutdown_app(ctrl_h).await;
+}
+
+#[tokio::test]
 async fn e2e_subsession_profile_validation_permanent_4xx_reclaim_and_failure_short_circuit() {
     use axum::extract::Path as AxumPath;
     use axum::http::StatusCode;

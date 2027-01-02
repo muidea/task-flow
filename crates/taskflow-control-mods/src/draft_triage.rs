@@ -4982,6 +4982,36 @@ pub fn run_rules_execution_review_with_evidence(
             .review_verdict
             .as_deref()
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("NEEDS_FIX"));
+        let is_main_session = completed_item
+            .acp_driver_config()
+            .and_then(|c| c.session_key)
+            .map(|k| taskflow_proto::sanitize_session_key(&k))
+            .as_deref()
+            .unwrap_or("main")
+            == "main";
+        let has_delegated_subsessions = th
+            .delegated_subsessions
+            .iter()
+            .any(|s| !s.trim().is_empty());
+        if is_main_session
+            && has_delegated_subsessions
+            && !verdict_blocked
+            && !severity_blocked
+            && actionable_open.is_empty()
+            && status_upper != "BLOCKED"
+        {
+            return DraftExecutionReviewVerdict {
+                passed: true,
+                awaiting_human_action: false,
+                missing_points: Vec::new(),
+                summary: format!(
+                    "已委托受控子会话（{}）接力执行，本轮正常让渡槽位。",
+                    th.delegated_subsessions.join(", ")
+                ),
+                followup_instruction: None,
+                provider: "RULES".into(),
+            };
+        }
         if alignment_blocked || verdict_blocked || severity_blocked || !actionable_open.is_empty() {
             if alignment_blocked
                 && !verdict_blocked_needs_fix
@@ -7156,6 +7186,7 @@ mod tests {
                 change_kind: None,
                 needs_human_action: None,
                 handoff_drafts: vec![],
+                delegated_subsessions: vec![],
             }),
             last_error: None,
             started_at: None,
@@ -7485,6 +7516,7 @@ mod tests {
             change_kind: None,
             needs_human_action: None,
             handoff_drafts: vec![],
+            delegated_subsessions: vec![],
         };
         let item = TaskItem {
             item_id: "ITM-FB".into(),
@@ -7621,6 +7653,7 @@ mod tests {
             change_kind: None,
             needs_human_action: None,
             handoff_drafts: vec![],
+            delegated_subsessions: vec![],
         };
         let item = TaskItem {
             item_id: "ITM-CJK".into(),
@@ -7689,6 +7722,7 @@ mod tests {
             change_kind: None,
             needs_human_action: None,
             handoff_drafts: vec![],
+            delegated_subsessions: vec![],
         };
 
         // 1. passed=true with optimistic filler in missing_points must drop LLM filler
@@ -7819,6 +7853,7 @@ mod tests {
             change_kind: None,
             needs_human_action: None,
             handoff_drafts: vec![],
+            delegated_subsessions: vec![],
         };
         let mut item = TaskItem {
             item_id: "ITM-C".into(),
@@ -9667,6 +9702,7 @@ mod tests {
                 priority: None,
             }),
             handoff_drafts: vec![],
+            delegated_subsessions: vec![],
         };
         let req_pass = GuardRunEvidence {
             rule_id: "r1".into(),
@@ -9967,5 +10003,73 @@ mod tests {
         let only_origin = run_l1_rules_triage(&draft, &[ws_origin], Some("WS-ORIGIN"));
         assert!(only_origin.matched_workspace_id.is_none());
         assert!(only_origin.match_candidates.is_empty());
+    }
+
+    #[test]
+    fn delegation_yield_review_allows_main_only_and_still_blocks_needs_fix() {
+        let mut draft = mk_draft("do work");
+        draft.draft_id = "DRF-DEL-1".into();
+        draft.title = Some("Delegated task".into());
+        draft.status = DraftStatus::Dispatched;
+        let main_item = TaskItem {
+            item_id: "ITM-MAIN-1".into(),
+            task_id: "TSK-1".into(),
+            workspace_id: "WS-1".into(),
+            step_index: 1,
+            name: "step".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+            driver_config: Some(serde_json::json!({
+                "agent_profile": "agy",
+                "session_key": "main",
+                "session_mode": "MULTI_TURN",
+                "prompt": "delegate"
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+            status: taskflow_proto::TaskItemStatus::Completed,
+            progress_pct: 100,
+            structured_outcome: None,
+            turn_harvest: Some(taskflow_proto::TurnHarvestRecord {
+                scope: Some("TSK-1".into()),
+                goal_alignment: Some("PARTIAL".into()),
+                summary: "delegated".into(),
+                source_kind: "STRUCTURED_BLOCK".into(),
+                delegated_subsessions: vec!["SUB-1".into()],
+                ..Default::default()
+            }),
+            last_error: None,
+            started_at: None,
+            updated_at: String::new(),
+            completed_at: None,
+            guard_runs: vec![],
+            outcome_acknowledged_at: None,
+            superseded_by_item_id: None,
+            outcome_ack_note: None,
+        };
+        let ok = run_rules_execution_review_with_evidence(&draft, &main_item, None);
+        assert!(ok.passed);
+        assert!(ok.followup_instruction.is_none());
+
+        // Non-main subsession must NOT bypass review via delegated_subsessions
+        let mut sub_item = main_item.clone();
+        sub_item.driver_config = Some(serde_json::json!({
+            "agent_profile": "agy",
+            "session_key": "sub-1",
+            "session_mode": "SINGLE_TURN",
+            "prompt": "work"
+        }));
+        let sub_blocked = run_rules_execution_review_with_evidence(&draft, &sub_item, None);
+        assert!(!sub_blocked.passed);
+
+        // main turn with NEEDS_FIX must still fail review
+        let mut fix_item = main_item;
+        fix_item.turn_harvest.as_mut().unwrap().review_verdict = Some("NEEDS_FIX".into());
+        let fix_blocked = run_rules_execution_review_with_evidence(&draft, &fix_item, None);
+        assert!(!fix_blocked.passed);
     }
 }

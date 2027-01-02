@@ -5767,6 +5767,7 @@ mod tests {
             change_kind: None,
             needs_human_action: None,
             handoff_drafts: vec![],
+            delegated_subsessions: vec![],
         };
         reconcile_harvest_governance_fields(&mut clean_harvest, &[], Some(&policy));
         assert_eq!(clean_harvest.goal_alignment.as_deref(), Some("PASS"));

@@ -590,6 +590,7 @@ async fn fetch_active_subsession_ids(
                     !matches!(
                         sub.status,
                         ManagedSubsessionStatus::Accepted
+                            | ManagedSubsessionStatus::Cancelled
                             | ManagedSubsessionStatus::Destroyed
                             | ManagedSubsessionStatus::Failed
                     )

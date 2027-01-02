@@ -2880,6 +2880,29 @@ async fn handle_server_request_with_trusted_env(
     .await
 }
 
+fn parse_focus_repo_mounts_from_env(ws_env: &BTreeMap<String, String>) -> Vec<String> {
+    let Some(raw) = ws_env.get("TASKFLOW_FOCUS_REPO_MOUNTS") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let norm = part.trim().replace('\\', "/");
+        let clean = norm.trim_matches('/');
+        if clean.is_empty()
+            || clean == "."
+            || clean
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            continue;
+        }
+        if !out.iter().any(|m: &String| m == clean) {
+            out.push(clean.to_string());
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_server_request_with_mode(
     method: &str,
@@ -3001,6 +3024,31 @@ async fn handle_server_request_with_mode(
                     -32001,
                     "writing to '.taskflow-data-repos.json' is not permitted".to_string(),
                 ));
+            }
+            if root_kind == AcpPathRoot::Data {
+                let focus_mounts = parse_focus_repo_mounts_from_env(ws_env);
+                if !focus_mounts.is_empty() {
+                    let rel_norm = clean.replace('\\', "/");
+                    let rel_trimmed = rel_norm.trim_matches('/');
+                    let allowed = focus_mounts.iter().any(|m| {
+                        rel_trimmed == m.as_str() || rel_trimmed.starts_with(&format!("{m}/"))
+                    });
+                    if !allowed {
+                        tracing::warn!(
+                            path = %rel_trimmed,
+                            focus_mounts = ?focus_mounts,
+                            "[FOCUS_REPO_VIOLATION] rejected subsession write outside focus_repos"
+                        );
+                        return Err((
+                            -32003,
+                            format!(
+                                "[FOCUS_REPO_VIOLATION] subsession write to '{}' is outside focus_repos mounts [{}]",
+                                rel_trimmed,
+                                focus_mounts.join(", ")
+                            ),
+                        ));
+                    }
+                }
             }
             if (root_kind == AcpPathRoot::Tmp
                 && (clean_lower == "runtime"
@@ -5980,5 +6028,119 @@ for line in sys.stdin:
             !overlap_roots.iter().any(|r| r.starts_with(&tmp_dir)),
             "toolchain cache roots must never overlap tmp dir"
         );
+    }
+
+    #[tokio::test]
+    async fn focus_repo_mounts_blocks_out_of_scope_writes_without_mkdir_and_allows_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(data_dir.join("repo-a")).unwrap();
+        std::fs::create_dir_all(data_dir.join("repo-b")).unwrap();
+        std::fs::write(data_dir.join("repo-b").join("existing.txt"), "sibling-read").unwrap();
+
+        let mut ws_env = BTreeMap::new();
+        ws_env.insert(
+            "TASKFLOW_DATA_DIR".to_string(),
+            data_dir.to_string_lossy().to_string(),
+        );
+        ws_env.insert(
+            "TASKFLOW_FOCUS_REPO_MOUNTS".to_string(),
+            "repo-a".to_string(),
+        );
+        let (perm_tx, _perm_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (err_tx, _err_rx) = tokio::sync::mpsc::unbounded_channel();
+        let slot: super::BridgeSlot = Arc::new(tokio::sync::RwLock::new(Some(Arc::new(
+            super::ActiveTurnBridge {
+                permission_mode: AcpPermissionMode::AutoInWorkspace,
+                allow_always_keys: Arc::new(tokio::sync::Mutex::new(
+                    std::collections::HashSet::new(),
+                )),
+                event_tx: ev_tx,
+                stderr_tx: err_tx,
+                permission_tx: perm_tx,
+            },
+        ))));
+        let terms: super::TerminalMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let red: super::SharedRedactor = Arc::new(std::sync::RwLock::new(Arc::new(
+            crate::runtime_resources::SecretRedactor::empty(),
+        )));
+        let trusted_empty = TrustedToolchainEnv::for_test(BTreeMap::new());
+
+        // Write inside repo-a succeeds
+        super::handle_server_request_with_mode(
+            "fs/write_text_file",
+            &json!({
+                "path": data_dir.join("repo-a").join("ok.txt").to_string_lossy(),
+                "content": "allowed"
+            }),
+            &ws_dir,
+            &ws_env,
+            &trusted_empty,
+            &slot,
+            &terms,
+            &red,
+            false,
+        )
+        .await
+        .expect("write inside focus repo-a must succeed");
+        assert_eq!(
+            std::fs::read_to_string(data_dir.join("repo-a").join("ok.txt")).unwrap(),
+            "allowed"
+        );
+
+        // Write outside focus_repos (repo-b/newdir) fails BEFORE create_dir_all
+        let err = super::handle_server_request_with_mode(
+            "fs/write_text_file",
+            &json!({
+                "path": data_dir.join("repo-b").join("newdir").join("blocked.txt").to_string_lossy(),
+                "content": "nope"
+            }),
+            &ws_dir,
+            &ws_env,
+            &trusted_empty,
+            &slot,
+            &terms,
+            &red,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, -32003);
+        assert!(err.1.contains("[FOCUS_REPO_VIOLATION]"));
+        assert!(!data_dir.join("repo-b").join("newdir").exists());
+
+        // Read outside focus_repos remains allowed
+        let read_out = super::handle_server_request_with_mode(
+            "fs/read_text_file",
+            &json!({ "path": data_dir.join("repo-b").join("existing.txt").to_string_lossy() }),
+            &ws_dir,
+            &ws_env,
+            &trusted_empty,
+            &slot,
+            &terms,
+            &red,
+            false,
+        )
+        .await
+        .expect("read of sibling repo-b must remain allowed");
+        assert_eq!(read_out["content"], "sibling-read");
+
+        // Write inside workspace dir remains allowed
+        super::handle_server_request_with_mode(
+            "fs/write_text_file",
+            &json!({ "path": "notes.md", "content": "ws-ok" }),
+            &ws_dir,
+            &ws_env,
+            &trusted_empty,
+            &slot,
+            &terms,
+            &red,
+            false,
+        )
+        .await
+        .expect("write inside workspace dir must remain allowed");
     }
 }

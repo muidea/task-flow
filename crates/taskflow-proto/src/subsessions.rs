@@ -11,6 +11,7 @@ pub enum ManagedSubsessionStatus {
     Reviewing,
     ReworkRequested,
     Accepted,
+    Cancelled,
     Destroyed,
     Failed,
 }
@@ -24,6 +25,7 @@ impl ManagedSubsessionStatus {
             Self::Reviewing => "REVIEWING",
             Self::ReworkRequested => "REWORK_REQUESTED",
             Self::Accepted => "ACCEPTED",
+            Self::Cancelled => "CANCELLED",
             Self::Destroyed => "DESTROYED",
             Self::Failed => "FAILED",
         }
@@ -37,6 +39,7 @@ impl ManagedSubsessionStatus {
             "REVIEWING" => Some(Self::Reviewing),
             "REWORK_REQUESTED" => Some(Self::ReworkRequested),
             "ACCEPTED" => Some(Self::Accepted),
+            "CANCELLED" | "CANCELED" => Some(Self::Cancelled),
             "DESTROYED" => Some(Self::Destroyed),
             "FAILED" => Some(Self::Failed),
             _ => None,
@@ -49,6 +52,7 @@ impl ManagedSubsessionStatus {
 pub enum ManagedSubsessionReviewDecision {
     Accept,
     Rework,
+    Cancel,
 }
 
 impl ManagedSubsessionReviewDecision {
@@ -56,6 +60,7 @@ impl ManagedSubsessionReviewDecision {
         match self {
             Self::Accept => "ACCEPT",
             Self::Rework => "REWORK",
+            Self::Cancel => "CANCEL",
         }
     }
 
@@ -63,6 +68,7 @@ impl ManagedSubsessionReviewDecision {
         match raw.trim().to_ascii_uppercase().as_str() {
             "ACCEPT" => Some(Self::Accept),
             "REWORK" => Some(Self::Rework),
+            "CANCEL" | "DISCARD" | "ABORT" => Some(Self::Cancel),
             _ => None,
         }
     }
@@ -96,6 +102,18 @@ pub struct WorkspaceManagedSubsession {
     pub updated_at: String,
     #[serde(default)]
     pub destroyed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_turn_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_event_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -150,4 +168,64 @@ pub struct ReviewManagedSubsessionResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListManagedSubsessionsResponse {
     pub subsessions: Vec<WorkspaceManagedSubsession>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_subsession_cancel_enum_and_backward_compat_serde() {
+        assert_eq!(ManagedSubsessionStatus::Cancelled.as_str(), "CANCELLED");
+        assert_eq!(
+            ManagedSubsessionStatus::parse("CANCELLED"),
+            Some(ManagedSubsessionStatus::Cancelled)
+        );
+        assert_eq!(
+            ManagedSubsessionStatus::parse("canceled"),
+            Some(ManagedSubsessionStatus::Cancelled)
+        );
+        assert_eq!(ManagedSubsessionReviewDecision::Cancel.as_str(), "CANCEL");
+        assert_eq!(
+            ManagedSubsessionReviewDecision::parse("CANCEL"),
+            Some(ManagedSubsessionReviewDecision::Cancel)
+        );
+        assert_eq!(
+            ManagedSubsessionReviewDecision::parse("discard"),
+            Some(ManagedSubsessionReviewDecision::Cancel)
+        );
+        assert_eq!(
+            ManagedSubsessionReviewDecision::parse("abort"),
+            Some(ManagedSubsessionReviewDecision::Cancel)
+        );
+
+        let legacy_json = serde_json::json!({
+            "subsession_id": "SUB-1",
+            "workspace_id": "WS-1",
+            "session_key": "sub-1",
+            "parent_session_key": "main",
+            "title": "Legacy",
+            "goal": "Goal",
+            "context_brief": "",
+            "task_id": "TSK-1",
+            "item_id": "ITM-1",
+            "status": "CANCELLED",
+            "review_decision": "CANCEL",
+            "created_at": "2027-01-01T00:00:00Z",
+            "updated_at": "2027-01-01T00:00:00Z"
+        });
+        let sub: WorkspaceManagedSubsession =
+            serde_json::from_value(legacy_json).expect("legacy payload should deserialize");
+        assert_eq!(sub.status, ManagedSubsessionStatus::Cancelled);
+        assert_eq!(
+            sub.review_decision,
+            Some(ManagedSubsessionReviewDecision::Cancel)
+        );
+        assert!(sub.agent_profile.is_none());
+        assert!(sub.model.is_none());
+        assert!(sub.thought_level.is_none());
+        assert!(sub.last_activity_at.is_none());
+        assert!(sub.live_turn_count.is_none());
+        assert!(sub.live_event_count.is_none());
+    }
 }

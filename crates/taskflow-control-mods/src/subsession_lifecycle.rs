@@ -2810,6 +2810,42 @@ fn build_managed_subsession_review_prompt(
         });
     let data_branch = ws.data_repo_branch.as_deref().unwrap_or("-");
     let data_sha = ws.data_repo_head_sha.as_deref().unwrap_or("-");
+    let repo_summary_line = if ws.data_repos_state.is_empty() {
+        format!("- 数据仓库当前分支 / Commit：`{data_branch}` @ `{data_sha}`")
+    } else {
+        let focus_lower: HashSet<String> = sub
+            .focus_repos
+            .iter()
+            .map(|r| r.trim().to_ascii_lowercase())
+            .collect();
+        let mut entries = Vec::new();
+        for st in &ws.data_repos_state {
+            let is_focus = focus_lower.contains(&st.repo_id.to_ascii_lowercase());
+            if focus_lower.is_empty() || is_focus || st.dirty_count > 0 {
+                let br = st.branch.as_deref().unwrap_or("-");
+                let sha = st
+                    .head_sha
+                    .as_deref()
+                    .map(|s| s.chars().take(7).collect::<String>())
+                    .unwrap_or_else(|| "-".to_string());
+                let dirty_tag = if st.dirty_count > 0 {
+                    format!("(dirty={})", st.dirty_count)
+                } else {
+                    String::new()
+                };
+                entries.push(format!("`{}@{br}@{sha}{dirty_tag}`", st.repo_id));
+            }
+        }
+        format!(
+            "- 多仓快照（共 {} 个子仓）：{}",
+            ws.data_repos_state.len(),
+            if entries.is_empty() {
+                "全部干净".to_string()
+            } else {
+                entries.join(", ")
+            }
+        )
+    };
     let mut prompt = format!(
         "[TaskFlow 受控子会话验收通知]\n\
          你创建并委托的隔离子会话已完成本轮执行，请立即对其成果进行验收决策：\n\
@@ -2820,7 +2856,7 @@ fn build_managed_subsession_review_prompt(
          - 关联任务 / 执行项：`{}` / `{}`（执行状态：`{}`）\n\
          - 任务说明文件：`subsessions/{}/BRIEF.md`\n\
          - 执行结果文件：`.taskflow/outcomes/{}.json`\n\
-         - 数据仓库当前分支 / Commit：`{}` @ `{}`\n\
+         {}\n\
          - 产出摘要：{}",
         sub.subsession_id,
         sub.title,
@@ -2832,18 +2868,92 @@ fn build_managed_subsession_review_prompt(
         item_status,
         sub.subsession_id,
         sub.task_id,
-        data_branch,
-        data_sha,
+        repo_summary_line,
         outcome_preview.replace('\n', " "),
     );
+    if !sub.focus_repos.is_empty() {
+        prompt.push_str(&format!("\n- 聚焦子仓：`{}`", sub.focus_repos.join("`, `")));
+        let focus_lower: HashSet<String> = sub
+            .focus_repos
+            .iter()
+            .map(|r| r.trim().to_ascii_lowercase())
+            .collect();
+        let dirty_out_of_scope: Vec<String> = ws
+            .data_repos_state
+            .iter()
+            .filter(|st| {
+                st.dirty_count > 0 && !focus_lower.contains(&st.repo_id.to_ascii_lowercase())
+            })
+            .map(|st| format!("{} (dirty={})", st.repo_id, st.dirty_count))
+            .collect();
+        let mut out_of_scope_files: Vec<String> = Vec::new();
+        if let Some(ref pds) = ws.process_data_store
+            && pds.enabled
+            && pds.is_multi_repo()
+            && let Some(outcome) = item_opt.and_then(|it| it.structured_outcome.as_ref())
+        {
+            let eff_repos = pds.effective_repos();
+            for field in ["turn_changed_files", "changed_files"] {
+                if let Some(arr) = outcome.get(field).and_then(Value::as_array) {
+                    for v in arr {
+                        if let Some(raw_p) = v.as_str() {
+                            let norm = raw_p
+                                .trim()
+                                .replace('\\', "/")
+                                .trim_start_matches("./")
+                                .trim_start_matches('/')
+                                .to_string();
+                            if norm.is_empty() {
+                                continue;
+                            }
+                            if let Some(matched_repo) = eff_repos.iter().find(|r| {
+                                let mp = r
+                                    .mount_path
+                                    .trim()
+                                    .replace('\\', "/")
+                                    .trim_matches('/')
+                                    .to_string();
+                                !mp.is_empty()
+                                    && mp != "."
+                                    && (norm == mp || norm.starts_with(&format!("{mp}/")))
+                            }) && !focus_lower
+                                .contains(&matched_repo.repo_id.to_ascii_lowercase())
+                                && out_of_scope_files.len() < 8
+                                && !out_of_scope_files.iter().any(|x| x == &norm)
+                            {
+                                out_of_scope_files
+                                    .push(format!("{} [{}]", norm, matched_repo.repo_id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !dirty_out_of_scope.is_empty() || !out_of_scope_files.is_empty() {
+            prompt.push_str("\n\n⚠️ [越界修改告警] 检测到超出 `focus_repos` 白名单的改动，请重点核查并决定 `REWORK` 或 `CANCEL`：");
+            if !dirty_out_of_scope.is_empty() {
+                prompt.push_str(&format!(
+                    "\n  - 非目标脏仓：{}",
+                    dirty_out_of_scope.join(", ")
+                ));
+            }
+            if !out_of_scope_files.is_empty() {
+                prompt.push_str(&format!(
+                    "\n  - 越界变更文件（最多展示 8 条）：{}",
+                    out_of_scope_files.join(", ")
+                ));
+            }
+        }
+    }
     if let Some(err) = last_error {
         prompt.push_str(&format!("\n- 执行异常信息：{}", clip_preview(err, 400)));
     }
     prompt.push_str(&format!(
         "\n\n请核对实际产出后调用受控接口完成闭环决策：\n\
-         - 验收通过并销毁子会话：`POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/$TASKFLOW_WORKSPACE_ID/subsessions/{}/review`（Header: `X-TaskFlow-Orchestrator-Token: $TASKFLOW_ORCHESTRATOR_TOKEN`，Body: `{{\"decision\":\"ACCEPT\",\"note\":\"验收通过结论\"}}`）\n\
-         - 退回子会话继续收口：`POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/$TASKFLOW_WORKSPACE_ID/subsessions/{}/review`（Body: `{{\"decision\":\"REWORK\",\"note\":\"遗留问题说明\",\"rework_instruction\":\"具体修复与收口要求\"}}`）",
-        sub.subsession_id, sub.subsession_id,
+         - 验收通过并销毁子会话：`POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/$TASKFLOW_WORKSPACE_ID/subsessions/{}/review`（Header: `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN`，Body: `{{\"decision\":\"ACCEPT\",\"note\":\"验收通过结论\"}}`）\n\
+         - 退回子会话继续收口：`POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/$TASKFLOW_WORKSPACE_ID/subsessions/{}/review`（Body: `{{\"decision\":\"REWORK\",\"note\":\"遗留问题说明\",\"rework_instruction\":\"具体修复与收口要求\"}}`）\n\
+         - 作废并销毁子会话：`POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/$TASKFLOW_WORKSPACE_ID/subsessions/{}/review`（Body: `{{\"decision\":\"CANCEL\",\"note\":\"作废原因\"}}`）",
+        sub.subsession_id, sub.subsession_id, sub.subsession_id,
     ));
     prompt
 }
@@ -2972,7 +3082,9 @@ async fn trigger_main_review_for_managed_subsessions_locked(
             .filter(|s| {
                 !matches!(
                     s.status,
-                    ManagedSubsessionStatus::Accepted | ManagedSubsessionStatus::Destroyed
+                    ManagedSubsessionStatus::Accepted
+                        | ManagedSubsessionStatus::Cancelled
+                        | ManagedSubsessionStatus::Destroyed
                 )
             })
             .map(|s| s.item_id.as_str())
@@ -3064,7 +3176,9 @@ async fn trigger_main_review_for_managed_subsessions_locked(
         .filter(|s| {
             !matches!(
                 s.status,
-                ManagedSubsessionStatus::Accepted | ManagedSubsessionStatus::Destroyed
+                ManagedSubsessionStatus::Accepted
+                    | ManagedSubsessionStatus::Cancelled
+                    | ManagedSubsessionStatus::Destroyed
             )
         })
         .map(|s| s.item_id.as_str())
@@ -5258,5 +5372,85 @@ mod tests {
             .await;
         assert!(cleared);
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn managed_subsession_review_prompt_reports_multirepo_scope_violation_and_cancel() {
+        let mut ws = mk_ws(Some(ProcessDataStoreConfig {
+            enabled: true,
+            layout_mode: taskflow_proto::DataStoreLayoutMode::MultiSubdir,
+            repos: vec![
+                taskflow_proto::DataRepoConfig {
+                    repo_id: "repo-a".into(),
+                    mount_path: "repo-a".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                taskflow_proto::DataRepoConfig {
+                    repo_id: "repo-b".into(),
+                    mount_path: "repo-b".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }));
+        ws.workspace_id = "WS-MR".into();
+        ws.data_repos_state = vec![
+            taskflow_proto::DataRepoRuntimeState {
+                repo_id: "repo-a".into(),
+                mount_path: "repo-a".into(),
+                branch: Some("main".into()),
+                head_sha: Some("1111111abcdef".into()),
+                dirty_count: 1,
+                ..Default::default()
+            },
+            taskflow_proto::DataRepoRuntimeState {
+                repo_id: "repo-b".into(),
+                mount_path: "repo-b".into(),
+                branch: Some("main".into()),
+                head_sha: Some("2222222abcdef".into()),
+                dirty_count: 2,
+                ..Default::default()
+            },
+        ];
+        let sub = taskflow_proto::WorkspaceManagedSubsession {
+            subsession_id: "SUB-MR1".into(),
+            workspace_id: "WS-MR".into(),
+            session_key: "sub-mr1".into(),
+            parent_session_key: "main".into(),
+            title: "Slice A".into(),
+            goal: "Update repo-a".into(),
+            context_brief: "".into(),
+            context_files: vec![],
+            focus_repos: vec!["repo-a".into()],
+            task_id: "TSK-1".into(),
+            item_id: "ITM-1".into(),
+            status: taskflow_proto::ManagedSubsessionStatus::PendingMainReview,
+            review_item_id: None,
+            review_decision: None,
+            review_note: None,
+            rework_count: 0,
+            created_at: "2027-01-01T00:00:00Z".into(),
+            updated_at: "2027-01-01T00:00:00Z".into(),
+            destroyed_at: None,
+            agent_profile: None,
+            model: None,
+            thought_level: None,
+            last_activity_at: None,
+            live_turn_count: None,
+            live_event_count: None,
+        };
+        let mut item = mk_item();
+        item.structured_outcome = Some(json!({
+            "response_preview": "done",
+            "turn_changed_files": ["repo-b/src/main.rs"]
+        }));
+        let prompt = super::build_managed_subsession_review_prompt(&sub, Some(&item), &ws);
+        assert!(prompt.contains("repo-a@main@1111111(dirty=1)"));
+        assert!(prompt.contains("repo-b@main@2222222(dirty=2)"));
+        assert!(prompt.contains("⚠️ [越界修改告警]"));
+        assert!(prompt.contains("repo-b/src/main.rs [repo-b]"));
+        assert!(prompt.contains("\"decision\":\"CANCEL\""));
     }
 }

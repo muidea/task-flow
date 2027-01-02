@@ -13208,6 +13208,7 @@ function ingestSessionUpdate(rec, opts = {}) {
   const incomingSeq = Number(rec.seq || 0);
   const incomingTs = String(rec.timestamp || '');
   let splitSlotAllocated = false;
+  let coalescedQuiesceReplay = false;
   if (isAppendedPrompt) {
     parsedUserPrompt = splitAcpUserPrompt(extractAcpText(payload), payload?.injected_context);
     const curKey =
@@ -13248,6 +13249,18 @@ function ingestSessionUpdate(rec, opts = {}) {
         slotKey = candidate;
         splitSlotAllocated = true;
       } else {
+        if (
+          !existingRecall &&
+          curTurn &&
+          !curTurn.hasCompletionEvent &&
+          curTurn.userText &&
+          incomingUserText &&
+          curTurn.userText === incomingUserText &&
+          (Boolean(payload?.replayed_after_quiesce) ||
+            (incomingSeq > 0 && curTurn.userPromptSeq > 0 && incomingSeq !== curTurn.userPromptSeq))
+        ) {
+          coalescedQuiesceReplay = true;
+        }
         slotKey = curKey ?? turnIdx;
       }
     }
@@ -13280,6 +13293,8 @@ function ingestSessionUpdate(rec, opts = {}) {
       guardRuns: null,
       guardAutoFix: null,
       reviewAutoFix: null,
+      replayedAfterQuiesce: false,
+      replayCount: 0,
     };
     bucket.turnOrder.push(slotKey);
     bucket.turnOrder.sort((a, b) => a - b);
@@ -13346,6 +13361,21 @@ function ingestSessionUpdate(rec, opts = {}) {
       if (lc.wsId) scheduleSubSessionDetailRefresh(lc.wsId);
     }
   } else if (kind === 'USER_PROMPT') {
+    if (coalescedQuiesceReplay) {
+      turn.replayedAfterQuiesce = true;
+      turn.replayCount = (turn.replayCount || 0) + 1;
+      if (incomingSeq > 0 && incomingSeq > (turn.userPromptSeq || 0)) {
+        turn.userPromptSeq = incomingSeq;
+      }
+      if (incomingTs) turn.lastEventAt = incomingTs;
+      if (rec.item_id) turn.itemId = rec.item_id;
+      if (!fromHistory && skey === lc.sessionKey) {
+        lc.turnStreaming = true;
+        lc._localTurnEndedAt = null;
+        lc._localTurnEndedItemId = null;
+      }
+      return;
+    }
     const existingRecall = getTurnRecallInfo(lc, skey, turnIdx);
     const hasPendingNewerOptimistic = bucket.turnOrder.some(
       n => n > turnIdx && bucket.turns[n] && !bucket.turns[n].itemId && !bucket.turns[n].hasCompletionEvent
@@ -17172,6 +17202,8 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
     turn.turnIndex,
     turn.completed ? 1 : 0,
     turn.optimisticFailed ? 1 : 0,
+    turn.replayedAfterQuiesce ? 1 : 0,
+    turn.replayCount || 0,
     autoFixSig,
     reviewAutoFixSig,
     revExSig,
@@ -17336,12 +17368,14 @@ function renderAcpTurnCard(turn) {
           </div>`
       : draftFollowupMeta
         ? `<div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
+              ${turn.replayedAfterQuiesce ? `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-semibold" title="节点静默中断后自动恢复重试，已合并重复提示">↻ 中断恢复重试${turn.replayCount > 1 ? ` ×${esc(String(turn.replayCount))}` : ''}</span>` : ''}
               <span class="px-1.5 py-0.5 rounded bg-sky-100 border border-sky-300 text-sky-900 font-semibold">${esc(draftFollowupMeta.isAuto ? `🔁 草案自动核验补充 第 ${draftFollowupMeta.round} 轮` : `🔁 草案补充执行 第 ${draftFollowupMeta.round} 轮`)}</span>
               <span class="px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-700 font-semibold break-all">${esc(draftFollowupMeta.draftId)}</span>
               <span>${esc(draftFollowupMeta.isAuto ? '系统自动触发' : '补充触发')} · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</span>
               ${canRecallActive ? `<button type="button" data-action="wc-recall-turn" data-turn="${esc(String(cardSlotKey))}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold" title="中止当前轮并将原指令与附件回填输入框">↩ 撤回编辑</button>` : ''}
             </div>`
         : `<div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
+              ${turn.replayedAfterQuiesce ? `<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-semibold" title="节点静默中断后自动恢复重试，已合并重复提示">↻ 中断恢复重试${turn.replayCount > 1 ? ` ×${esc(String(turn.replayCount))}` : ''}</span>` : ''}
               <span>我 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</span>
               ${recallInfo ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-semibold">已撤回重编</span>' : ''}
               ${canRecallActive ? `<button type="button" data-action="wc-recall-turn" data-turn="${esc(String(cardSlotKey))}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold" title="中止当前轮并将原指令与附件回填输入框">↩ 撤回编辑</button>` : ''}
@@ -18852,6 +18886,7 @@ function isDestroyedEphemeralSubSession(
   if (
     linkedDraft?.subsession_reclaim_status === 'DESTROYED' ||
     managedSub?.status === 'DESTROYED' ||
+    managedSub?.status === 'CANCELLED' ||
     bucket?.destroyed
   ) {
     return true;
@@ -18863,7 +18898,7 @@ function isDestroyedEphemeralSubSession(
     ['RUNNING', 'AWAITING_INPUT', 'SESSION_IDLE', 'READY', 'PENDING', 'PAUSED'].includes(it.status)
   );
   if (hasLiveOrQueued) return false;
-  if (managedSub && managedSub.status !== 'DESTROYED') return false;
+  if (managedSub && !['DESTROYED', 'CANCELLED'].includes(managedSub.status)) return false;
   if (!linkedDraft) return true;
   if (['COMPLETED', 'ARCHIVED', 'MERGED'].includes(linkedDraft.status)) return true;
   return false;
@@ -19125,14 +19160,22 @@ function collectWorkspaceSubSessions() {
     const turnCount =
       bucket?.turnOrder?.length ||
       liveSess?.turn_count ||
+      managedSub?.live_turn_count ||
       (itemSt === 'COMPLETED' ? 1 : 0);
     const modelName =
       bucket?.currentModelName ||
       liveSess?.current_model_name ||
       bucket?.currentModel ||
       liveSess?.current_model ||
+      managedSub?.model ||
       latestItem?.driver_config?.model ||
       '';
+    const lastActivityAt =
+      liveSess?.last_activity_at ||
+      managedSub?.last_activity_at ||
+      latestItem?.updated_at ||
+      '';
+    const eventCount = Number(liveSess?.event_count ?? managedSub?.live_event_count ?? 0) || 0;
     const title =
       linkedDraft?.title ||
       managedSub?.title ||
@@ -19151,7 +19194,10 @@ function collectWorkspaceSubSessions() {
       isDraft,
       isManagedSub,
       managedStatus: managedSub?.status || '',
+      managedDecision: managedSub?.review_decision || '',
       managedSubsessionId: managedSub?.subsession_id || '',
+      lastActivityAt,
+      eventCount,
       focusRepos,
       lastError,
       draftId,
@@ -19190,7 +19236,7 @@ function canTriggerConsoleMainReclaim(rows = null) {
     : [];
   const activeManagedItemIds = new Set(
     managedSubs
-      .filter(s => s && s.status !== 'ACCEPTED' && s.status !== 'DESTROYED')
+      .filter(s => s && !['ACCEPTED', 'CANCELLED', 'DESTROYED'].includes(s.status))
       .map(s => s.item_id)
   );
   if (detailItems.some(it => it && it.status === 'FAILED' && !activeManagedItemIds.has(it.item_id))) {
@@ -19258,7 +19304,9 @@ function renderConsoleSubSessionsBar() {
           ? '<span class="px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold" title="受控子会话已执行完毕，等待 main 主会话验收">待验收</span>'
           : '<span class="px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold" title="子会话进程已回收，来源草案等待人工验收">已回收 · 待验收</span>';
       default:
-        return '<span class="px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-500 border border-slate-200">已回收</span>';
+        return r.managedDecision === 'CANCEL' || r.managedStatus === 'CANCELLED'
+          ? '<span class="px-1.5 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 font-semibold">已作废</span>'
+          : '<span class="px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-500 border border-slate-200">已回收</span>';
     }
   };
   const RECLAIM_BADGE_MAP = {
@@ -19278,6 +19326,8 @@ function renderConsoleSubSessionsBar() {
       '<span class="px-1.5 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 text-[10px] font-semibold">main 验收中</span>',
     REWORK_REQUESTED:
       '<span class="px-1.5 py-0.5 rounded-full bg-orange-50 text-orange-800 border border-orange-200 text-[10px] font-semibold">待返工</span>',
+    CANCELLED:
+      '<span class="px-1.5 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 text-[10px] font-semibold">已作废</span>',
   };
 
   const statusById = new Map(
@@ -19302,7 +19352,18 @@ function renderConsoleSubSessionsBar() {
         Boolean(itemId) &&
         !['MIGRATING', 'COMPLETED'].includes(wsStatus);
       const canInterrupt = (r.stateCode === 'running' || r.stateCode === 'awaiting_input') && lc.interactive;
+      const canCancelManaged =
+        r.isManagedSub &&
+        Boolean(r.managedSubsessionId) &&
+        !['ACCEPTED', 'CANCELLED', 'DESTROYED'].includes(r.managedStatus) &&
+        !['MIGRATING', 'COMPLETED'].includes(wsStatus);
       const canReclaim = (r.stateCode === 'idle_live' || (r.stateCode === 'awaiting_review' && r.hasLiveSession)) && lc.interactive;
+      const liveActivityLabel = (() => {
+        if (r.stateCode !== 'running' && r.stateCode !== 'awaiting_input') return '';
+        const age = r.lastActivityAt ? formatTodoAgeLabel(r.lastActivityAt) : '';
+        if (!r.eventCount && !age) return '';
+        return `${r.eventCount > 0 ? `${r.eventCount} 事件` : '活跃'}${age ? ` · ${age}` : ''}`;
+      })();
       const canReviewDraft =
         Boolean(r.draftId) &&
         r.draftStatus === 'DISPATCHED' &&
@@ -19340,6 +19401,7 @@ function renderConsoleSubSessionsBar() {
           ${focusReposBadge}
           ${r.modelName ? `<span class="badge-mono text-[10px] text-indigo-700 bg-indigo-50 px-1 rounded">${esc(r.modelName)}</span>` : ''}
           ${r.turnCount ? `<span class="text-[10px] text-slate-500">${r.turnCount} 轮</span>` : ''}
+          ${liveActivityLabel ? `<span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px]" title="实时会话事件与最近活跃时间">${esc(liveActivityLabel)}</span>` : ''}
           ${errorTxt ? `<span class="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 text-[10px] truncate max-w-[200px]" title="${esc(r.lastError)}">${esc(errorTxt)}</span>` : ''}
           ${previewTxt ? `<span class="text-[10px] text-slate-500 truncate max-w-[180px]" title="${esc(previewTxt)}">· ${esc(previewTxt)}</span>` : ''}
           <div class="inline-flex items-center gap-1 ml-0.5">
@@ -19381,6 +19443,11 @@ function renderConsoleSubSessionsBar() {
             ${
               canReviewDraft
                 ? `<button type="button" data-subsess-act="complete-draft" data-draft-id="${esc(r.draftId)}" data-session-key="${esc(r.sessionKey)}" class="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[10px]" title="验收通过并自动回收隔离的子会话">验收 ✓</button>`
+                : ''
+            }
+            ${
+              canCancelManaged
+                ? `<button type="button" data-subsess-act="cancel-managed" data-subsession-id="${esc(r.managedSubsessionId)}" data-session-key="${esc(r.sessionKey)}" class="px-2 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold text-[10px]" title="作废并销毁该受控子会话（运行中将尝试中止并跳过任务项）">作废 ✕</button>`
                 : ''
             }
           </div>
@@ -26506,6 +26573,48 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
     } finally {
       btn.disabled = false;
     }
+    return;
+  }
+  if (act === 'cancel-managed') {
+    const subId = btn.getAttribute('data-subsession-id') || '';
+    const sk = btn.getAttribute('data-session-key') || '';
+    const wsId = lc.wsId;
+    if (!subId || !wsId) return;
+    openConfirm({
+      title: '作废受控子会话',
+      sub: subId,
+      message: '确认作废并销毁该受控子会话？若仍在运行将尝试中止当前执行并跳过其任务项，此操作不可撤销。',
+      target: sk ? `${subId} (${sk})` : subId,
+      confirmText: '确认作废',
+      danger: true,
+      onConfirm: async () => {
+        btn.disabled = true;
+        try {
+          await api.reviewManagedSubsession(wsId, subId, {
+            decision: 'CANCEL',
+            note: '控制台人工触发作废关闭',
+          });
+          if (sk) {
+            if (lc.turnsBySession && lc.turnsBySession[sk]) delete lc.turnsBySession[sk];
+            if (Array.isArray(lc.sessionKeys)) lc.sessionKeys = lc.sessionKeys.filter(k => k !== sk);
+            if (Array.isArray(lc.snapshot?.sessions)) {
+              lc.snapshot.sessions = lc.snapshot.sessions.filter(s => s.session_key !== sk);
+            }
+            if (lc.sessionKey === sk) await switchConsoleSession('main');
+          }
+          toast(`已作废并销毁受控子会话 ${subId}`);
+          if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
+            refreshConsoleDetailAsync(wsId);
+            renderConsoleSubSessionsBar();
+            loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: true });
+          }
+        } catch (err) {
+          toast(`作废受控子会话失败：${err.message}`, true);
+        } finally {
+          btn.disabled = false;
+        }
+      },
+    });
     return;
   }
   if (act === 'skip') {
@@ -51363,6 +51472,8 @@ function openTodoDrawer() {
   state.todoDrawer.open = true;
   document.getElementById('todo-inbox-drawer-backdrop')?.classList?.remove?.('hidden');
   document.getElementById('todo-inbox-drawer')?.classList?.remove?.('hidden');
+  const body = document.getElementById('todo-drawer-body');
+  if (body) body.scrollTop = 0;
   renderTodoDrawer();
   loadTodoDrawerData();
 }
@@ -51563,6 +51674,22 @@ function renderTodoDrawer() {
     return;
   }
 
+  const batchBusy = Boolean(td._batchInFlight);
+  const openDraftTodos =
+    td.statusTab === 'OPEN'
+      ? filtered.filter(x => x.kind === 'DRAFT_AWAITING_REVIEW' && x.draft_id)
+      : [];
+  const batchBarHtml =
+    openDraftTodos.length > 0
+      ? `<div class="mb-2 px-3 py-2 rounded-xl border border-teal-200 bg-teal-50/70 flex flex-wrap items-center justify-between gap-2">
+          <span class="text-[11px] text-teal-900 font-medium">当前视图含 <b>${openDraftTodos.length}</b> 条待终验草案（运行中项自动跳过）</span>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button type="button" data-todo-batch-draft-act="COMPLETE" ${batchBusy ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold text-[11px] disabled:opacity-50">✓ 批量终验通过 (${openDraftTodos.length})</button>
+            <button type="button" data-todo-batch-draft-act="ARCHIVE" ${batchBusy ? 'disabled' : ''} class="px-2 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold text-[11px] disabled:opacity-50">归档 (${openDraftTodos.length})</button>
+          </div>
+        </div>`
+      : '';
+
   if (td.groupMode === 'priority') {
     const sorted = filtered.slice().sort((a, b) => {
       if (a.status === 'OPEN' && b.status === 'OPEN') {
@@ -51572,7 +51699,7 @@ function renderTodoDrawer() {
       }
       return String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
     });
-    body.innerHTML = sorted.map(item => renderTodoCardHtml(item, { showWorkspace: true })).join('');
+    body.innerHTML = batchBarHtml + sorted.map(item => renderTodoCardHtml(item, { showWorkspace: true })).join('');
     return;
   }
 
@@ -51594,33 +51721,46 @@ function renderTodoDrawer() {
     return minA - minB || a.workspace_name.localeCompare(b.workspace_name);
   });
 
-  body.innerHTML = sortedGroups
-    .map(g => {
-      const collapsed = Boolean(td.collapsedGroups?.[g.workspace_id]);
-      const stBadge = renderWorkspaceStatusBadgeHtml(g.workspace_status, { sizeCls: 'text-[10px]' });
-      const cardsHtml = collapsed
-        ? ''
-        : `<div class="p-2 space-y-2 bg-slate-50">${g.items
-            .map(it => renderTodoCardHtml(it, { showWorkspace: false }))
-            .join('')}</div>`;
-      return `
+  body.innerHTML =
+    batchBarHtml +
+    sortedGroups
+      .map(g => {
+        const collapsed = Boolean(td.collapsedGroups?.[g.workspace_id]);
+        const stBadge = renderWorkspaceStatusBadgeHtml(g.workspace_status, { sizeCls: 'text-[10px]' });
+        const wsOpenDrafts =
+          td.statusTab === 'OPEN'
+            ? g.items.filter(x => x.kind === 'DRAFT_AWAITING_REVIEW' && x.draft_id)
+            : [];
+        const cardsHtml = collapsed
+          ? ''
+          : `<div class="p-2 space-y-2 bg-slate-50">${g.items
+              .map(it => renderTodoCardHtml(it, { showWorkspace: false }))
+              .join('')}</div>`;
+        return `
         <section class="rounded-xl border border-slate-200 bg-white overflow-hidden shadow-sm">
-          <button type="button" data-todo-toggle-group="${esc(g.workspace_id)}" class="w-full px-3 py-2 bg-white hover:bg-slate-50 border-b border-slate-100 flex items-center justify-between gap-2 text-left">
-            <span class="flex items-center gap-1.5 min-w-0">
-              <span class="text-[10px] text-slate-400">${collapsed ? '▸' : '▾'}</span>
-              <span class="font-bold text-slate-900 truncate">${esc(g.workspace_name)}</span>
-              <span class="badge-mono text-[10px] text-slate-400 shrink-0">${esc(g.workspace_id)}</span>
-            </span>
-            <span class="flex items-center gap-1.5 shrink-0">
-              ${stBadge}
-              <span class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">${g.items.length}</span>
-            </span>
-          </button>
+          <div class="w-full px-2 py-1.5 bg-white border-b border-slate-100 flex items-center justify-between gap-1.5">
+            <button type="button" data-todo-toggle-group="${esc(g.workspace_id)}" class="flex-1 min-w-0 px-1 py-0.5 rounded hover:bg-slate-50 flex items-center justify-between gap-2 text-left">
+              <span class="flex items-center gap-1.5 min-w-0">
+                <span class="text-[10px] text-slate-400">${collapsed ? '▸' : '▾'}</span>
+                <span class="font-bold text-slate-900 truncate">${esc(g.workspace_name)}</span>
+                <span class="badge-mono text-[10px] text-slate-400 shrink-0">${esc(g.workspace_id)}</span>
+              </span>
+              <span class="flex items-center gap-1.5 shrink-0">
+                ${stBadge}
+                <span class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">${g.items.length}</span>
+              </span>
+            </button>
+            ${
+              wsOpenDrafts.length >= 2
+                ? `<button type="button" data-todo-batch-draft-act="COMPLETE" data-todo-batch-ws="${esc(g.workspace_id)}" ${batchBusy ? 'disabled' : ''} class="shrink-0 px-2 py-0.5 rounded-lg border border-teal-300 bg-teal-50 hover:bg-teal-100 text-teal-800 font-semibold text-[10.5px] disabled:opacity-50">✓ 批量验收 (${wsOpenDrafts.length})</button>`
+                : ''
+            }
+          </div>
           ${cardsHtml}
         </section>
       `;
-    })
-    .join('');
+      })
+      .join('');
 }
 
 function renderOverviewTodosCard() {
@@ -51910,6 +52050,62 @@ document.getElementById('todo-inbox-drawer')?.addEventListener('click', e => {
   if (fltBtn) {
     state.todoDrawer.filter = fltBtn.dataset.todoFilter;
     renderTodoDrawer();
+    return;
+  }
+  const batchBtn = e.target?.closest?.('[data-todo-batch-draft-act]');
+  if (batchBtn) {
+    if (state.todoDrawer._batchInFlight) return;
+    const batchAct = batchBtn.dataset.todoBatchDraftAct;
+    const batchWs = batchBtn.dataset.todoBatchWs || '';
+    if (!['COMPLETE', 'ARCHIVE'].includes(batchAct)) return;
+    const seen = new Set();
+    const draftIds = getFilteredDrawerTodos()
+      .filter(x => x.kind === 'DRAFT_AWAITING_REVIEW' && x.draft_id && (!batchWs || x.workspace_id === batchWs))
+      .map(x => String(x.draft_id))
+      .filter(id => {
+        if (seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      });
+    if (!draftIds.length) return;
+    const isArchive = batchAct === 'ARCHIVE';
+    const verb = isArchive ? '归档' : '终验通过';
+    openConfirm({
+      title: isArchive ? '批量归档待终验草案' : '批量终验通过草案',
+      sub: batchWs ? `工作区 ${batchWs}` : '当前筛选视图',
+      message: `确认人工${verb}以下 ${draftIds.length} 条待终验草案？仍在运行或等待输入的草案将被服务端安全跳过。`,
+      target: draftIds.slice(0, 12).join(', ') + (draftIds.length > 12 ? ` 等共 ${draftIds.length} 项` : ''),
+      confirmText: `确认${verb}`,
+      danger: isArchive,
+      onConfirm: async () => {
+        state.todoDrawer._batchInFlight = true;
+        renderTodoDrawer();
+        try {
+          const resp = await api.batchDraftAction({
+            draft_ids: draftIds,
+            action: batchAct,
+            ...(batchAct === 'COMPLETE' ? { resolution_summary: '待办抽屉人工批量终验通过' } : {}),
+          });
+          const okCount = Array.isArray(resp?.succeeded_ids) ? resp.succeeded_ids.length : 0;
+          const skipCount = Array.isArray(resp?.skipped) ? resp.skipped.length : 0;
+          toast(
+            `已${verb} ${okCount} 条草案${skipCount > 0 ? `，跳过 ${skipCount} 条（仍在运行或不可变更）` : ''}`
+          );
+          await loadTodoDrawerData({ silent: true });
+          loadOverviewTodosSummary();
+          draftsMod?.refreshDraftsBadge?.();
+          if (state.liveConsole?.open && state.liveConsole?.wsId) {
+            refreshConsoleDetailAsync(state.liveConsole.wsId);
+            loadWorkspaceHarvestAudit(state.liveConsole.wsId, { refresh: true, silent: true });
+          }
+        } catch (err) {
+          toast(`批量${verb}失败：${err.message}`, true);
+        } finally {
+          state.todoDrawer._batchInFlight = false;
+          renderTodoDrawer();
+        }
+      },
+    });
     return;
   }
   const togBtn = e.target?.closest?.('[data-todo-toggle-group]');

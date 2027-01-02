@@ -272,6 +272,7 @@ fn make_harvest_with_notice(
             priority: Some(TaskPriority::P1),
         }),
         handoff_drafts: vec![],
+        delegated_subsessions: vec![],
     }
 }
 

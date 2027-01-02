@@ -9078,6 +9078,188 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
 }
 
 #[tokio::test]
+async fn managed_subsession_cancel_and_running_main_config_option_persist() {
+    let tmp = TempDirGuard::new("taskflow_cancel_cfg");
+    let db_path = tmp.path().join("cancel_cfg.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&db_url).await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-CANCEL-CFG".into()),
+                name: "CancelAndConfig".into(),
+                owner_group: "dev".into(),
+                common_goal: "test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                governance_bindings: vec![],
+                default_acp_profile: None,
+                acp_llm_endpoint_resource_id: None,
+                acp_llm_extra_endpoint_resource_ids: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+                auto_review_override: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "main".into(),
+                goal_description: "goal".into(),
+                priority: TaskPriority::P2,
+                task_params: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let running_main = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "running-main".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(serde_json::json!({
+                    "agent_profile": "agy",
+                    "session_key": "main",
+                    "session_mode": "MULTI_TURN",
+                    "prompt": "hi"
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let single_turn = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "single-sub".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(serde_json::json!({
+                    "agent_profile": "agy",
+                    "session_key": "main",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": "one-shot"
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE task_items SET status = 'RUNNING' WHERE item_id IN (?, ?)")
+        .bind(&running_main.item_id)
+        .bind(&single_turn.item_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let updated = repo
+        .update_session_idle_item_config_option(&ws.workspace_id, "main", "model", "gemini-2.5-pro")
+        .await
+        .unwrap();
+    assert_eq!(updated, 1, "must update RUNNING multiturn main item only");
+    let main_after = repo.get_task_item(&running_main.item_id).await.unwrap();
+    assert_eq!(
+        main_after.acp_driver_config().unwrap().model.as_deref(),
+        Some("gemini-2.5-pro")
+    );
+    let single_after = repo.get_task_item(&single_turn.item_id).await.unwrap();
+    assert!(
+        single_after.acp_driver_config().unwrap().model.is_none(),
+        "must not mutate SINGLE_TURN item"
+    );
+
+    let sub = repo
+        .create_managed_subsession(taskflow_storage::CreateManagedSubsessionRecord {
+            subsession_id: "SUB-CANCEL-1".into(),
+            workspace_id: ws.workspace_id.clone(),
+            session_key: "sub-cancel-1".into(),
+            parent_session_key: "main".into(),
+            title: "Cancel me".into(),
+            goal: "g".into(),
+            context_brief: "".into(),
+            context_files: vec![],
+            focus_repos: vec![],
+            task_id: task.task_id.clone(),
+            item_id: single_turn.item_id.clone(),
+        })
+        .await
+        .unwrap();
+    repo.mark_managed_subsession_pending_review(
+        &ws.workspace_id,
+        &sub.subsession_id,
+        &single_turn.item_id,
+        Some("ready"),
+    )
+    .await
+    .unwrap();
+    repo.mark_managed_subsession_reviewing(&ws.workspace_id, &sub.subsession_id, "ITM-REV-X")
+        .await
+        .unwrap();
+    let cancelled = repo
+        .mark_managed_subsession_cancelled(&ws.workspace_id, &sub.subsession_id, Some("abort"))
+        .await
+        .unwrap();
+    assert_eq!(
+        cancelled.status,
+        taskflow_proto::ManagedSubsessionStatus::Cancelled
+    );
+    assert_eq!(
+        cancelled.review_decision,
+        Some(taskflow_proto::ManagedSubsessionReviewDecision::Cancel)
+    );
+    assert!(cancelled.review_item_id.is_none());
+    let marked_failed = repo
+        .mark_managed_subsession_failed(&ws.workspace_id, &sub.subsession_id, Some("late"))
+        .await
+        .unwrap();
+    assert!(
+        !marked_failed,
+        "mark_managed_subsession_failed must skip CANCELLED rows"
+    );
+}
+
+#[tokio::test]
 async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomicity() {
     let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
     repo.upsert_node(CreateNodeRequest {
@@ -20878,6 +21060,7 @@ async fn prepare_and_revert_guard_autofix_restores_all_evidence_and_enforces_sta
         source_kind: "STRUCTURED_BLOCK".into(),
         needs_human_action: None,
         handoff_drafts: vec![],
+        delegated_subsessions: vec![],
     };
     let guard_ev = GuardRunEvidence {
         rule_id: "rust-clippy".into(),
@@ -30106,6 +30289,7 @@ async fn v216_acknowledge_task_item_outcome_validation_and_audit_invalidation() 
         }),
         needs_human_action: None,
         handoff_drafts: vec![],
+        delegated_subsessions: vec![],
     };
     let partial_harvest = TurnHarvestRecord {
         goal_alignment: Some("PARTIAL".into()),
@@ -30234,6 +30418,7 @@ async fn v216_acknowledge_task_item_outcome_validation_and_audit_invalidation() 
         }),
         needs_human_action: None,
         handoff_drafts: vec![],
+        delegated_subsessions: vec![],
     };
     let fail_req_guard = GuardRunEvidence {
         rule_id: "req-fail".into(),

@@ -317,6 +317,7 @@ fn make_harvest_with_handoffs(scope: &str, items: Vec<TurnHandoffDraftItem>) -> 
         change_kind: None,
         needs_human_action: None,
         handoff_drafts: items,
+        delegated_subsessions: vec![],
     }
 }
 

@@ -208,6 +208,8 @@ pub struct OutputRingBuffer {
     redactor: Arc<SecretRedactor>,
     stdout_redact: RedactorStreamState,
     stderr_redact: RedactorStreamState,
+    session_event_counts: HashMap<String, u64>,
+    session_last_activity: HashMap<String, String>,
 }
 
 impl OutputRingBuffer {
@@ -226,6 +228,8 @@ impl OutputRingBuffer {
             redactor: Arc::new(SecretRedactor::empty()),
             stdout_redact: RedactorStreamState::default(),
             stderr_redact: RedactorStreamState::default(),
+            session_event_counts: HashMap::new(),
+            session_last_activity: HashMap::new(),
         }
     }
 
@@ -333,6 +337,14 @@ impl OutputRingBuffer {
     pub fn push_session_update_preredacted(&mut self, mut update: SessionUpdateRecord) -> u64 {
         let seq = self.alloc_seq();
         update.seq = seq;
+        *self
+            .session_event_counts
+            .entry(update.session_key.clone())
+            .or_insert(0) += 1;
+        if !update.timestamp.trim().is_empty() {
+            self.session_last_activity
+                .insert(update.session_key.clone(), update.timestamp.clone());
+        }
         let payload_len = serde_json::to_string(&update.payload)
             .map(|s| s.len())
             .unwrap_or(64);
@@ -340,6 +352,40 @@ impl OutputRingBuffer {
         let ev = ConsoleStreamEvent::SessionUpdate { update };
         self.push_retained_event(seq, byte_len, ev);
         seq
+    }
+
+    pub fn has_uncompleted_duplicate_user_prompt(
+        &self,
+        session_key: &str,
+        turn_index: u32,
+        prompt_text: &str,
+    ) -> bool {
+        if prompt_text.is_empty() {
+            return false;
+        }
+        for (_, _, ev) in self.entries.iter().rev() {
+            if let ConsoleStreamEvent::SessionUpdate { update } = ev
+                && update.session_key == session_key
+            {
+                if update.kind == SessionUpdateKind::TurnCompleted {
+                    return false;
+                }
+                if update.kind == SessionUpdateKind::UserPrompt
+                    && update.turn_index == turn_index
+                    && update.payload.get("prompt").and_then(Value::as_str) == Some(prompt_text)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn session_activity_stats(&self) -> (HashMap<String, u64>, HashMap<String, String>) {
+        (
+            self.session_event_counts.clone(),
+            self.session_last_activity.clone(),
+        )
     }
 
     fn push_system_event(&mut self, seq: u64, message: String) {
@@ -561,6 +607,7 @@ impl PersistentAcpSession {
             acp_session_id: Some(self.acp_session_id.clone()),
             status: status.to_string(),
             turn_count: self.turn_count,
+            event_count: 0,
             active_item_id,
             last_activity_at: self.last_used_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             current_model: self.runtime_meta.model_id.clone(),
@@ -1066,8 +1113,30 @@ fn validate_and_sanitize_session_key(raw: &str) -> TaskFlowResult<String> {
 
 impl HostedWorkspaceRuntime {
     fn snapshot(&self, node_id: &str, tail_lines: usize) -> HostedWorkspaceSnapshot {
-        let (oldest_buffered_seq, latest_output_seq, recent_output_tail) =
-            self.ring.lock().unwrap().tail_chunks(tail_lines);
+        let (
+            oldest_buffered_seq,
+            latest_output_seq,
+            recent_output_tail,
+            session_event_counts,
+            session_last_activity,
+        ) = {
+            let r = self.ring.lock().unwrap();
+            let (oldest, latest, tail) = r.tail_chunks(tail_lines);
+            let (counts, last_acts) = r.session_activity_stats();
+            (oldest, latest, tail, counts, last_acts)
+        };
+        let mut sessions: Vec<HostedSessionSummary> =
+            self.session_summaries.values().cloned().collect();
+        for sess in &mut sessions {
+            if let Some(&cnt) = session_event_counts.get(&sess.session_key) {
+                sess.event_count = sess.event_count.max(cnt);
+            }
+            if let Some(ts) = session_last_activity.get(&sess.session_key)
+                && ts.as_str() > sess.last_activity_at.as_str()
+            {
+                sess.last_activity_at = ts.clone();
+            }
+        }
         let child_pid = self
             .active_run
             .as_ref()
@@ -1094,7 +1163,7 @@ impl HostedWorkspaceRuntime {
             recent_output_tail,
             pending_interaction: self.pending_interaction.clone(),
             items_runtime_summary: self.items_runtime_summary.clone(),
-            sessions: self.session_summaries.values().cloned().collect(),
+            sessions,
             shared_facts_pending: if self.shared_facts_pending.get("recent_deliveries").is_some() {
                 Some(self.shared_facts_pending.clone())
             } else {
@@ -8964,6 +9033,7 @@ async fn scan_persisted_session_summaries(
                             acp_session_id: Some(meta.acp_session_id),
                             status: "IDLE".to_string(),
                             turn_count: meta.turn_count,
+                            event_count: 0,
                             active_item_id: active_item_id.map(str::to_string),
                             last_activity_at: meta.updated_at,
                             current_model: meta.current_model,
@@ -12389,7 +12459,7 @@ fn infer_active_governance_profile_slugs(
 
 fn build_main_orchestration_prompt_hint(ws_id: &str) -> String {
     format!(
-        "[TaskFlow Controlled Subsession Orchestration]\n- Controlled isolated subsessions (`sub-*`) can ONLY be created, dispatched, and reviewed by you (`main`) via Control API (`$TASKFLOW_CONTROL_API_URL`, header `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN`):\n  * Create & execute: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions` with `{{\"title\":\"...\",\"goal\":\"...\",\"prompt\":\"...\",\"context_brief\":\"...\",\"context_files\":[...],\"focus_repos\":[...]}}` (optional `agent_profile`/`model` should be omitted by default to inherit `main`'s active profile/model — never pass display labels with version numbers; optional `trigger_immediately: false` creates a standby item; writes `subsessions/<sub_id>/BRIEF.md`).\n  * Strict single-slot serial contract: calling `POST /subsessions` during an active `main` turn returns `QUEUED_AFTER_CURRENT_TURN`. Immediately END your current `main` turn to yield the execution slot (NEVER use `schedule`/timers/polling inside the same turn). Control will execute `sub-*` and automatically wake `main` to review (`ACCEPT`/`REWORK`) when finished.\n  * Multi-subsession conflict rule: only enqueue multiple `sub-*` subsessions together when they are completely independent with disjoint files/repos. If slices have sequential/layer dependencies, share files, or require intermediate `main` sync steps, dispatch ONE slice/layer at a time and wait for `main` `ACCEPT` before dispatching the next.\n  * List & status: `GET $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions`.\n  * Review outcome & accept/rework: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions/<sub_id>/review` with `{{\"decision\":\"ACCEPT\"|\"REWORK\",\"note\":\"...\",\"rework_instruction\":\"...\"}}` (`ACCEPT` immediately destroys the ephemeral `sub-*` session; `REWORK` schedules a follow-up item on the same `sub-*` session).\n- Register a cross-workspace soft todo when human confirmation or extra info is needed: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/todos` with `{{\"kind\":\"PLAN_CONFIRM\"|\"INFO_SUPPLEMENT\",\"title\":\"...\",\"summary\":\"...\",\"options\":[...],\"priority\":\"P1\"}}` (same `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN` header; never include secrets).\n- Create a cross-workspace handoff draft ONLY when confirmed a leftover item cannot be closed inside the current workspace and requires another workspace: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/handoff-drafts` with `{{\"title\":\"...\",\"summary\":\"...\",\"reason_outside_workspace\":\"...\",\"target_workspace_hint\":\"...\",\"action_items\":[...],\"priority\":\"P2\"}}` (same `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN` header; never self-target, never include secrets; omit from `open_items[]` unless current workspace delivery is blocked).\n- Proactively split large cross-module or multi-repo changes (>5 repos or >2000 production lines) into scoped `sub-*` subsessions; keep all sub-session work bounded, review outputs in `subsessions/<sub_id>/`, and never leak runtime secrets.",
+        "[TaskFlow Controlled Subsession Orchestration]\n- Controlled isolated subsessions (`sub-*`) can ONLY be created, dispatched, and reviewed by you (`main`) via Control API (`$TASKFLOW_CONTROL_API_URL`, header `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN`):\n  * Create & execute: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions` with `{{\"title\":\"...\",\"goal\":\"...\",\"prompt\":\"...\",\"context_brief\":\"...\",\"context_files\":[...],\"focus_repos\":[...]}}` (optional `agent_profile`/`model` should be omitted by default to inherit `main`'s active profile/model — never pass display labels with version numbers; optional `trigger_immediately: false` creates a standby item; writes `subsessions/<sub_id>/BRIEF.md`).\n  * Strict single-slot serial contract: calling `POST /subsessions` during an active `main` turn returns `QUEUED_AFTER_CURRENT_TURN`. Immediately END your current `main` turn to yield the execution slot (NEVER use `schedule`/timers/polling inside the same turn). In the closing `taskflow-harvest` block, list queued/active IDs in `delegated_subsessions: [\"SUB-...\"]` (and avoid `review_verdict: \"NEEDS_FIX\"`) so harvest audit treats the handoff cleanly. Control will execute `sub-*` and automatically wake `main` to review (`ACCEPT`/`REWORK`/`CANCEL`) when finished.\n  * Multi-subsession conflict rule: only enqueue multiple `sub-*` subsessions together when they are completely independent with disjoint files/repos. If slices have sequential/layer dependencies, share files, or require intermediate `main` sync steps, dispatch ONE slice/layer at a time and wait for `main` `ACCEPT` before dispatching the next.\n  * List & status: `GET $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions`.\n  * Review outcome & accept/rework/cancel: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions/<sub_id>/review` with `{{\"decision\":\"ACCEPT\"|\"REWORK\"|\"CANCEL\",\"note\":\"...\",\"rework_instruction\":\"...\"}}` (`ACCEPT` immediately destroys the ephemeral `sub-*` session; `REWORK` schedules a follow-up item on the same `sub-*` session; `CANCEL` aborts/skips the item, records cancellation in `REVIEW.md`, and destroys `sub-*`).\n- Register a cross-workspace soft todo when human confirmation or extra info is needed: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/todos` with `{{\"kind\":\"PLAN_CONFIRM\"|\"INFO_SUPPLEMENT\",\"title\":\"...\",\"summary\":\"...\",\"options\":[...],\"priority\":\"P1\"}}` (same `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN` header; never include secrets).\n- Create a cross-workspace handoff draft ONLY when confirmed a leftover item cannot be closed inside the current workspace and requires another workspace: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/handoff-drafts` with `{{\"title\":\"...\",\"summary\":\"...\",\"reason_outside_workspace\":\"...\",\"target_workspace_hint\":\"...\",\"action_items\":[...],\"priority\":\"P2\"}}` (same `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN` header; never self-target, never include secrets; omit from `open_items[]` unless current workspace delivery is blocked).\n- Proactively split large cross-module or multi-repo changes (>5 repos or >2000 production lines) into scoped `sub-*` subsessions; keep all sub-session work bounded, review outputs in `subsessions/<sub_id>/`, and never leak runtime secrets.",
         ws_id, ws_id, ws_id, ws_id, ws_id
     )
 }
@@ -15053,6 +15123,8 @@ async fn ensure_persistent_acp_session(
         env.remove("TASKFLOW_SSH_CONFIG");
     }
     if session_key == "main" {
+        env.remove("TASKFLOW_FOCUS_REPOS");
+        env.remove("TASKFLOW_FOCUS_REPO_MOUNTS");
         let ctrl_url = orchestrator_api_url
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -17017,6 +17089,26 @@ fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
             })
             .unwrap_or_default();
 
+    let delegated_subsessions = map
+        .get("delegated_subsessions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            let mut out = Vec::new();
+            for v in arr {
+                if let Some(raw) = v.as_str() {
+                    let clean = raw.trim();
+                    if !clean.is_empty()
+                        && !is_empty_open_item_placeholder(clean)
+                        && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(clean))
+                    {
+                        out.push(clean.to_string());
+                    }
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+
     Some(TurnHarvestRecord {
         scope,
         goal_alignment,
@@ -17030,6 +17122,7 @@ fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
         change_kind,
         needs_human_action,
         handoff_drafts,
+        delegated_subsessions,
     })
 }
 
@@ -17063,6 +17156,9 @@ fn redact_turn_harvest(rec: &mut TurnHarvestRecord, redactor: &SecretRedactor) {
     }
     for o in &mut rec.open_items {
         *o = redactor.redact_str(o);
+    }
+    for sub in &mut rec.delegated_subsessions {
+        *sub = redactor.redact_str(sub);
     }
     if let Some(ref mut notice) = rec.needs_human_action {
         notice.title = redactor.redact_str(&notice.title);
@@ -17259,6 +17355,7 @@ fn extract_turn_harvest(
         change_kind: None,
         needs_human_action: None,
         handoff_drafts: Vec::new(),
+        delegated_subsessions: Vec::new(),
     }
 }
 
@@ -19176,6 +19273,66 @@ async fn launch_acp_turn(
                 return Ok(());
             };
 
+            // Persist initial session metadata right after startup handshake so history polls
+            // can expose agent_profile / model / available_models while turn 1 is still running.
+            {
+                let initial_turn_count = turn_index.saturating_sub(1);
+                let _ws_guard = if let Ok(git_lease) = git_handle.acquire() {
+                    let ws_lock = git_lease.lock_for_workspace(&ws_id).await;
+                    Some(ws_lock.lock_owned().await)
+                } else {
+                    None
+                };
+                let rt_valid = {
+                    let g = rt.lock().await;
+                    !g.fenced && g.epoch == epoch && g.instance_token == instance_token
+                };
+                if rt_valid {
+                    let existing_meta = tokio::fs::read(&meta_path)
+                        .await
+                        .ok()
+                        .and_then(|raw| serde_json::from_slice::<PersistedSessionMeta>(&raw).ok());
+                    let merged_turn_count = existing_meta
+                        .as_ref()
+                        .filter(|m| m.acp_session_id == acp_session_id)
+                        .map(|m| m.turn_count.max(initial_turn_count))
+                        .unwrap_or(initial_turn_count);
+                    let skip_overwrite = existing_meta.as_ref().is_some_and(|m| {
+                        (m.acp_session_id == acp_session_id && m.closed)
+                            || (current_runtime_meta.is_empty()
+                                && (m.current_model.is_some() || !m.available_models.is_empty()))
+                    });
+                    if !skip_overwrite {
+                        let init_meta = PersistedSessionMeta {
+                            session_key: session_key.clone(),
+                            acp_session_id: acp_session_id.clone(),
+                            agent_profile: agent_profile.clone(),
+                            turn_count: merged_turn_count,
+                            updated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                            current_model: current_runtime_meta.model_id.clone(),
+                            current_model_name: current_runtime_meta.model_name.clone(),
+                            current_thought_level: current_runtime_meta.thought_level.clone(),
+                            current_thought_level_name: current_runtime_meta
+                                .thought_level_name
+                                .clone(),
+                            available_models: current_runtime_meta.available_models.clone(),
+                            available_thought_levels: current_runtime_meta
+                                .available_thought_levels
+                                .clone(),
+                            current_provider: current_runtime_meta.provider_id.clone(),
+                            current_provider_name: current_runtime_meta.provider_name.clone(),
+                            available_providers: current_runtime_meta.available_providers.clone(),
+                            active_provider_capabilities: current_runtime_meta
+                                .active_provider_capabilities
+                                .clone(),
+                            provider_descriptors: current_runtime_meta.provider_descriptors.clone(),
+                            closed: false,
+                        };
+                        write_session_meta_atomic(&meta_path, &init_meta).await;
+                    }
+                }
+            }
+
             if let Some(mut cfg_payload) = startup_config_update_payload {
                 attach_runtime_meta_fields(
                     &mut cfg_payload,
@@ -19265,6 +19422,16 @@ async fn launch_acp_turn(
                 let seq = {
                     let mut r = ring.lock().unwrap();
                     r.redactor().redact_json_value(&mut user_rec.payload);
+                    let prompt_str = user_rec
+                        .payload
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if r.has_uncompleted_duplicate_user_prompt(&session_key, turn_index, prompt_str)
+                        && let Some(obj) = user_rec.payload.as_object_mut()
+                    {
+                        obj.insert("replayed_after_quiesce".to_string(), json!(true));
+                    }
                     r.push_session_update(user_rec.clone())
                 };
                 user_rec.seq = seq;
@@ -33742,6 +33909,7 @@ while True:
             change_kind: None,
             needs_human_action: None,
             handoff_drafts: vec![],
+            delegated_subsessions: vec![],
         };
         assert!(!super::is_substantive_t2_delivery(&qa_unchanged, None));
         assert!(!super::is_substantive_t2_delivery(
@@ -41603,6 +41771,7 @@ time.sleep(8)
                         change_kind: None,
                         needs_human_action: None,
                         handoff_drafts: vec![],
+                        delegated_subsessions: vec![],
                     }
                 }))
             };
@@ -42163,6 +42332,7 @@ time.sleep(8)
             acp_session_id: Some(format!("sid-{sk}")),
             status: "RUNNING".to_string(),
             turn_count: 1,
+            event_count: 0,
             active_item_id: Some(format!("ITM-{sk}")),
             last_activity_at: t_old.to_string(),
             current_model: None,
@@ -53769,5 +53939,57 @@ for raw in sys.stdin:
         );
         assert_eq!(parsed.handoff_drafts[1].title, "Item 2");
         assert_eq!(parsed.handoff_drafts[2].title, "Item 3");
+    }
+
+    #[test]
+    fn ring_buffer_activity_stats_quiesce_replay_detection_and_delegated_subsessions_parse() {
+        let mut ring = super::OutputRingBuffer::new("WS-RING-TEST", 65536);
+        let mk = |seq_turn: u32, kind: SessionUpdateKind, payload: serde_json::Value, ts: &str| {
+            SessionUpdateRecord {
+                seq: 0,
+                workspace_id: "WS-RING-TEST".into(),
+                task_id: "TSK-1".into(),
+                item_id: "ITM-1".into(),
+                session_key: "sub-a".into(),
+                turn_index: seq_turn,
+                kind,
+                payload,
+                timestamp: ts.into(),
+            }
+        };
+        assert!(!ring.has_uncompleted_duplicate_user_prompt("sub-a", 1, "run slice"));
+        ring.push_session_update_preredacted(mk(
+            1,
+            SessionUpdateKind::UserPrompt,
+            json!({ "prompt": "run slice" }),
+            "2027-01-01T00:00:01Z",
+        ));
+        assert!(ring.has_uncompleted_duplicate_user_prompt("sub-a", 1, "run slice"));
+        assert!(!ring.has_uncompleted_duplicate_user_prompt("sub-a", 1, "different prompt"));
+        ring.push_session_update_preredacted(mk(
+            1,
+            SessionUpdateKind::TurnCompleted,
+            json!({ "stop_reason": "end_turn" }),
+            "2027-01-01T00:00:05Z",
+        ));
+        assert!(!ring.has_uncompleted_duplicate_user_prompt("sub-a", 1, "run slice"));
+
+        let (counts, last_acts) = ring.session_activity_stats();
+        assert_eq!(counts.get("sub-a").copied(), Some(2));
+        assert_eq!(
+            last_acts.get("sub-a").map(String::as_str),
+            Some("2027-01-01T00:00:05Z")
+        );
+
+        let parsed = super::parse_tolerant_turn_harvest(
+            r#"{
+                "scope": "TSK-1",
+                "goal_alignment": "PARTIAL",
+                "summary": "delegated slice",
+                "delegated_subsessions": ["SUB-1", "sub-1", "SUB-2", "", "none"]
+            }"#,
+        )
+        .expect("must parse delegated_subsessions");
+        assert_eq!(parsed.delegated_subsessions, vec!["SUB-1", "SUB-2"]);
     }
 }
