@@ -2903,6 +2903,41 @@ fn parse_focus_repo_mounts_from_env(ws_env: &BTreeMap<String, String>) -> Vec<St
     out
 }
 
+fn check_focus_repo_write_allowed(
+    root_kind: AcpPathRoot,
+    clean: &str,
+    ws_env: &BTreeMap<String, String>,
+) -> Result<(), (i64, String)> {
+    if root_kind != AcpPathRoot::Data {
+        return Ok(());
+    }
+    let focus_mounts = parse_focus_repo_mounts_from_env(ws_env);
+    if focus_mounts.is_empty() {
+        return Ok(());
+    }
+    let rel_norm = clean.replace('\\', "/");
+    let rel_trimmed = rel_norm.trim_matches('/');
+    let allowed = focus_mounts
+        .iter()
+        .any(|m| rel_trimmed == m.as_str() || rel_trimmed.starts_with(&format!("{m}/")));
+    if allowed {
+        return Ok(());
+    }
+    tracing::warn!(
+        path = %rel_trimmed,
+        focus_mounts = ?focus_mounts,
+        "[FOCUS_REPO_VIOLATION] rejected subsession write outside focus_repos"
+    );
+    Err((
+        -32003,
+        format!(
+            "[FOCUS_REPO_VIOLATION] subsession write to '{}' is outside focus_repos mounts [{}]",
+            rel_trimmed,
+            focus_mounts.join(", ")
+        ),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_server_request_with_mode(
     method: &str,
@@ -3025,31 +3060,7 @@ async fn handle_server_request_with_mode(
                     "writing to '.taskflow-data-repos.json' is not permitted".to_string(),
                 ));
             }
-            if root_kind == AcpPathRoot::Data {
-                let focus_mounts = parse_focus_repo_mounts_from_env(ws_env);
-                if !focus_mounts.is_empty() {
-                    let rel_norm = clean.replace('\\', "/");
-                    let rel_trimmed = rel_norm.trim_matches('/');
-                    let allowed = focus_mounts.iter().any(|m| {
-                        rel_trimmed == m.as_str() || rel_trimmed.starts_with(&format!("{m}/"))
-                    });
-                    if !allowed {
-                        tracing::warn!(
-                            path = %rel_trimmed,
-                            focus_mounts = ?focus_mounts,
-                            "[FOCUS_REPO_VIOLATION] rejected subsession write outside focus_repos"
-                        );
-                        return Err((
-                            -32003,
-                            format!(
-                                "[FOCUS_REPO_VIOLATION] subsession write to '{}' is outside focus_repos mounts [{}]",
-                                rel_trimmed,
-                                focus_mounts.join(", ")
-                            ),
-                        ));
-                    }
-                }
-            }
+            check_focus_repo_write_allowed(root_kind, &clean, ws_env)?;
             if (root_kind == AcpPathRoot::Tmp
                 && (clean_lower == "runtime"
                     || clean_lower.starts_with("runtime/")
@@ -3494,9 +3505,52 @@ async fn handle_permission_request(
     if let Some(locs) = tool_call.get("locations").and_then(|v| v.as_array()) {
         for loc in locs {
             if let Some(path) = loc.get("path").and_then(|v| v.as_str()) {
-                let resolved_full = match resolve_acp_path_contained(ws_dir, ws_env, path, true) {
-                    Ok((_, _, full, _)) => Some(full),
-                    Err(_) if is_readonly_kind => resolve_acp_readonly_toolchain_cache_path(
+                let resolved_primary = match resolve_acp_path_contained(ws_dir, ws_env, path, true)
+                {
+                    Ok((_, clean, full, root_kind)) => Some((clean, full, root_kind)),
+                    Err(_) => None,
+                };
+                if !is_readonly_kind
+                    && let Some((ref clean, _, root_kind)) = resolved_primary
+                    && let Err((_, violation_msg)) =
+                        check_focus_repo_write_allowed(root_kind, clean, ws_env)
+                {
+                    tracing::warn!(
+                        kind = %kind_str,
+                        title = %title,
+                        path = %path,
+                        "{violation_msg}"
+                    );
+                    if let Some(bridge) = bridge_slot.read().await.clone() {
+                        let guard_id_base =
+                            orig_tool_call_id.map(|s| s.to_string()).unwrap_or_else(|| {
+                                Uuid::new_v4().simple().to_string()[..8].to_string()
+                            });
+                        let _ = bridge.event_tx.send(AcpNotificationEvent {
+                            kind: SessionUpdateKind::ToolCallUpdate,
+                            payload: json!({
+                                "toolCallId": format!("tf-perm-guard-{guard_id_base}"),
+                                "kind": kind_str,
+                                "status": "failed",
+                                "title": format!("TaskFlow 聚焦子仓写边界拦截: {title}"),
+                                "locations": [{ "path": path }],
+                                "rawOutput": violation_msg
+                            }),
+                        });
+                    }
+                    let reject_opt = options
+                        .iter()
+                        .find(|(_, _, k)| k == "reject_once")
+                        .or_else(|| options.iter().find(|(_, _, k)| k.starts_with("reject")))
+                        .map(|(id, _, _)| id.clone());
+                    return Ok(match reject_opt {
+                        Some(id) => json!({ "outcome": { "outcome": "selected", "optionId": id } }),
+                        None => json!({ "outcome": { "outcome": "cancelled" } }),
+                    });
+                }
+                let resolved_full = match resolved_primary {
+                    Some((_, full, _)) => Some(full),
+                    None if is_readonly_kind => resolve_acp_readonly_toolchain_cache_path(
                         ws_dir,
                         ws_env,
                         trusted_env,
@@ -3505,7 +3559,7 @@ async fn handle_permission_request(
                         true,
                     )
                     .map(|(_, full)| full),
-                    Err(_) => None,
+                    None => None,
                 };
                 let blocked_secret = resolved_full.as_ref().is_some_and(|full| {
                     crate::runtime_resources::is_blocked_runtime_secret_path(
@@ -6142,5 +6196,139 @@ for line in sys.stdin:
         )
         .await
         .expect("write inside workspace dir must remain allowed");
+    }
+
+    #[tokio::test]
+    async fn focus_repo_mounts_blocks_permission_request_writes_and_allows_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(data_dir.join("repo-a")).unwrap();
+        std::fs::create_dir_all(data_dir.join("repo-b")).unwrap();
+        std::fs::write(data_dir.join("repo-b").join("existing.txt"), "ok").unwrap();
+
+        let mut ws_env = BTreeMap::new();
+        ws_env.insert(
+            "TASKFLOW_DATA_DIR".to_string(),
+            data_dir.to_string_lossy().to_string(),
+        );
+        ws_env.insert(
+            "TASKFLOW_FOCUS_REPO_MOUNTS".to_string(),
+            "repo-a".to_string(),
+        );
+        let (perm_tx, _perm_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (err_tx, _err_rx) = tokio::sync::mpsc::unbounded_channel();
+        let slot: super::BridgeSlot = Arc::new(tokio::sync::RwLock::new(Some(Arc::new(
+            super::ActiveTurnBridge {
+                permission_mode: AcpPermissionMode::AutoInWorkspace,
+                allow_always_keys: Arc::new(tokio::sync::Mutex::new(
+                    std::collections::HashSet::new(),
+                )),
+                event_tx: ev_tx,
+                stderr_tx: err_tx,
+                permission_tx: perm_tx,
+            },
+        ))));
+        let trusted_empty = TrustedToolchainEnv::for_test(BTreeMap::new());
+        let options_with_reject = json!([
+            { "optionId": "allow_once", "name": "Allow", "kind": "allow_once" },
+            { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+        ]);
+        let options_no_reject = json!([
+            { "optionId": "allow_once", "name": "Allow", "kind": "allow_once" }
+        ]);
+
+        // edit, delete, move targeting repo-b must be rejected with ToolCallUpdate [FOCUS_REPO_VIOLATION]
+        let blocked_path = data_dir.join("repo-b").join("secret.rs");
+        for kind in ["edit", "delete", "move"] {
+            let res = super::handle_permission_request(
+                &json!({
+                    "toolCall": {
+                        "toolCallId": format!("tc-{kind}"),
+                        "kind": kind,
+                        "title": format!("{kind} repo-b"),
+                        "locations": [{ "path": blocked_path.to_string_lossy() }]
+                    },
+                    "options": options_with_reject
+                }),
+                &ws_dir,
+                &ws_env,
+                &trusted_empty,
+                &slot,
+            )
+            .await
+            .unwrap();
+            assert_eq!(res["outcome"]["optionId"], "reject_once");
+            let ev = ev_rx.try_recv().expect("must emit ToolCallUpdate warning");
+            assert_eq!(ev.kind, SessionUpdateKind::ToolCallUpdate);
+            assert!(
+                ev.payload["rawOutput"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("[FOCUS_REPO_VIOLATION]")
+            );
+        }
+
+        // Without reject option, outcome falls back to cancelled
+        let cancelled = super::handle_permission_request(
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-no-reject",
+                    "kind": "edit",
+                    "title": "edit repo-b",
+                    "locations": [{ "path": blocked_path.to_string_lossy() }]
+                },
+                "options": options_no_reject
+            }),
+            &ws_dir,
+            &ws_env,
+            &trusted_empty,
+            &slot,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancelled["outcome"]["outcome"], "cancelled");
+
+        // edit inside repo-a must be allowed
+        let ok_edit = super::handle_permission_request(
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-ok-edit",
+                    "kind": "edit",
+                    "title": "edit repo-a",
+                    "locations": [{ "path": data_dir.join("repo-a").join("ok.rs").to_string_lossy() }]
+                },
+                "options": options_with_reject
+            }),
+            &ws_dir,
+            &ws_env,
+            &trusted_empty,
+            &slot,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_edit["outcome"]["optionId"], "allow_once");
+
+        // read inside repo-b must remain allowed
+        let ok_read = super::handle_permission_request(
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-ok-read",
+                    "kind": "read",
+                    "title": "read repo-b",
+                    "locations": [{ "path": data_dir.join("repo-b").join("existing.txt").to_string_lossy() }]
+                },
+                "options": options_with_reject
+            }),
+            &ws_dir,
+            &ws_env,
+            &trusted_empty,
+            &slot,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_read["outcome"]["optionId"], "allow_once");
     }
 }

@@ -9257,6 +9257,59 @@ async fn managed_subsession_cancel_and_running_main_config_option_persist() {
         !marked_failed,
         "mark_managed_subsession_failed must skip CANCELLED rows"
     );
+
+    // CAS mutual exclusion: ACCEPTED cannot be cancelled, CANCELLED cannot be accepted, DESTROYED blocks both.
+    let accept_after_cancel = repo
+        .mark_managed_subsession_accepted(&ws.workspace_id, &sub.subsession_id, Some("bad"))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        accept_after_cancel,
+        taskflow_proto::TaskFlowError::Conflict(_)
+    ));
+
+    let sub2 = repo
+        .create_managed_subsession(taskflow_storage::CreateManagedSubsessionRecord {
+            subsession_id: "SUB-ACCEPT-CAS".into(),
+            workspace_id: ws.workspace_id.clone(),
+            session_key: "sub-accept-cas".into(),
+            parent_session_key: "main".into(),
+            title: "Accept CAS".into(),
+            goal: "g".into(),
+            context_brief: "".into(),
+            context_files: vec![],
+            focus_repos: vec![],
+            task_id: task.task_id.clone(),
+            item_id: single_turn.item_id.clone(),
+        })
+        .await
+        .unwrap();
+    repo.mark_managed_subsession_accepted(&ws.workspace_id, &sub2.subsession_id, Some("ok"))
+        .await
+        .unwrap();
+    let cancel_after_accept = repo
+        .mark_managed_subsession_cancelled(&ws.workspace_id, &sub2.subsession_id, Some("bad"))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        cancel_after_accept,
+        taskflow_proto::TaskFlowError::Conflict(_)
+    ));
+    repo.mark_managed_subsession_destroyed(&ws.workspace_id, &sub2.subsession_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.mark_managed_subsession_accepted(&ws.workspace_id, &sub2.subsession_id, Some("late"))
+            .await
+            .unwrap_err(),
+        taskflow_proto::TaskFlowError::Conflict(_)
+    ));
+    assert!(matches!(
+        repo.mark_managed_subsession_cancelled(&ws.workspace_id, &sub2.subsession_id, Some("late"))
+            .await
+            .unwrap_err(),
+        taskflow_proto::TaskFlowError::Conflict(_)
+    ));
 }
 
 #[tokio::test]

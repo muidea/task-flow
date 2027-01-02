@@ -480,17 +480,30 @@ test('todo drawer resets scrollTop on open, shows manual batch draft controls wi
   assert.equal(bodyEl.scrollTop, 0, 'openTodoDrawer must reset scrollTop to 0');
   const html = bodyEl.innerHTML;
   assert.match(html, /data-todo-batch-draft-act="COMPLETE"/);
-  assert.match(html, /data-todo-batch-draft-act="ARCHIVE"/);
+  assert.doesNotMatch(html, /data-todo-batch-draft-act="ARCHIVE"/);
   assert.match(html, /data-todo-batch-ws="WS-D1"/);
   // Ensure no <button> is nested inside another <button>
   assert.equal(/<button[^>]*>(?:(?!<\/button>).)*<button/s.test(html), false);
   // Confirm NO automatic batchDraftAction occurred on render/open
   assert.equal(apiCalls.batchDraftAction.length, 0);
 
-  // Trigger manual batch click via delegated drawer listener
+  // Synthetic ARCHIVE click must be ignored (no confirm modal, no API request)
   const drawerEl = dom.get('todo-inbox-drawer');
   const listeners = drawerEl.listeners.get('click') || [];
   assert.ok(listeners.length >= 1);
+  exp.state.confirmCallback = null;
+  listeners[0]({
+    target: {
+      closest: sel =>
+        sel === '[data-todo-batch-draft-act]'
+          ? { dataset: { todoBatchDraftAct: 'ARCHIVE', todoBatchWs: 'WS-D1' } }
+          : null,
+    },
+  });
+  assert.equal(exp.state.confirmCallback, null);
+  assert.equal(apiCalls.batchDraftAction.length, 0);
+
+  // Trigger manual batch COMPLETE click via delegated drawer listener
   const fakeBtn = {
     dataset: { todoBatchDraftAct: 'COMPLETE', todoBatchWs: 'WS-D1' },
   };

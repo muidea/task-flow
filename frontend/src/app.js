@@ -26590,19 +26590,23 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
       onConfirm: async () => {
         btn.disabled = true;
         try {
-          await api.reviewManagedSubsession(wsId, subId, {
+          const resp = await api.reviewManagedSubsession(wsId, subId, {
             decision: 'CANCEL',
             note: '控制台人工触发作废关闭',
           });
-          if (sk) {
-            if (lc.turnsBySession && lc.turnsBySession[sk]) delete lc.turnsBySession[sk];
-            if (Array.isArray(lc.sessionKeys)) lc.sessionKeys = lc.sessionKeys.filter(k => k !== sk);
-            if (Array.isArray(lc.snapshot?.sessions)) {
-              lc.snapshot.sessions = lc.snapshot.sessions.filter(s => s.session_key !== sk);
+          if (resp?.destroyed === false) {
+            toast(`已标记作废 ${subId}，底层会话正在中止退出，稍后自动销毁`);
+          } else {
+            if (sk) {
+              if (lc.turnsBySession && lc.turnsBySession[sk]) delete lc.turnsBySession[sk];
+              if (Array.isArray(lc.sessionKeys)) lc.sessionKeys = lc.sessionKeys.filter(k => k !== sk);
+              if (Array.isArray(lc.snapshot?.sessions)) {
+                lc.snapshot.sessions = lc.snapshot.sessions.filter(s => s.session_key !== sk);
+              }
+              if (lc.sessionKey === sk) await switchConsoleSession('main');
             }
-            if (lc.sessionKey === sk) await switchConsoleSession('main');
+            toast(`已作废并销毁受控子会话 ${subId}`);
           }
-          toast(`已作废并销毁受控子会话 ${subId}`);
           if (state.liveConsole === lc && lc.open && lc.wsId === wsId) {
             refreshConsoleDetailAsync(wsId);
             renderConsoleSubSessionsBar();
@@ -51685,7 +51689,6 @@ function renderTodoDrawer() {
           <span class="text-[11px] text-teal-900 font-medium">当前视图含 <b>${openDraftTodos.length}</b> 条待终验草案（运行中项自动跳过）</span>
           <div class="flex items-center gap-1.5 shrink-0">
             <button type="button" data-todo-batch-draft-act="COMPLETE" ${batchBusy ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold text-[11px] disabled:opacity-50">✓ 批量终验通过 (${openDraftTodos.length})</button>
-            <button type="button" data-todo-batch-draft-act="ARCHIVE" ${batchBusy ? 'disabled' : ''} class="px-2 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold text-[11px] disabled:opacity-50">归档 (${openDraftTodos.length})</button>
           </div>
         </div>`
       : '';
@@ -52057,7 +52060,7 @@ document.getElementById('todo-inbox-drawer')?.addEventListener('click', e => {
     if (state.todoDrawer._batchInFlight) return;
     const batchAct = batchBtn.dataset.todoBatchDraftAct;
     const batchWs = batchBtn.dataset.todoBatchWs || '';
-    if (!['COMPLETE', 'ARCHIVE'].includes(batchAct)) return;
+    if (batchAct !== 'COMPLETE') return;
     const seen = new Set();
     const draftIds = getFilteredDrawerTodos()
       .filter(x => x.kind === 'DRAFT_AWAITING_REVIEW' && x.draft_id && (!batchWs || x.workspace_id === batchWs))
@@ -52068,28 +52071,26 @@ document.getElementById('todo-inbox-drawer')?.addEventListener('click', e => {
         return true;
       });
     if (!draftIds.length) return;
-    const isArchive = batchAct === 'ARCHIVE';
-    const verb = isArchive ? '归档' : '终验通过';
     openConfirm({
-      title: isArchive ? '批量归档待终验草案' : '批量终验通过草案',
+      title: '批量终验通过草案',
       sub: batchWs ? `工作区 ${batchWs}` : '当前筛选视图',
-      message: `确认人工${verb}以下 ${draftIds.length} 条待终验草案？仍在运行或等待输入的草案将被服务端安全跳过。`,
+      message: `确认人工终验通过以下 ${draftIds.length} 条待终验草案？仍在运行或等待输入的草案将被服务端安全跳过。`,
       target: draftIds.slice(0, 12).join(', ') + (draftIds.length > 12 ? ` 等共 ${draftIds.length} 项` : ''),
-      confirmText: `确认${verb}`,
-      danger: isArchive,
+      confirmText: '确认终验通过',
+      danger: false,
       onConfirm: async () => {
         state.todoDrawer._batchInFlight = true;
         renderTodoDrawer();
         try {
           const resp = await api.batchDraftAction({
             draft_ids: draftIds,
-            action: batchAct,
-            ...(batchAct === 'COMPLETE' ? { resolution_summary: '待办抽屉人工批量终验通过' } : {}),
+            action: 'COMPLETE',
+            resolution_summary: '待办抽屉人工批量终验通过',
           });
           const okCount = Array.isArray(resp?.succeeded_ids) ? resp.succeeded_ids.length : 0;
           const skipCount = Array.isArray(resp?.skipped) ? resp.skipped.length : 0;
           toast(
-            `已${verb} ${okCount} 条草案${skipCount > 0 ? `，跳过 ${skipCount} 条（仍在运行或不可变更）` : ''}`
+            `已终验通过 ${okCount} 条草案${skipCount > 0 ? `，跳过 ${skipCount} 条（仍在运行或不可变更）` : ''}`
           );
           await loadTodoDrawerData({ silent: true });
           loadOverviewTodosSummary();
@@ -52099,7 +52100,7 @@ document.getElementById('todo-inbox-drawer')?.addEventListener('click', e => {
             loadWorkspaceHarvestAudit(state.liveConsole.wsId, { refresh: true, silent: true });
           }
         } catch (err) {
-          toast(`批量${verb}失败：${err.message}`, true);
+          toast(`批量终验通过失败：${err.message}`, true);
         } finally {
           state.todoDrawer._batchInFlight = false;
           renderTodoDrawer();

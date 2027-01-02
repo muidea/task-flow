@@ -9345,18 +9345,16 @@ fn evaluate_outcome_integrity_check_with_drafts_and_subs(
             let verdict_blocked = verdict_upper.as_deref() == Some("BLOCKED");
             let verdict_needs_fix = verdict_upper.as_deref() == Some("NEEDS_FIX");
             let sev_blocked = th.severity_counts.is_some_and(|c| c.p0 > 0 || c.p1 > 0);
-            let is_clean_delegation_yield = !th.delegated_subsessions.is_empty()
+            let is_clean_delegation_yield = crate::draft_triage::is_main_session_item(it)
                 && ga == "PARTIAL"
                 && !verdict_blocked
                 && !verdict_needs_fix
                 && !sev_blocked
                 && open_count == 0
-                && th.delegated_subsessions.iter().all(|sid| {
-                    managed_subsessions.iter().any(|s| {
-                        s.subsession_id.eq_ignore_ascii_case(sid.trim())
-                            && s.status != ManagedSubsessionStatus::Failed
-                    })
-                });
+                && crate::draft_triage::all_delegated_subsessions_valid(
+                    &th.delegated_subsessions,
+                    managed_subsessions,
+                );
             if !is_superseded && (ga == "BLOCKED" || verdict_blocked) {
                 has_blocked = true;
             }
@@ -13897,6 +13895,81 @@ async fn create_managed_subsession(
     ))
 }
 
+async fn apply_skip_item_idempotent(
+    lease: &TaskFlowRepo,
+    item_id: &str,
+    reason: &str,
+) -> taskflow_proto::TaskFlowResult<()> {
+    match lease
+        .apply_task_item_action(item_id, TaskItemAction::Skip, Some(reason))
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(TaskFlowError::Conflict(msg)) => match lease.get_task_item(item_id).await {
+            Ok(it)
+                if matches!(
+                    it.status,
+                    TaskItemStatus::Completed | TaskItemStatus::Skipped
+                ) =>
+            {
+                Ok(())
+            }
+            Ok(it) => Err(TaskFlowError::Conflict(format!(
+                "cannot skip item '{item_id}' in status {:?}: {msg}",
+                it.status
+            ))),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn destroy_managed_subsession_with_conflict_retry(
+    s: &HttpState,
+    ws_id: &str,
+    session_key: &str,
+    reclaim_rec: Value,
+    was_live: bool,
+) -> taskflow_proto::TaskFlowResult<bool> {
+    let delays_ms: &[u64] = if was_live {
+        &[100, 150, 200, 300, 400, 500, 500]
+    } else {
+        &[100, 200]
+    };
+    let mut attempt = 0usize;
+    loop {
+        match crate::subsession_lifecycle::destroy_ephemeral_draft_subsession(
+            &s.repo_handle,
+            Some(&s.git_handle),
+            &s.transport,
+            ws_id,
+            session_key,
+            None,
+            Some(reclaim_rec.clone()),
+            false,
+        )
+        .await
+        {
+            Ok(destroyed) => return Ok(destroyed),
+            Err(TaskFlowError::Conflict(msg)) if attempt < delays_ms.len() => {
+                let wait_ms = delays_ms[attempt];
+                attempt += 1;
+                tracing::debug!(
+                    workspace_id = %ws_id,
+                    session_key = %session_key,
+                    attempt,
+                    wait_ms,
+                    error = %msg,
+                    "CloseSession returned Conflict while tearing down subsession; backing off and retrying"
+                );
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 async fn review_managed_subsession(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -13909,6 +13982,13 @@ async fn review_managed_subsession(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let ws = lease.get_workspace(&ws_id).await?;
+    if ws.status == WorkspaceStatus::Migrating {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{}' is MIGRATING and cannot review controlled subsession '{sub_id}'",
+            ws.workspace_id
+        ))
+        .into());
+    }
     let sub = lease.get_managed_subsession(&ws_id, &sub_id).await?;
 
     if sub.status == ManagedSubsessionStatus::Destroyed {
@@ -14019,15 +14099,14 @@ async fn review_managed_subsession(
                         | TaskItemStatus::Failed
                 )
             {
-                let _ = lease
-                    .apply_task_item_action(
-                        &prev_it.item_id,
-                        TaskItemAction::Skip,
-                        Some("accepted and closed by main session"),
-                    )
-                    .await;
+                apply_skip_item_idempotent(
+                    &lease,
+                    &prev_it.item_id,
+                    "accepted and closed by main session",
+                )
+                .await?;
             }
-            let _ = lease
+            let accepted_sub = lease
                 .mark_managed_subsession_accepted(&ws_id, &sub_id, note.as_deref())
                 .await?;
             let reclaim_rec = serde_json::json!({
@@ -14038,53 +14117,59 @@ async fn review_managed_subsession(
                 "note": note,
                 "destroyed_reason": "main_accepted",
             });
-            if let Err(err) = crate::subsession_lifecycle::destroy_ephemeral_draft_subsession(
-                &s.repo_handle,
-                Some(&s.git_handle),
-                &s.transport,
+            match destroy_managed_subsession_with_conflict_retry(
+                &s,
                 &ws_id,
                 &sub.session_key,
-                None,
-                Some(reclaim_rec),
+                reclaim_rec,
                 false,
             )
             .await
             {
-                tracing::warn!(
-                    workspace_id = %ws_id,
-                    subsession_id = %sub_id,
-                    session_key = %sub.session_key,
-                    error = %err,
-                    "physical purge of accepted controlled subsession returned warning; marking DESTROYED"
-                );
+                Ok(_) => {
+                    let updated = lease
+                        .mark_managed_subsession_destroyed(&ws_id, &sub_id)
+                        .await?;
+                    if let Ok(h) = crate::messages::request_external_wait::<_, Value>(
+                        &s.external,
+                        CONTROL_WORKSPACES_DISPATCH_NEXT,
+                        Destination::Component(ComponentRef::module("state-ledger")),
+                        WorkspaceDispatchNextMsg {
+                            workspace_id: ws_id.clone(),
+                            preferred_item_id: None,
+                        },
+                        MessageOptions {
+                            lane_key: Some(format!("dispatch:{ws_id}")),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    {
+                        tokio::spawn(async move {
+                            let _ = h.wait(DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT).await;
+                        });
+                    }
+                    Ok(Json(ReviewManagedSubsessionResponse {
+                        subsession: updated,
+                        next_item_id: None,
+                        destroyed: true,
+                    }))
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        workspace_id = %ws_id,
+                        subsession_id = %sub_id,
+                        session_key = %sub.session_key,
+                        error = %err,
+                        "physical purge of accepted controlled subsession failed; keeping status ACCEPTED for retry/sweep"
+                    );
+                    Ok(Json(ReviewManagedSubsessionResponse {
+                        subsession: accepted_sub,
+                        next_item_id: None,
+                        destroyed: false,
+                    }))
+                }
             }
-            let updated = lease
-                .mark_managed_subsession_destroyed(&ws_id, &sub_id)
-                .await?;
-            if let Ok(h) = crate::messages::request_external_wait::<_, Value>(
-                &s.external,
-                CONTROL_WORKSPACES_DISPATCH_NEXT,
-                Destination::Component(ComponentRef::module("state-ledger")),
-                WorkspaceDispatchNextMsg {
-                    workspace_id: ws_id.clone(),
-                    preferred_item_id: None,
-                },
-                MessageOptions {
-                    lane_key: Some(format!("dispatch:{ws_id}")),
-                    ..Default::default()
-                },
-            )
-            .await
-            {
-                tokio::spawn(async move {
-                    let _ = h.wait(DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT).await;
-                });
-            }
-            Ok(Json(ReviewManagedSubsessionResponse {
-                subsession: updated,
-                next_item_id: None,
-                destroyed: true,
-            }))
         }
         ManagedSubsessionReviewDecision::Cancel => {
             if matches!(ws.git_source, GitRepoSource::BuiltinManaged { .. }) {
@@ -14118,12 +14203,13 @@ async fn review_managed_subsession(
                 .await;
             }
             let skip_reason = note.as_deref().unwrap_or("cancelled by main session");
+            let mut was_live = false;
             if let Ok(prev_it) = lease.get_task_item(&sub.item_id).await {
-                if matches!(
+                was_live = matches!(
                     prev_it.status,
                     TaskItemStatus::Running | TaskItemStatus::AwaitingInput
-                ) && ws.assigned_node_id.is_some()
-                {
+                );
+                if was_live && ws.assigned_node_id.is_some() {
                     let cmd = WorkspaceInputCommand {
                         expected_epoch: ws.current_epoch,
                         idempotency_key: format!("sub-cancel-{}", uuid::Uuid::new_v4().simple()),
@@ -14163,13 +14249,7 @@ async fn review_managed_subsession(
                         | TaskItemStatus::Paused
                         | TaskItemStatus::Failed
                 ) {
-                    let _ = lease
-                        .apply_task_item_action(
-                            &prev_it.item_id,
-                            TaskItemAction::Skip,
-                            Some(skip_reason),
-                        )
-                        .await;
+                    apply_skip_item_idempotent(&lease, &prev_it.item_id, skip_reason).await?;
                 }
             }
             if let Some(ref rev_iid) = sub.review_item_id
@@ -14179,15 +14259,9 @@ async fn review_managed_subsession(
                     TaskItemStatus::Pending | TaskItemStatus::Ready | TaskItemStatus::Paused
                 )
             {
-                let _ = lease
-                    .apply_task_item_action(
-                        &rev_it.item_id,
-                        TaskItemAction::Skip,
-                        Some("subsession cancelled"),
-                    )
-                    .await;
+                apply_skip_item_idempotent(&lease, &rev_it.item_id, "subsession cancelled").await?;
             }
-            let _ = lease
+            let cancelled_sub = lease
                 .mark_managed_subsession_cancelled(&ws_id, &sub_id, note.as_deref())
                 .await?;
             let reclaim_rec = serde_json::json!({
@@ -14198,53 +14272,59 @@ async fn review_managed_subsession(
                 "note": note,
                 "destroyed_reason": "main_cancelled",
             });
-            if let Err(err) = crate::subsession_lifecycle::destroy_ephemeral_draft_subsession(
-                &s.repo_handle,
-                Some(&s.git_handle),
-                &s.transport,
+            match destroy_managed_subsession_with_conflict_retry(
+                &s,
                 &ws_id,
                 &sub.session_key,
-                None,
-                Some(reclaim_rec),
-                false,
+                reclaim_rec,
+                was_live,
             )
             .await
             {
-                tracing::warn!(
-                    workspace_id = %ws_id,
-                    subsession_id = %sub_id,
-                    session_key = %sub.session_key,
-                    error = %err,
-                    "physical purge of cancelled controlled subsession returned warning; marking DESTROYED"
-                );
+                Ok(_) => {
+                    let updated = lease
+                        .mark_managed_subsession_destroyed(&ws_id, &sub_id)
+                        .await?;
+                    if let Ok(h) = crate::messages::request_external_wait::<_, Value>(
+                        &s.external,
+                        CONTROL_WORKSPACES_DISPATCH_NEXT,
+                        Destination::Component(ComponentRef::module("state-ledger")),
+                        WorkspaceDispatchNextMsg {
+                            workspace_id: ws_id.clone(),
+                            preferred_item_id: None,
+                        },
+                        MessageOptions {
+                            lane_key: Some(format!("dispatch:{ws_id}")),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    {
+                        tokio::spawn(async move {
+                            let _ = h.wait(DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT).await;
+                        });
+                    }
+                    Ok(Json(ReviewManagedSubsessionResponse {
+                        subsession: updated,
+                        next_item_id: None,
+                        destroyed: true,
+                    }))
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        workspace_id = %ws_id,
+                        subsession_id = %sub_id,
+                        session_key = %sub.session_key,
+                        error = %err,
+                        "physical purge of cancelled controlled subsession failed; keeping status CANCELLED for retry/sweep"
+                    );
+                    Ok(Json(ReviewManagedSubsessionResponse {
+                        subsession: cancelled_sub,
+                        next_item_id: None,
+                        destroyed: false,
+                    }))
+                }
             }
-            let updated = lease
-                .mark_managed_subsession_destroyed(&ws_id, &sub_id)
-                .await?;
-            if let Ok(h) = crate::messages::request_external_wait::<_, Value>(
-                &s.external,
-                CONTROL_WORKSPACES_DISPATCH_NEXT,
-                Destination::Component(ComponentRef::module("state-ledger")),
-                WorkspaceDispatchNextMsg {
-                    workspace_id: ws_id.clone(),
-                    preferred_item_id: None,
-                },
-                MessageOptions {
-                    lane_key: Some(format!("dispatch:{ws_id}")),
-                    ..Default::default()
-                },
-            )
-            .await
-            {
-                tokio::spawn(async move {
-                    let _ = h.wait(DISPATCH_NEXT_QUEUED_TURN_HUB_WAIT_TIMEOUT).await;
-                });
-            }
-            Ok(Json(ReviewManagedSubsessionResponse {
-                subsession: updated,
-                next_item_id: None,
-                destroyed: true,
-            }))
         }
         ManagedSubsessionReviewDecision::Rework => {
             let instruction = req
@@ -24430,9 +24510,17 @@ mod tests {
         assert_eq!(sub.live_turn_count, Some(2));
         assert_eq!(sub.live_event_count, Some(19));
 
+        let mut main_item = item.clone();
+        main_item.driver_config = Some(serde_json::json!({
+            "agent_profile": "agy",
+            "session_key": "main",
+            "session_mode": "MULTI_TURN",
+            "prompt": "delegate"
+        }));
+
         let mut lvl = HarvestAuditLevel::Healthy;
         let chk_ok = super::evaluate_outcome_integrity_check_with_drafts_and_subs(
-            std::slice::from_ref(&item),
+            std::slice::from_ref(&main_item),
             &[],
             std::slice::from_ref(&sub),
             true,
@@ -24440,10 +24528,59 @@ mod tests {
         );
         assert_eq!(chk_ok.status, "OK");
 
+        // Non-main subsession referencing SUB-1 must NOT bypass harvest audit
+        let mut lvl_sub = HarvestAuditLevel::Healthy;
+        let chk_sub = super::evaluate_outcome_integrity_check_with_drafts_and_subs(
+            std::slice::from_ref(&item),
+            &[],
+            std::slice::from_ref(&sub),
+            true,
+            &mut lvl_sub,
+        );
+        assert_ne!(chk_sub.status, "OK");
+
+        // CANCELLED subsession must NOT qualify as valid delegation
+        sub.status = ManagedSubsessionStatus::Cancelled;
+        let mut lvl_cancel = HarvestAuditLevel::Healthy;
+        let chk_cancel = super::evaluate_outcome_integrity_check_with_drafts_and_subs(
+            std::slice::from_ref(&main_item),
+            &[],
+            std::slice::from_ref(&sub),
+            true,
+            &mut lvl_cancel,
+        );
+        assert_ne!(chk_cancel.status, "OK");
+
+        // DESTROYED with review_decision=Cancel must NOT qualify as valid delegation
+        sub.status = ManagedSubsessionStatus::Destroyed;
+        sub.review_decision = Some(taskflow_proto::ManagedSubsessionReviewDecision::Cancel);
+        let mut lvl_destroy_cancel = HarvestAuditLevel::Healthy;
+        let chk_destroy_cancel = super::evaluate_outcome_integrity_check_with_drafts_and_subs(
+            std::slice::from_ref(&main_item),
+            &[],
+            std::slice::from_ref(&sub),
+            true,
+            &mut lvl_destroy_cancel,
+        );
+        assert_ne!(chk_destroy_cancel.status, "OK");
+
+        // Missing subsession must NOT qualify
+        let mut lvl_missing = HarvestAuditLevel::Healthy;
+        let chk_missing = super::evaluate_outcome_integrity_check_with_drafts_and_subs(
+            std::slice::from_ref(&main_item),
+            &[],
+            &[],
+            true,
+            &mut lvl_missing,
+        );
+        assert_ne!(chk_missing.status, "OK");
+
+        // Failed subsession must NOT qualify
         sub.status = ManagedSubsessionStatus::Failed;
+        sub.review_decision = None;
         let mut lvl_fail = HarvestAuditLevel::Healthy;
         let chk_fail = super::evaluate_outcome_integrity_check_with_drafts_and_subs(
-            std::slice::from_ref(&item),
+            std::slice::from_ref(&main_item),
             &[],
             std::slice::from_ref(&sub),
             true,

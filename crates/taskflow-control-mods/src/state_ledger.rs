@@ -6864,6 +6864,10 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
         )
     };
 
+    let managed_subsessions = lease
+        .list_workspace_managed_subsessions(workspace_id)
+        .await
+        .unwrap_or_default();
     let evidence = crate::draft_triage::AutoReviewEvidence {
         turn_harvest: completed_item.turn_harvest.clone(),
         diff_stat_summary,
@@ -6872,6 +6876,7 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
         guard_runs: completed_item.guard_runs.clone(),
         effective_review_policy: effective_review_policy.clone(),
         prior_auto_followup_count: draft.followup_count,
+        managed_subsessions,
     };
 
     let verdict = crate::draft_triage::review_completed_draft_execution(

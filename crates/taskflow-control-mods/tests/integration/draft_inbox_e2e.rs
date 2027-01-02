@@ -8482,6 +8482,681 @@ async fn e2e_managed_subsession_cancel_review_hydration_and_conflict_guards() {
 }
 
 #[tokio::test]
+async fn e2e_rcy_844d_batch_draft_complete_vs_archive_and_cancel_retry_sweep() {
+    use axum::http::StatusCode;
+    use std::sync::atomic::AtomicUsize;
+    use taskflow_proto::{
+        ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentProfileInfo,
+        BatchDraftActionRequest, BatchDraftActionResponse, CreateManagedSubsessionRequest,
+        CreateManagedSubsessionResponse, CreateNodeRequest, CreateTaskItemRequest,
+        CreateWorkTaskRequest, DraftBatchAction, DraftDispatchMode, DraftEntry, DraftSource,
+        DraftStatus, ExecutionDriverMode, HostInfo, HostedWorkspaceReport,
+        ManagedSubsessionReviewDecision, ManagedSubsessionStatus, MigrateWorkspaceRequest,
+        MigrationMode, MigrationOrder, NodeHeartbeatRequest, PrefetchWorkspaceRequest,
+        PrefetchWorkspaceResponse, ReclaimWorkspaceSubsessionsRequest,
+        ReclaimWorkspaceSubsessionsResponse, ReportWorkspaceStatusRequest,
+        ReviewManagedSubsessionRequest, ReviewManagedSubsessionResponse, TaskItemStatus, Workspace,
+        WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceStatus,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let adm = "adm-rcy-844d";
+    let cls = "cls-rcy-844d";
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let client = no_proxy_client();
+
+    let close_conflict_remaining = Arc::new(AtomicUsize::new(0));
+    let close_always_conflict = Arc::new(AtomicBool::new(false));
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let mock_reports: Arc<std::sync::Mutex<Vec<HostedWorkspaceReport>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let reports_activate = Arc::clone(&mock_reports);
+    let ccr = Arc::clone(&close_conflict_remaining);
+    let cac = Arc::clone(&close_always_conflict);
+    let cc = Arc::clone(&close_calls);
+    let mock_router = axum::Router::new()
+        .route(
+            "/agent/v1/workspaces/prefetch",
+            post(|Json(req): Json<PrefetchWorkspaceRequest>| async move {
+                Json(PrefetchWorkspaceResponse {
+                    workspace_id: req.workspace_id,
+                    fetched_sha: req.target_sha,
+                    duration_ms: 1,
+                    selected_data_root: None,
+                    fetched_data_sha: None,
+                    fetched_data_shas: Default::default(),
+                })
+            }),
+        )
+        .route(
+            "/agent/v1/workspaces/activate",
+            post(move |Json(req): Json<ActivateWorkspaceRequest>| {
+                let state = Arc::clone(&reports_activate);
+                async move {
+                    let sha = req.checkout_sha.unwrap_or_else(|| "0".repeat(40));
+                    let rev = req.expected_context_revision.unwrap_or(1);
+                    let digest = req
+                        .expected_context_digest
+                        .unwrap_or_else(|| "0".repeat(64));
+                    let branch = req.source_branch.unwrap_or_else(|| "main".into());
+                    let mut guard = state.lock().unwrap();
+                    guard.retain(|w| w.workspace_id != req.workspace_id);
+                    guard.push(HostedWorkspaceReport {
+                        workspace_id: req.workspace_id.clone(),
+                        epoch: req.new_epoch,
+                        instance_token: req.instance_token.clone(),
+                        status: WorkspaceStatus::Idle,
+                        active_item_id: None,
+                        local_context_revision: rev,
+                        local_head_sha: Some(sha.clone()),
+                        has_active_execution: false,
+                        synced_commit_sha: Some(sha.clone()),
+                        ..Default::default()
+                    });
+                    Json(ActivateWorkspaceResponse {
+                        workspace_id: req.workspace_id,
+                        epoch: req.new_epoch,
+                        git_branch: branch,
+                        checked_out_sha: sha,
+                        context_digest_sha256: digest,
+                        context_revision: rev,
+                        status: WorkspaceStatus::Idle,
+                        pid: None,
+                        active_data_dir: None,
+                        data_repo_branch: None,
+                        checked_out_data_sha: None,
+                        data_repo_dirty_count: 0,
+                        data_disk_used_mb: 0,
+                        data_repos_state: Vec::new(),
+                    })
+                }
+            }),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/sync-files",
+            post(
+                |axum::extract::Path(ws_id): axum::extract::Path<String>,
+                 Json(req): Json<taskflow_proto::SyncWorkspaceFilesRequest>| async move {
+                    Json(taskflow_proto::SyncWorkspaceFilesResponse {
+                        workspace_id: ws_id,
+                        epoch: req.epoch,
+                        synced_commit_sha: req.target_commit_sha,
+                        context_digest_sha256: "0".repeat(64),
+                        conflict_paths: Vec::new(),
+                        conflicts: Vec::new(),
+                    })
+                },
+            ),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/input",
+            post(move |Json(cmd): Json<WorkspaceInputCommand>| {
+                let ccr = Arc::clone(&ccr);
+                let cac = Arc::clone(&cac);
+                let cc = Arc::clone(&cc);
+                async move {
+                    if matches!(cmd.payload, WorkspaceInputPayload::CloseSession { .. }) {
+                        cc.fetch_add(1, Ordering::SeqCst);
+                        if cac.load(Ordering::SeqCst) {
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(json!({ "error": "session still running" })),
+                            );
+                        }
+                        let prev = ccr.load(Ordering::SeqCst);
+                        if prev > 0 {
+                            ccr.fetch_sub(1, Ordering::SeqCst);
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(json!({ "error": "session interrupting" })),
+                            );
+                        }
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "accepted": true, "deduplicated": false })),
+                    )
+                }
+            }),
+        );
+    let mock_tunnel = spawn_mock_agent_tunnel_loop(&ctrl_url, "node-rcy-844d", cls, mock_router);
+    let host_info = HostInfo {
+        agent_profiles: vec![AgentProfileInfo {
+            id: "mock-acp".into(),
+            name: "Mock ACP".into(),
+            available: true,
+            ..Default::default()
+        }],
+        agent_profiles_authoritative: true,
+        ..Default::default()
+    };
+    client
+        .post(format!("{ctrl_url}/internal/v1/nodes"))
+        .header("X-TaskFlow-Cluster-Token", cls)
+        .json(&CreateNodeRequest {
+            node_id: Some("node-rcy-844d".into()),
+            name: "node-rcy-844d".into(),
+            endpoint: "tunnel://node-rcy-844d".into(),
+            zone: "AZ-Mock".into(),
+            capability_tags: vec!["acp:mock-acp".into()],
+            max_slots: 4,
+            disk_total_mb: 10240,
+            disk_used_mb: 100,
+            host_info: Some(host_info.clone()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mock_hb_stop = Arc::new(AtomicBool::new(false));
+    let hb_stop = Arc::clone(&mock_hb_stop);
+    let hb_reports = Arc::clone(&mock_reports);
+    let hb_client = client.clone();
+    let hb_ctrl_url = ctrl_url.clone();
+    let hb_info = host_info.clone();
+    let mock_hb_h = tokio::spawn(async move {
+        let mut seq = 1i64;
+        while !hb_stop.load(Ordering::Relaxed) {
+            let hosted = hb_reports.lock().unwrap().clone();
+            let _ = hb_client
+                .post(format!(
+                    "{hb_ctrl_url}/internal/v1/nodes/node-rcy-844d/heartbeat"
+                ))
+                .header("X-TaskFlow-Cluster-Token", cls)
+                .json(&NodeHeartbeatRequest {
+                    report_seq: seq,
+                    cpu_usage_pct: 1.0,
+                    mem_usage_pct: 1.0,
+                    disk_total_mb: 10240,
+                    disk_used_mb: 100,
+                    hosted_workspaces: hosted,
+                    host_info: Some(hb_info.clone()),
+                    activating_workspace_ids: None,
+                })
+                .send()
+                .await;
+            seq += 1;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    wait_for_node(&client, &ctrl_url, adm, "node-rcy-844d").await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            default_acp_profile: Some("mock-acp".into()),
+            acp_llm_endpoint_resource_id: None,
+            acp_llm_extra_endpoint_resource_ids: vec![],
+            workspace_id: Some("ws-rcy-844d".into()),
+            name: "RCY 844D WS".into(),
+            owner_group: "core".into(),
+            common_goal: "verify F-01 batch draft and F-02 cancel retry/sweep".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+            governance_bindings: vec![],
+            auto_review_override: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-rcy-844d".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    let db_url = format!("sqlite://{}", toml_path(&ctrl_root.join("control.db")));
+    let repo = taskflow_storage::TaskFlowRepo::connect(&db_url)
+        .await
+        .unwrap();
+    let ws_live = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    let tok = ws_live.instance_token.clone().unwrap_or_default();
+
+    // --- [F-01] Real /api/v1/drafts/batch on DISPATCHED drafts ---
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "batch-drafts".into(),
+                goal_description: "test batch".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let done_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "done-item".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({ "agent_profile": "mock-acp", "prompt": "ok" })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let run_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "run-item".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({ "agent_profile": "mock-acp", "prompt": "busy" })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    repo.mark_item_dispatched_running(&ws.workspace_id, &done_item.item_id, ws_live.current_epoch)
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_live.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(done_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            disk_quota_exceeded: false,
+            last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    repo.mark_item_dispatched_running(&ws.workspace_id, &run_item.item_id, ws_live.current_epoch)
+        .await
+        .unwrap();
+    let d_done = repo
+        .create_draft(taskflow_storage::CreateDraftRecord {
+            draft_id: Some("DRF-F01-DONE".into()),
+            raw_content: "done draft".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("Done draft".into()),
+            domain: None,
+            kind: None,
+            tags: vec![],
+            priority: None,
+            matched_workspace_id: Some(ws.workspace_id.clone()),
+            match_confidence: None,
+            match_reason: None,
+            match_candidates: vec![],
+            matched_catalog_rev: None,
+            initial_locked_fields: None,
+            origin: None,
+        })
+        .await
+        .unwrap();
+    let d_run = repo
+        .create_draft(taskflow_storage::CreateDraftRecord {
+            draft_id: Some("DRF-F01-RUN".into()),
+            raw_content: "running draft".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("Running draft".into()),
+            domain: None,
+            kind: None,
+            tags: vec![],
+            priority: None,
+            matched_workspace_id: Some(ws.workspace_id.clone()),
+            match_confidence: None,
+            match_reason: None,
+            match_candidates: vec![],
+            matched_catalog_rev: None,
+            initial_locked_fields: None,
+            origin: None,
+        })
+        .await
+        .unwrap();
+    for (did, iid) in [
+        (&d_done.draft_id, &done_item.item_id),
+        (&d_run.draft_id, &run_item.item_id),
+    ] {
+        repo.mark_draft_dispatched(taskflow_storage::DraftDispatchRecord {
+            draft_id: did.clone(),
+            dispatched_mode: DraftDispatchMode::WorkTask,
+            workspace_id: ws.workspace_id.clone(),
+            task_id: Some(task.task_id.clone()),
+            item_id: Some(iid.clone()),
+            session_key: None,
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+    }
+
+    // ARCHIVE on DISPATCHED awaiting-review draft must be skipped/rejected by backend state machine
+    let arch_res: BatchDraftActionResponse = client
+        .post(format!("{ctrl_url}/api/v1/drafts/batch"))
+        .bearer_auth(adm)
+        .json(&BatchDraftActionRequest {
+            draft_ids: vec![d_done.draft_id.clone()],
+            action: DraftBatchAction::Archive,
+            resolution_summary: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(arch_res.succeeded_ids.is_empty());
+    assert_eq!(arch_res.skipped.len(), 1);
+
+    // COMPLETE completes awaiting-review draft with MANUAL_REVIEW and skips RUNNING draft
+    let comp_res: BatchDraftActionResponse = client
+        .post(format!("{ctrl_url}/api/v1/drafts/batch"))
+        .bearer_auth(adm)
+        .json(&BatchDraftActionRequest {
+            draft_ids: vec![d_done.draft_id.clone(), d_run.draft_id.clone()],
+            action: DraftBatchAction::Complete,
+            resolution_summary: Some("batch accepted".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(comp_res.succeeded_ids, vec![d_done.draft_id.clone()]);
+    assert_eq!(comp_res.skipped.len(), 1);
+    assert_eq!(comp_res.skipped[0].draft_id, d_run.draft_id);
+    let d_done_after: DraftEntry = client
+        .get(format!("{ctrl_url}/api/v1/drafts/{}", d_done.draft_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d_done_after.status, DraftStatus::Completed);
+    assert_eq!(d_done_after.completed_by.as_deref(), Some("MANUAL_REVIEW"));
+
+    // Settle run_item back to idle so workspace can create/review subsessions cleanly
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_live.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(run_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            disk_quota_exceeded: false,
+            last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    // --- [F-02] Migrating guard + CloseSession 409 retry + persistent 409 keeps CANCELLED + reclaim sweeps ---
+    let sub1: CreateManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateManagedSubsessionRequest {
+            title: "Retry Cancel".into(),
+            goal: "retry close".into(),
+            prompt: "standby".into(),
+            agent_profile: Some("mock-acp".into()),
+            trigger_immediately: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sub2: CreateManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateManagedSubsessionRequest {
+            title: "Persistent 409 Cancel".into(),
+            goal: "keep cancelled".into(),
+            prompt: "standby".into(),
+            agent_profile: Some("mock-acp".into()),
+            trigger_immediately: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 1) Reject review while workspace is MIGRATING (409)
+    repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Migrating, None)
+        .await
+        .unwrap();
+    let mig_st = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/{}/review",
+            ws.workspace_id, sub1.subsession.subsession_id
+        ))
+        .bearer_auth(adm)
+        .json(&ReviewManagedSubsessionRequest {
+            decision: ManagedSubsessionReviewDecision::Cancel,
+            note: Some("blocked".into()),
+            rework_instruction: None,
+            context_brief_patch: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(mig_st, StatusCode::CONFLICT);
+    repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Idle, None)
+        .await
+        .unwrap();
+
+    // 2) Running sub1 CANCEL retries transient 409 and succeeds with destroyed=true
+    repo.mark_item_dispatched_running(
+        &ws.workspace_id,
+        &sub1.subsession.item_id,
+        ws_live.current_epoch,
+    )
+    .await
+    .unwrap();
+    close_conflict_remaining.store(1, Ordering::SeqCst);
+    close_calls.store(0, Ordering::SeqCst);
+    let r1: ReviewManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/{}/review",
+            ws.workspace_id, sub1.subsession.subsession_id
+        ))
+        .bearer_auth(adm)
+        .json(&ReviewManagedSubsessionRequest {
+            decision: ManagedSubsessionReviewDecision::Cancel,
+            note: Some("retry ok".into()),
+            rework_instruction: None,
+            context_brief_patch: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(r1.destroyed);
+    assert_eq!(r1.subsession.status, ManagedSubsessionStatus::Destroyed);
+    assert_eq!(
+        r1.subsession.review_decision,
+        Some(ManagedSubsessionReviewDecision::Cancel)
+    );
+    assert!(close_calls.load(Ordering::SeqCst) >= 2);
+    assert_eq!(
+        repo.get_task_item(&sub1.subsession.item_id)
+            .await
+            .unwrap()
+            .status,
+        TaskItemStatus::Skipped
+    );
+
+    // 3) Persistent 409 leaves sub2 CANCELLED (destroyed=false), then reclaim sweeps it to DESTROYED
+    close_always_conflict.store(true, Ordering::SeqCst);
+    let r2: ReviewManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/{}/review",
+            ws.workspace_id, sub2.subsession.subsession_id
+        ))
+        .bearer_auth(adm)
+        .json(&ReviewManagedSubsessionRequest {
+            decision: ManagedSubsessionReviewDecision::Cancel,
+            note: Some("still busy".into()),
+            rework_instruction: None,
+            context_brief_patch: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!r2.destroyed);
+    assert_eq!(r2.subsession.status, ManagedSubsessionStatus::Cancelled);
+
+    close_always_conflict.store(false, Ordering::SeqCst);
+    let reclaim: ReclaimWorkspaceSubsessionsResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/reclaim",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ReclaimWorkspaceSubsessionsRequest {
+            include_idle_acp_sessions: Some(false),
+            sweep_legacy_closed: Some(true),
+            draft_ids: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        reclaim
+            .swept_destroyed_session_keys
+            .iter()
+            .any(|sk| sk == &sub2.subsession.session_key),
+        "reclaim must sweep uncleaned CANCELLED subsession, got {reclaim:?}"
+    );
+    let sub2_after = repo
+        .get_managed_subsession(&ws.workspace_id, &sub2.subsession.subsession_id)
+        .await
+        .unwrap();
+    assert_eq!(sub2_after.status, ManagedSubsessionStatus::Destroyed);
+
+    mock_hb_stop.store(true, Ordering::Relaxed);
+    let _ = mock_hb_h.await;
+    drop(mock_tunnel);
+    shutdown_app(ctrl_h).await;
+}
+
+#[tokio::test]
 async fn e2e_subsession_profile_validation_permanent_4xx_reclaim_and_failure_short_circuit() {
     use axum::extract::Path as AxumPath;
     use axum::http::StatusCode;

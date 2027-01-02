@@ -4745,6 +4745,81 @@ pub struct AutoReviewEvidence {
     pub guard_runs: Vec<GuardRunEvidence>,
     pub effective_review_policy: Option<GovernanceReviewPolicy>,
     pub prior_auto_followup_count: u32,
+    pub managed_subsessions: Vec<taskflow_proto::WorkspaceManagedSubsession>,
+}
+
+pub(crate) fn is_main_session_item(item: &TaskItem) -> bool {
+    item.acp_driver_config()
+        .and_then(|c| c.session_key)
+        .map(|k| taskflow_proto::sanitize_session_key(&k))
+        .as_deref()
+        .unwrap_or("main")
+        == "main"
+}
+
+pub(crate) fn is_valid_delegated_subsession(
+    sub: &taskflow_proto::WorkspaceManagedSubsession,
+) -> bool {
+    !matches!(
+        sub.status,
+        taskflow_proto::ManagedSubsessionStatus::Failed
+            | taskflow_proto::ManagedSubsessionStatus::Cancelled
+    ) && sub.review_decision != Some(taskflow_proto::ManagedSubsessionReviewDecision::Cancel)
+}
+
+pub(crate) fn all_delegated_subsessions_valid(
+    delegated: &[String],
+    managed_subsessions: &[taskflow_proto::WorkspaceManagedSubsession],
+) -> bool {
+    let mut saw_any = false;
+    for raw_sid in delegated {
+        let sid = raw_sid.trim();
+        if sid.is_empty() {
+            continue;
+        }
+        saw_any = true;
+        let valid = managed_subsessions.iter().any(|sub| {
+            sub.subsession_id.eq_ignore_ascii_case(sid) && is_valid_delegated_subsession(sub)
+        });
+        if !valid {
+            return false;
+        }
+    }
+    saw_any
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_clean_delegation_yield_verdict(
+    is_main_session: bool,
+    th: Option<&taskflow_proto::TurnHarvestRecord>,
+    managed_subsessions: &[taskflow_proto::WorkspaceManagedSubsession],
+    alignment_upper: &str,
+    verdict_blocked: bool,
+    severity_blocked: bool,
+    actionable_open_empty: bool,
+    provider: &str,
+) -> Option<DraftExecutionReviewVerdict> {
+    let th = th?;
+    if !is_main_session
+        || verdict_blocked
+        || severity_blocked
+        || !actionable_open_empty
+        || alignment_upper == "BLOCKED"
+        || !all_delegated_subsessions_valid(&th.delegated_subsessions, managed_subsessions)
+    {
+        return None;
+    }
+    Some(DraftExecutionReviewVerdict {
+        passed: true,
+        awaiting_human_action: false,
+        missing_points: Vec::new(),
+        summary: format!(
+            "已委托受控子会话（{}）接力执行，本轮正常让渡槽位。",
+            th.delegated_subsessions.join(", ")
+        ),
+        followup_instruction: None,
+        provider: provider.into(),
+    })
 }
 
 fn find_required_guard_failures(guard_runs: &[GuardRunEvidence]) -> Vec<&GuardRunEvidence> {
@@ -4982,35 +5057,20 @@ pub fn run_rules_execution_review_with_evidence(
             .review_verdict
             .as_deref()
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("NEEDS_FIX"));
-        let is_main_session = completed_item
-            .acp_driver_config()
-            .and_then(|c| c.session_key)
-            .map(|k| taskflow_proto::sanitize_session_key(&k))
-            .as_deref()
-            .unwrap_or("main")
-            == "main";
-        let has_delegated_subsessions = th
-            .delegated_subsessions
-            .iter()
-            .any(|s| !s.trim().is_empty());
-        if is_main_session
-            && has_delegated_subsessions
-            && !verdict_blocked
-            && !severity_blocked
-            && actionable_open.is_empty()
-            && status_upper != "BLOCKED"
-        {
-            return DraftExecutionReviewVerdict {
-                passed: true,
-                awaiting_human_action: false,
-                missing_points: Vec::new(),
-                summary: format!(
-                    "已委托受控子会话（{}）接力执行，本轮正常让渡槽位。",
-                    th.delegated_subsessions.join(", ")
-                ),
-                followup_instruction: None,
-                provider: "RULES".into(),
-            };
+        let managed_subsessions: &[taskflow_proto::WorkspaceManagedSubsession] = evidence
+            .map(|e| e.managed_subsessions.as_slice())
+            .unwrap_or(&[]);
+        if let Some(verdict) = check_clean_delegation_yield_verdict(
+            is_main_session_item(completed_item),
+            Some(th),
+            managed_subsessions,
+            &status_upper,
+            verdict_blocked,
+            severity_blocked,
+            actionable_open.is_empty(),
+            "RULES",
+        ) {
+            return verdict;
         }
         if alignment_blocked || verdict_blocked || severity_blocked || !actionable_open.is_empty() {
             if alignment_blocked
@@ -5482,7 +5542,7 @@ fn parse_llm_execution_review_with_harvest_veto(
     val: &Value,
     effective_harvest: Option<&taskflow_proto::TurnHarvestRecord>,
 ) -> Option<DraftExecutionReviewVerdict> {
-    parse_llm_execution_review_with_evidence(val, effective_harvest, &[], None)
+    parse_llm_execution_review_with_evidence(val, effective_harvest, &[], None, true, &[])
 }
 
 fn parse_llm_execution_review_with_evidence(
@@ -5490,6 +5550,8 @@ fn parse_llm_execution_review_with_evidence(
     effective_harvest: Option<&taskflow_proto::TurnHarvestRecord>,
     guard_runs: &[GuardRunEvidence],
     review_policy: Option<&GovernanceReviewPolicy>,
+    is_main_session: bool,
+    managed_subsessions: &[taskflow_proto::WorkspaceManagedSubsession],
 ) -> Option<DraftExecutionReviewVerdict> {
     let required_failures = find_required_guard_failures(guard_runs);
     if !required_failures.is_empty() {
@@ -5568,6 +5630,18 @@ fn parse_llm_execution_review_with_evidence(
         } else {
             actionable_open_items.push(item.clone());
         }
+    }
+    if let Some(verdict) = check_clean_delegation_yield_verdict(
+        is_main_session,
+        effective_harvest,
+        managed_subsessions,
+        harvest_alignment.as_deref().unwrap_or(""),
+        verdict_blocked,
+        severity_blocked,
+        actionable_open_items.is_empty(),
+        "LLM_API",
+    ) {
+        return Some(verdict);
     }
     let hard_veto = hard_veto_alignment
         || verdict_blocked
@@ -5783,8 +5857,30 @@ pub async fn review_completed_draft_execution(
         .unwrap_or(completed_item.guard_runs.as_slice());
     let effective_review_policy = evidence.and_then(|e| e.effective_review_policy.as_ref());
 
+    let effective_harvest = evidence
+        .and_then(|e| e.turn_harvest.as_ref())
+        .or(completed_item.turn_harvest.as_ref());
+    let loaded_subs: Option<AutoReviewEvidence> = if effective_harvest
+        .is_some_and(|th| !th.delegated_subsessions.is_empty())
+        && evidence.is_none_or(|e| e.managed_subsessions.is_empty())
+    {
+        let subs = repo
+            .list_workspace_managed_subsessions(&completed_item.workspace_id)
+            .await
+            .unwrap_or_default();
+        let mut owned = evidence.cloned().unwrap_or_default();
+        owned.managed_subsessions = subs;
+        Some(owned)
+    } else {
+        None
+    };
+    let effective_evidence: Option<&AutoReviewEvidence> = loaded_subs.as_ref().or(evidence);
+    let managed_subsessions: &[taskflow_proto::WorkspaceManagedSubsession] = effective_evidence
+        .map(|e| e.managed_subsessions.as_slice())
+        .unwrap_or(&[]);
+
     if settings.mode != DraftTriageMode::LlmApi {
-        return run_rules_execution_review_with_evidence(draft, completed_item, evidence);
+        return run_rules_execution_review_with_evidence(draft, completed_item, effective_evidence);
     }
 
     let required_failures = find_required_guard_failures(effective_guards);
@@ -5800,15 +5896,12 @@ pub async fn review_completed_draft_execution(
         };
     }
 
-    let prior_round = evidence
+    let prior_round = effective_evidence
         .map(|e| e.prior_auto_followup_count)
         .unwrap_or(draft.followup_count);
     let system_prompt = build_execution_review_system_prompt(effective_review_policy, prior_round);
 
-    let user_prompt = build_bounded_review_user_prompt(draft, completed_item, evidence);
-    let effective_harvest = evidence
-        .and_then(|e| e.turn_harvest.as_ref())
-        .or(completed_item.turn_harvest.as_ref());
+    let user_prompt = build_bounded_review_user_prompt(draft, completed_item, effective_evidence);
 
     let ws_secrets = crate::review_orchestrator::load_workspace_redaction_secrets(
         repo,
@@ -5816,6 +5909,7 @@ pub async fn review_completed_draft_execution(
     )
     .await;
     let safe_user_prompt = sanitize_triage_outbound_text(&user_prompt, &ws_secrets);
+    let is_main_sess = is_main_session_item(completed_item);
     match invoke_llm_api(repo, settings, &system_prompt, &safe_user_prompt).await {
         Ok(val) => {
             if let Some(verdict) = parse_llm_execution_review_with_evidence(
@@ -5823,6 +5917,8 @@ pub async fn review_completed_draft_execution(
                 effective_harvest,
                 effective_guards,
                 effective_review_policy,
+                is_main_sess,
+                managed_subsessions,
             ) {
                 return verdict;
             }
@@ -5830,7 +5926,7 @@ pub async fn review_completed_draft_execution(
                 draft_id = %draft.draft_id,
                 "LLM execution review response missing boolean `passed`; falling back to rules"
             );
-            run_rules_execution_review_with_evidence(draft, completed_item, evidence)
+            run_rules_execution_review_with_evidence(draft, completed_item, effective_evidence)
         }
         Err(err) => {
             tracing::warn!(
@@ -5838,7 +5934,7 @@ pub async fn review_completed_draft_execution(
                 error = %err,
                 "LLM execution review failed; falling back to rules"
             );
-            run_rules_execution_review_with_evidence(draft, completed_item, evidence)
+            run_rules_execution_review_with_evidence(draft, completed_item, effective_evidence)
         }
     }
 }
@@ -7216,6 +7312,7 @@ mod tests {
             guard_runs: vec![],
             effective_review_policy: None,
             prior_auto_followup_count: 0,
+            managed_subsessions: vec![],
         };
         let bounded = build_bounded_review_user_prompt(&draft, &item, Some(&evidence));
         assert!(
@@ -7554,6 +7651,7 @@ mod tests {
             guard_runs: vec![],
             effective_review_policy: None,
             prior_auto_followup_count: 0,
+            managed_subsessions: vec![],
         };
 
         // >12KiB payload triggers fallback path, which must still retain T0, harvest & action items.
@@ -7691,6 +7789,7 @@ mod tests {
             guard_runs: vec![],
             effective_review_policy: None,
             prior_auto_followup_count: 0,
+            managed_subsessions: vec![],
         };
 
         let bounded = build_bounded_review_user_prompt(&draft, &item, Some(&ev));
@@ -8249,6 +8348,8 @@ mod tests {
             Some(&harvest),
             &[],
             Some(&p0_only_policy),
+            true,
+            &[],
         )
         .unwrap();
         assert!(parsed.passed);
@@ -9309,6 +9410,8 @@ mod tests {
             Some(&harvest),
             &[],
             None,
+            true,
+            &[],
         )
         .unwrap();
         assert!(
@@ -9815,6 +9918,8 @@ mod tests {
             Some(&tech_and_human_harvest),
             std::slice::from_ref(&req_pass),
             None,
+            true,
+            &[],
         )
         .unwrap();
         assert!(!llm_with_gap.awaiting_human_action);
@@ -9834,6 +9939,8 @@ mod tests {
             Some(&clean_external),
             std::slice::from_ref(&req_pass),
             None,
+            true,
+            &[],
         )
         .unwrap();
         assert!(!llm_code_missing.awaiting_human_action);
@@ -9844,6 +9951,8 @@ mod tests {
             Some(&clean_external),
             std::slice::from_ref(&req_pass),
             None,
+            true,
+            &[],
         )
         .unwrap();
         assert!(llm_pure_external.awaiting_human_action);
@@ -10051,9 +10160,92 @@ mod tests {
             superseded_by_item_id: None,
             outcome_ack_note: None,
         };
-        let ok = run_rules_execution_review_with_evidence(&draft, &main_item, None);
+        let mk_sub = |status, review_decision| taskflow_proto::WorkspaceManagedSubsession {
+            subsession_id: "SUB-1".into(),
+            workspace_id: "WS-1".into(),
+            session_key: "sub-1".into(),
+            parent_session_key: "main".into(),
+            title: "Sub 1".into(),
+            goal: "g".into(),
+            context_brief: "".into(),
+            context_files: vec![],
+            focus_repos: vec![],
+            task_id: "TSK-1".into(),
+            item_id: "ITM-SUB-1".into(),
+            status,
+            review_item_id: None,
+            review_decision,
+            review_note: None,
+            rework_count: 0,
+            created_at: "2027-01-01T00:00:00Z".into(),
+            updated_at: "2027-01-01T00:00:00Z".into(),
+            destroyed_at: None,
+            agent_profile: None,
+            model: None,
+            thought_level: None,
+            last_activity_at: None,
+            live_turn_count: None,
+            live_event_count: None,
+        };
+        let valid_ev = AutoReviewEvidence {
+            managed_subsessions: vec![mk_sub(
+                taskflow_proto::ManagedSubsessionStatus::Running,
+                None,
+            )],
+            ..Default::default()
+        };
+        let llm_raw = json!({ "passed": false, "summary": "partial", "missing_points": [] });
+        let ok = run_rules_execution_review_with_evidence(&draft, &main_item, Some(&valid_ev));
         assert!(ok.passed);
         assert!(ok.followup_instruction.is_none());
+        let llm_ok = parse_llm_execution_review_with_evidence(
+            &llm_raw,
+            main_item.turn_harvest.as_ref(),
+            &[],
+            None,
+            true,
+            &valid_ev.managed_subsessions,
+        )
+        .unwrap();
+        assert!(llm_ok.passed);
+        assert!(llm_ok.followup_instruction.is_none());
+
+        // Missing, Failed, Cancelled, or Destroyed+Cancel subsessions must NOT pass in either mode
+        for bad_subs in [
+            vec![],
+            vec![mk_sub(
+                taskflow_proto::ManagedSubsessionStatus::Failed,
+                None,
+            )],
+            vec![mk_sub(
+                taskflow_proto::ManagedSubsessionStatus::Cancelled,
+                Some(taskflow_proto::ManagedSubsessionReviewDecision::Cancel),
+            )],
+            vec![mk_sub(
+                taskflow_proto::ManagedSubsessionStatus::Destroyed,
+                Some(taskflow_proto::ManagedSubsessionReviewDecision::Cancel),
+            )],
+        ] {
+            let bad_ev = AutoReviewEvidence {
+                managed_subsessions: bad_subs.clone(),
+                ..Default::default()
+            };
+            assert!(
+                !run_rules_execution_review_with_evidence(&draft, &main_item, Some(&bad_ev)).passed
+            );
+            assert!(
+                !parse_llm_execution_review_with_evidence(
+                    &llm_raw,
+                    main_item.turn_harvest.as_ref(),
+                    &[],
+                    None,
+                    true,
+                    &bad_subs,
+                )
+                .unwrap()
+                .passed
+            );
+        }
 
         // Non-main subsession must NOT bypass review via delegated_subsessions
         let mut sub_item = main_item.clone();
@@ -10063,13 +10255,39 @@ mod tests {
             "session_mode": "SINGLE_TURN",
             "prompt": "work"
         }));
-        let sub_blocked = run_rules_execution_review_with_evidence(&draft, &sub_item, None);
-        assert!(!sub_blocked.passed);
+        assert!(
+            !run_rules_execution_review_with_evidence(&draft, &sub_item, Some(&valid_ev)).passed
+        );
+        assert!(
+            !parse_llm_execution_review_with_evidence(
+                &llm_raw,
+                sub_item.turn_harvest.as_ref(),
+                &[],
+                None,
+                false,
+                &valid_ev.managed_subsessions,
+            )
+            .unwrap()
+            .passed
+        );
 
         // main turn with NEEDS_FIX must still fail review
         let mut fix_item = main_item;
         fix_item.turn_harvest.as_mut().unwrap().review_verdict = Some("NEEDS_FIX".into());
-        let fix_blocked = run_rules_execution_review_with_evidence(&draft, &fix_item, None);
-        assert!(!fix_blocked.passed);
+        assert!(
+            !run_rules_execution_review_with_evidence(&draft, &fix_item, Some(&valid_ev)).passed
+        );
+        assert!(
+            !parse_llm_execution_review_with_evidence(
+                &llm_raw,
+                fix_item.turn_harvest.as_ref(),
+                &[],
+                None,
+                true,
+                &valid_ev.managed_subsessions,
+            )
+            .unwrap()
+            .passed
+        );
     }
 }

@@ -395,7 +395,7 @@ impl TaskFlowRepo {
     ) -> TaskFlowResult<WorkspaceManagedSubsession> {
         let mut tx = self.begin_write().await?;
         let now = now_utc_str();
-        sqlx::query(
+        let res = sqlx::query(
             r#"
             UPDATE workspace_managed_subsessions
             SET status = 'ACCEPTED',
@@ -403,7 +403,7 @@ impl TaskFlowRepo {
                 review_note = COALESCE(?, review_note),
                 updated_at = ?
             WHERE workspace_id = ? AND subsession_id = ?
-              AND status != 'DESTROYED'
+              AND status NOT IN ('CANCELLED', 'DESTROYED')
             "#,
         )
         .bind(note)
@@ -413,6 +413,11 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(TaskFlowError::Conflict(format!(
+                "controlled subsession '{subsession_id}' cannot transition to ACCEPTED (already CANCELLED or DESTROYED)"
+            )));
+        }
         crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
         let row: ManagedSubsessionRow = sqlx::query_as(
             "SELECT * FROM workspace_managed_subsessions WHERE workspace_id = ? AND subsession_id = ?",
@@ -434,7 +439,7 @@ impl TaskFlowRepo {
     ) -> TaskFlowResult<WorkspaceManagedSubsession> {
         let mut tx = self.begin_write().await?;
         let now = now_utc_str();
-        sqlx::query(
+        let res = sqlx::query(
             r#"
             UPDATE workspace_managed_subsessions
             SET status = 'CANCELLED',
@@ -443,7 +448,7 @@ impl TaskFlowRepo {
                 review_item_id = NULL,
                 updated_at = ?
             WHERE workspace_id = ? AND subsession_id = ?
-              AND status != 'DESTROYED'
+              AND status NOT IN ('ACCEPTED', 'DESTROYED')
             "#,
         )
         .bind(note)
@@ -453,6 +458,11 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(TaskFlowError::Conflict(format!(
+                "controlled subsession '{subsession_id}' cannot transition to CANCELLED (already ACCEPTED or DESTROYED)"
+            )));
+        }
         crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
         let row: ManagedSubsessionRow = sqlx::query_as(
             "SELECT * FROM workspace_managed_subsessions WHERE workspace_id = ? AND subsession_id = ?",

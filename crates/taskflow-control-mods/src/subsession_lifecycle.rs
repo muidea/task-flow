@@ -879,7 +879,12 @@ async fn collect_orphan_git_subsession_keys_with_git(
 
     if let Ok(managed_subs) = lease.list_workspace_managed_subsessions(workspace_id).await {
         for sub in managed_subs {
-            if !matches!(sub.status, ManagedSubsessionStatus::Destroyed) {
+            if !matches!(
+                sub.status,
+                ManagedSubsessionStatus::Destroyed
+                    | ManagedSubsessionStatus::Accepted
+                    | ManagedSubsessionStatus::Cancelled
+            ) {
                 keep_keys.insert(sanitize_session_key(&sub.session_key));
             }
         }
@@ -1067,6 +1072,74 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
                     error = %err,
                     "ephemeral draft sub-session physical purge failed; will retry"
                 );
+            }
+        }
+    }
+
+    if let Ok(managed_subs) = lease
+        .list_workspace_managed_subsessions(&msg.workspace_id)
+        .await
+    {
+        for sub in managed_subs {
+            if !matches!(
+                sub.status,
+                ManagedSubsessionStatus::Accepted | ManagedSubsessionStatus::Cancelled
+            ) {
+                continue;
+            }
+            let clean_sk = sanitize_session_key(&sub.session_key);
+            if !is_non_review_ephemeral_subsession_key(&clean_sk) {
+                continue;
+            }
+            let (decision_str, reason_str) = if sub.status == ManagedSubsessionStatus::Cancelled {
+                ("CANCEL", "main_cancelled")
+            } else {
+                ("ACCEPT", "main_accepted")
+            };
+            let rec = serde_json::json!({
+                "subsession_id": sub.subsession_id,
+                "title": sub.title,
+                "session_key": clean_sk,
+                "decision": decision_str,
+                "note": sub.review_note,
+                "destroyed_reason": reason_str,
+            });
+            match destroy_ephemeral_draft_subsession(
+                repo_handle,
+                git_handle,
+                transport,
+                &msg.workspace_id,
+                &clean_sk,
+                None,
+                Some(rec),
+                false,
+            )
+            .await
+            {
+                Ok(_) => {
+                    if let Err(err) = lease
+                        .mark_managed_subsession_destroyed(&msg.workspace_id, &sub.subsession_id)
+                        .await
+                    {
+                        tracing::warn!(
+                            workspace_id = %msg.workspace_id,
+                            subsession_id = %sub.subsession_id,
+                            error = %err,
+                            "mark_managed_subsession_destroyed failed after sweep purge"
+                        );
+                    } else {
+                        swept_keys_set.insert(clean_sk);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        workspace_id = %msg.workspace_id,
+                        subsession_id = %sub.subsession_id,
+                        session_key = %clean_sk,
+                        error = %err,
+                        "uncleaned managed subsession purge failed; will retry"
+                    );
+                }
             }
         }
     }
